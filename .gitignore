@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.log
+.DS_Store
+Thumbs.db
+/vendor/*/.cargo-ok
+/vendor/*/.cargo_vcs_info.json
+/vendor/*/.cirrus.yml
+/vendor/*/.travis.yml
