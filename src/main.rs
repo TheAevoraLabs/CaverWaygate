@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Quantum Creeper / Aevora Labs
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod horizon;
 mod library;
+mod store;
 mod ui;
 use library::*;
 fn main() -> Result<()> {
