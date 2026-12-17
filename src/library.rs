@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Quantum Creeper / Aevora Labs
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::engine_settings::{self, Change, LaunchOptions, NativeSettings, Renderer};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -9,6 +10,53 @@ use std::{
     process::{Command, Stdio},
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[derive(Debug, Deserialize)]
+pub(crate) struct NativeModWarning {
+    pub host: String,
+    pub mods: Vec<ForeignMod>,
+}
+#[derive(Debug, Deserialize)]
+pub(crate) struct ForeignMod {
+    pub id: String,
+    pub name: String,
+    pub targets: Vec<String>,
+    #[serde(rename = "continue")]
+    pub action: ForeignModAction,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ForeignModAction {
+    SkipMod,
+    SkipNative,
+}
+pub(crate) enum LaunchStatus {
+    Message(String),
+    NativeWarning(NativeModWarning),
+}
+pub(crate) enum SessionCommand {
+    Stop,
+    Continue,
+}
+#[derive(Debug, PartialEq)]
+pub(crate) enum LaunchOutcome {
+    Closed,
+    Cancelled,
+}
+
+fn parse_native_warning(payload: &str) -> Result<NativeModWarning> {
+    let warning: NativeModWarning = serde_json::from_str(payload)?;
+    if warning.host.is_empty()
+        || warning.mods.is_empty()
+        || warning
+            .mods
+            .iter()
+            .any(|m| m.id.is_empty() || m.targets.is_empty())
+    {
+        return Err("Incomplete native compatibility warning".into());
+    }
+    Ok(warning)
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Profile {
     pub title: String,
@@ -17,7 +65,7 @@ pub struct Profile {
     #[serde(default)]
     pub disabled: Vec<usize>,
     #[serde(default)]
-    pub vulkan: bool,
+    pub launch_options: LaunchOptions,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -31,13 +79,26 @@ pub struct Profile {
     #[serde(default)]
     pub blocked: Option<String>,
 }
+impl Profile {
+    pub fn blocked_reason(&self) -> Option<&str> {
+        // Old builds cached a platform failure at import. The selected engine now
+        // checks compatibility at launch; never discard unrelated saved errors.
+        self.blocked.as_deref().filter(|reason| {
+            !reason.starts_with("Unsupported native library for ")
+                && !reason.starts_with("Incompatible native library for ")
+        })
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Library {
     pub profiles: Vec<Profile>,
     pub selected: usize,
     pub assets: PathBuf,
     pub engines: [PathBuf; 2],
-    pub performance: bool,
+    #[serde(default, alias = "performance")]
+    pub solid_panels: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
     #[serde(skip)]
     pub root: PathBuf,
     #[serde(skip)]
@@ -121,7 +182,11 @@ fn manifest(dir: &Path) -> Result<Manifest> {
     }
     Ok(Manifest::default())
 }
-fn validate_mod(dir: &Path, ids: &mut std::collections::HashSet<String>) -> Result<()> {
+fn validate_mod(
+    dir: &Path,
+    ids: &mut std::collections::HashSet<String>,
+    engine_validates_native: bool,
+) -> Result<()> {
     if dir.join("classes.dex").exists() {
         return Err("Android package requires a desktop port".into());
     }
@@ -135,6 +200,9 @@ fn validate_mod(dir: &Path, ids: &mut std::collections::HashSet<String>) -> Resu
         let path = dir.join(relative).canonicalize()?;
         if !path.starts_with(dir.canonicalize()?) {
             return Err("Native entry outside mod directory".into());
+        }
+        if engine_validates_native {
+            return Ok(());
         }
         if path.extension() != Some(std::ffi::OsStr::new(env::consts::DLL_EXTENSION)) {
             return Err(format!(
@@ -293,6 +361,19 @@ impl Library {
     pub fn dir(&self) -> PathBuf {
         self.root.join(format!("profile-{}", self.selected))
     }
+    pub fn engine_settings(&self) -> NativeSettings {
+        NativeSettings::load(&self.dir().join("saves"))
+    }
+
+    pub fn set_engine_settings(&self, change: Change) -> Result<()> {
+        let dir = self.dir();
+        fs::create_dir_all(&dir)?;
+        let lock = fs::File::create(dir.join("running.lock"))?;
+        lock.try_lock()
+            .map_err(|_| "Stop the profile before changing engine settings.")?;
+        engine_settings::write(&dir.join("saves"), change)
+    }
+
     pub fn profile(&self) -> &Profile {
         &self.profiles[self.selected]
     }
@@ -332,6 +413,8 @@ impl Library {
         fs::create_dir(stage.join("mods"))?;
         if let Some(b) = backup {
             copy_dir(&b.join("saves"), &stage.join("saves"))?;
+        } else {
+            engine_settings::copy_preferences(&self.dir().join("saves"), &stage.join("saves"))?;
         }
         for (i, m) in profile.mods.iter_mut().enumerate() {
             let name = m.file_name().ok_or("Invalid mod directory")?.to_owned();
@@ -501,7 +584,7 @@ impl Library {
                     format!("[mod]\n{}", toml::to_string(&table)?),
                 )?;
             }
-            if let Err(e) = validate_mod(&target, &mut ids) {
+            if let Err(e) = validate_mod(&target, &mut ids, true) {
                 profile.blocked = Some(e.to_string())
             }
             profile.mods.push(dest.join("mods").join(folder));
@@ -541,7 +624,7 @@ impl Library {
                     }
                 }
                 profile.light = previous.light;
-                profile.vulkan = previous.vulkan;
+                profile.launch_options = previous.launch_options;
             }
         }
         fs::rename(&stage.0, &dest)?;
@@ -549,13 +632,14 @@ impl Library {
         self.selected = next;
         self.save()
     }
-    pub fn launch(
+    pub(crate) fn launch(
         &self,
         smoke: bool,
-        mut status: impl FnMut(String),
-        stop: std::sync::mpsc::Receiver<()>,
-    ) -> Result<()> {
+        mut status: impl FnMut(LaunchStatus),
+        controls: std::sync::mpsc::Receiver<SessionCommand>,
+    ) -> Result<LaunchOutcome> {
         let profile = self.profile();
+        let d = self.dir();
         let exe = &self.engines[profile.light as usize];
         if !exe.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());
@@ -570,7 +654,7 @@ impl Library {
         {
             return Err("Incompatible engine".into());
         }
-        let d = self.dir();
+        let native_preflight = info["nativeModPreflight"] == true;
         if self.assets.as_os_str().is_empty() {
             return Err("Import game assets first".into());
         }
@@ -587,14 +671,18 @@ impl Library {
         }
         let _lock = fs::File::create(d.join("running.lock"))?;
         _lock.try_lock()?;
-        cmd.current_dir(&d).arg("--assets").arg(assets).args([
-            "--strict-mods",
-            "--rcsp-stdio-v1",
-            "--no-console",
-        ]);
-        if profile.vulkan && !profile.light && !smoke {
-            cmd.args(["--backend", "vulkan"]);
+        cmd.current_dir(&d)
+            .arg("--assets")
+            .arg(assets)
+            .args(["--strict-mods", "--rcsp-stdio-v1"]);
+        if native_preflight {
+            cmd.arg("--rcsp-native-mod-preflight-v1");
         }
+        // Native render_backend.txt is authoritative. Legacy library.json's false
+        // meant Auto, and true already matches the default when no native preference exists.
+        let renderer = NativeSettings::load(&d.join("saves")).renderer(profile.light);
+        cmd.args(["--backend", renderer.token()]);
+        profile.launch_options.apply(&mut cmd, renderer, smoke);
         let mut ids = std::collections::HashSet::new();
         for (index, m) in profile.mods.iter().enumerate() {
             if profile.disabled.contains(&index) {
@@ -603,66 +691,213 @@ impl Library {
             if !m.is_dir() {
                 return Err("Missing mod".into());
             }
-            validate_mod(m, &mut ids)?;
+            validate_mod(m, &mut ids, native_preflight)?;
             cmd.arg("--mod-path").arg(m);
         }
         if smoke {
-            if !profile.light {
-                cmd.args(["--backend", "vulkan"]);
-            }
             cmd.args(["--window", "480x320", "--frames", "600"]);
         }
+        let mut log = fs::File::create(d.join("engine.log"))?;
         let mut game = cmd
-            .stderr(fs::File::create(d.join("engine.log"))?)
+            .stderr(Stdio::piped())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let mut input = game.stdin.take().unwrap();
         let stdout = game.stdout.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let stderr = game.stderr.take().unwrap();
+        let (events, rx) = std::sync::mpsc::channel();
+        let (render_events, renders) = std::sync::mpsc::channel();
+        let diagnostics = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut line) {
+                if n == 0 {
+                    break;
+                }
+                let _ = log.write_all(&line);
+                let text = String::from_utf8_lossy(&line);
+                if let Some(signal) = backend_line(&text) {
+                    let _ = render_events.send(signal);
+                }
+                line.clear();
+            }
+        });
+        let reader = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(|x| x.ok()) {
                 if let Some(event) = line.strip_prefix("RCSP/1 ") {
-                    let _ = tx.send(event.to_owned());
+                    let _ = events.send(event.to_owned());
                 }
             }
         });
+        let mut confirmed = false;
         let mut pong = false;
+        let mut connected = false;
         let mut next_ping = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let mut warned = false;
+        let mut awaiting_decision = false;
+        let mut cancelled = false;
+        let mut refusal = None;
         loop {
-            while let Ok(event) = rx.try_recv() {
+            for signal in renders.try_iter() {
+                // In-game settings may intentionally switch backends after a successful boot.
+                if confirmed {
+                    continue;
+                }
+                if signal != Some(renderer) {
+                    let _ = game.kill();
+                    let _ = game.wait();
+                    let _ = diagnostics.join();
+                    return Err(backend_failure(renderer).into());
+                }
+                confirmed = true;
+                status(LaunchStatus::Message(format!(
+                    "Renderer: {}",
+                    renderer.label()
+                )));
+            }
+            for event in rx.try_iter() {
                 match event.as_str() {
                     "ready" => {
                         let _ = input.write_all(b"?");
                     }
                     "pong" => {
                         pong = true;
-                        if smoke {
-                            let _ = input.write_all(b"Q");
+                    }
+                    "cancelled" if native_preflight && !connected => cancelled = true,
+                    _ => {
+                        if let Some(payload) = event.strip_prefix("native-mod-warning ") {
+                            if !native_preflight || warned || connected || cancelled {
+                                let _ = game.kill();
+                                let _ = game.wait();
+                                let _ = diagnostics.join();
+                                return Err(
+                                    "Unexpected native compatibility warning from ReCaver".into()
+                                );
+                            }
+                            let warning = match parse_native_warning(payload) {
+                                Ok(warning) => warning,
+                                Err(_) => {
+                                    let _ = game.kill();
+                                    let _ = game.wait();
+                                    let _ = diagnostics.join();
+                                    return Err(
+                                        "Invalid native compatibility warning from ReCaver".into(),
+                                    );
+                                }
+                            };
+                            warned = true;
+                            awaiting_decision = !smoke;
+                            deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(125);
+                            if smoke {
+                                refusal = Some("Smoke test cannot approve skipping native mods");
+                                let _ = input.write_all(b"Q");
+                            } else {
+                                status(LaunchStatus::NativeWarning(warning));
+                            }
+                        } else {
+                            status(LaunchStatus::Message(event));
                         }
                     }
-                    _ => {}
                 }
-                status(event);
             }
-            if pong && !smoke && std::time::Instant::now() >= next_ping {
+            if pong && confirmed && !connected && !awaiting_decision && !cancelled {
+                connected = true;
+                if smoke {
+                    let _ = input.write_all(b"Q");
+                }
+                status(LaunchStatus::Message("pong".into()));
+            }
+            if connected && !smoke && std::time::Instant::now() >= next_ping {
                 let _ = input.write_all(b"?");
                 next_ping = std::time::Instant::now() + std::time::Duration::from_secs(5);
             }
-            if stop.try_recv().is_ok() {
-                let _ = input.write_all(b"Q");
+            match controls.try_recv() {
+                Ok(SessionCommand::Continue) if awaiting_decision => {
+                    let _ = input.write_all(b"C");
+                    awaiting_decision = false;
+                    deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                }
+                Ok(SessionCommand::Stop) => {
+                    let _ = input.write_all(b"Q");
+                    if awaiting_decision {
+                        awaiting_decision = false;
+                        cancelled = true;
+                        deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) if awaiting_decision => {
+                    let _ = input.write_all(b"Q");
+                    awaiting_decision = false;
+                    cancelled = true;
+                    deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                }
+                _ => {}
             }
             if let Some(code) = game.try_wait()? {
-                if !code.success() || !pong {
-                    return Err(format!("Session ended ({code}). Check engine.log").into());
+                let _ = diagnostics.join();
+                let _ = reader.join();
+                if let Some(message) = refusal {
+                    return Err(message.into());
+                }
+                if cancelled
+                    || (native_preflight
+                        && !connected
+                        && rx.try_iter().any(|event| event == "cancelled"))
+                {
+                    return Ok(LaunchOutcome::Cancelled);
+                }
+                if !confirmed && code.success() {
+                    return Err(backend_failure(renderer).into());
+                }
+                if !code.success() || !connected {
+                    return Err(format!("Session ended ({code}). Check the session log.").into());
                 }
                 break;
             }
+            if !connected && std::time::Instant::now() >= deadline {
+                let _ = game.kill();
+                let _ = game.wait();
+                let _ = diagnostics.join();
+                if let Some(message) = refusal {
+                    return Err(message.into());
+                }
+                if cancelled || awaiting_decision {
+                    return Ok(LaunchOutcome::Cancelled);
+                }
+                return Err(
+                    "The engine did not confirm a ready session. Check the session log.".into(),
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        Ok(())
+        Ok(LaunchOutcome::Closed)
     }
 }
+// Some RCSP/1 engines only report the negotiated renderer on stderr.
+fn backend_line(line: &str) -> Option<Option<Renderer>> {
+    if let Some(token) = line.trim().strip_prefix("[Renderer] Active backend ") {
+        return Some(Renderer::parse(token));
+    }
+    (line.contains("[Vulkan] Vulkan window unavailable")
+        || line.contains("[Vulkan] backend init failed")
+        || line.contains("[Vulkan] Vulkan window without an active Vulkan backend"))
+    .then_some(None)
+}
+
+fn backend_failure(renderer: Renderer) -> String {
+    if renderer == Renderer::Vulkan {
+        "Vulkan did not initialize. Waygate stopped the launch without accepting an OpenGL fallback. Check the session log, Vulkan driver, or explicitly choose OpenGL 3.3.".into()
+    } else {
+        format!(
+            "{} did not initialize. Check the session log.",
+            renderer.label()
+        )
+    }
+}
+
 pub(crate) fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -679,23 +914,150 @@ mod tests {
         fs::create_dir(&root)?;
         let mut ids = std::collections::HashSet::new();
         fs::write(root.join("mod.toml"), "[mod]\nid='local.mod'")?;
-        validate_mod(&root, &mut ids)?;
-        assert!(validate_mod(&root, &mut ids).is_err());
+        validate_mod(&root, &mut ids, false)?;
+        assert!(validate_mod(&root, &mut ids, false).is_err());
         fs::write(
             root.join("properties.toml"),
             "[entry]\nnative='foreign.bin'",
         )?;
         fs::remove_file(root.join("mod.toml"))?;
         fs::write(root.join("foreign.bin"), b"invalid")?;
-        assert!(validate_mod(&root, &mut ids).is_err());
+        assert!(validate_mod(&root, &mut ids, false).is_err());
+        validate_mod(&root, &mut ids, true)?;
+        fs::write(root.join("properties.toml"), "[entry]\nnative='../'")?;
+        assert!(validate_mod(&root, &mut ids, true).is_err());
+        fs::write(root.join("classes.dex"), b"dex")?;
+        fs::write(root.join("properties.toml"), "[mod]\nid='android'")?;
+        assert!(validate_mod(&root, &mut ids, true).is_err());
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_only_old_native_cache_messages_as_launchable() {
+        let mut p = Profile {
+            blocked: Some("Incompatible native library for x86_64: old cache".into()),
+            ..Default::default()
+        };
+        assert_eq!(p.blocked_reason(), None);
+        p.blocked = Some("Android package requires a desktop port".into());
+        assert!(p.blocked_reason().is_some());
+    }
+
+    #[test]
+    fn native_warning_is_structured_and_does_not_accept_unknown_actions() -> Result<()> {
+        let packet = r#"{"host":"Linux x86-64","mods":[{"id":"fixture","name":"Fixture","targets":["Android ARM64"],"continue":"skip-mod"}]}"#;
+        let warning = parse_native_warning(packet)?;
+        assert_eq!(warning.mods[0].targets, ["Android ARM64"]);
+        assert!(matches!(warning.mods[0].action, ForeignModAction::SkipMod));
+        assert!(parse_native_warning(&packet.replace("skip-mod", "allow")).is_err());
+        assert!(parse_native_warning(r#"{"host":"Linux","mods":[]}"#).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_preflight_waits_for_continue_and_smoke_never_approves() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let root = env::temp_dir().join(format!("waygate-handshake-{}", stamp()));
+        let _stage = Stage(root.clone());
+        fs::create_dir_all(root.join("assets"))?;
+        fs::write(root.join("assets/menu.scene"), b"")?;
+        fs::write(root.join("assets/gamedata.gdata"), b"")?;
+        let exe = root.join("mock-engine");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+if [ "$1" = "--capabilities-json" ]; then
+    printf '%s\n' '{"rcsp":1,"variant":"nightly","explicitMods":true,"nativeModPreflight":true}'
+    exit 0
+fi
+case " $* " in
+    *" --rcsp-native-mod-preflight-v1 "*) ;;
+    *) exit 2;;
+esac
+printf '%s\n' 'RCSP/1 hello' 'RCSP/1 native-mod-warning {"host":"Linux x86-64","mods":[{"id":"fixture","name":"Fixture","targets":["Android ARM64"],"continue":"skip-mod"}]}'
+if [ "$(head -c 1)" != C ]; then
+    printf '%s\n' 'RCSP/1 cancelled'
+    exit 8
+fi
+touch initialized
+printf '%s\n' '[Renderer] Active backend vulkan' >&2
+printf '%s\n' 'RCSP/1 ready'
+[ "$(head -c 1)" = '?' ] || exit 1
+printf '%s\n' 'RCSP/1 pong'
+[ "$(head -c 1)" = Q ]
+"#,
+        )?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        let lib = Library {
+            root: root.clone(),
+            assets: root.join("assets"),
+            engines: [exe, PathBuf::new()],
+            profiles: vec![Profile::default()],
+            ..Default::default()
+        };
+        let marker = lib.dir().join("initialized");
+        for command in [SessionCommand::Stop, SessionCommand::Continue] {
+            let approve = matches!(command, SessionCommand::Continue);
+            let (tx, rx) = channel();
+            let result = lib.launch(
+                false,
+                |event| match event {
+                    LaunchStatus::NativeWarning(_) => {
+                        assert!(!marker.exists());
+                        tx.send(if approve {
+                            SessionCommand::Continue
+                        } else {
+                            SessionCommand::Stop
+                        })
+                        .unwrap();
+                    }
+                    LaunchStatus::Message(message) if message == "pong" => {
+                        tx.send(SessionCommand::Stop).unwrap();
+                    }
+                    _ => {}
+                },
+                rx,
+            )?;
+            if approve {
+                assert_eq!(result, LaunchOutcome::Closed);
+                assert!(marker.is_file());
+                fs::remove_file(&marker)?;
+            } else {
+                assert_eq!(result, LaunchOutcome::Cancelled);
+                assert!(!marker.exists());
+            }
+        }
+        let (_tx, rx) = channel();
+        let error = lib.launch(true, |_| {}, rx).unwrap_err();
+        assert!(error.to_string().contains("cannot approve"));
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_appearance_keeps_solid_panels_without_disabling_motion() -> Result<()> {
+        let old =
+            r#"{"profiles":[],"selected":0,"assets":"","engines":["",""],"performance":true}"#;
+        let mut library: Library = serde_json::from_str(old)?;
+        assert!(library.solid_panels);
+        assert!(!library.reduce_motion);
+        library.reduce_motion = true;
+        let saved = serde_json::to_string(&library)?;
+        assert!(!saved.contains("performance"));
+        let reopened: Library = serde_json::from_str(&saved)?;
+        assert!(reopened.solid_panels);
+        assert!(reopened.reduce_motion);
         Ok(())
     }
 
     #[test]
     fn old_profiles_keep_default_settings() -> Result<()> {
         let p: Profile = serde_json::from_str(r#"{"title":"Swordigo","mods":[],"light":false}"#)?;
-        assert!(p.disabled.is_empty() && !p.vulkan);
+        assert!(p.disabled.is_empty());
+        assert_eq!(p.launch_options.target(), 60);
         Ok(())
     }
     #[test]

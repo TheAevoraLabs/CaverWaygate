@@ -11,10 +11,10 @@ Built with Rust and [GPUI Fast](https://github.com/longbridge/gpui-fast) 0.1.15.
 | Platform | Status |
 | --- | --- |
 | Fedora Linux · Wayland | Nightly tested through the GPUI window on an isolated Sway desktop with software Vulkan. |
-| Linux · X11 | Unverified. The Xvfb test environment lacked Vulkan presentation support. |
+| Fedora Linux · X11 | Launcher UI, Nightly OpenGL 3.3 and Light OpenGL ES 1.1 tested in Xvfb. Vulkan sessions were tested separately on Wayland. |
 | Windows and macOS | Planned targets. Builds and runtime behavior are unverified. |
 
-Nightly and Light are selectable per profile. Only Nightly has completed the integration tests.
+Nightly and Light are selectable per profile. Both completed the Fedora session smoke test.
 
 ## Getting started
 
@@ -23,8 +23,8 @@ Bring a trusted RCSP v1 build of ReCaver and your own Swordigo resources. The re
 For a Fedora source build, use Rust 1.99 with Cargo, a working Vulkan driver and the development libraries for XCB, xkbcommon, FreeType and Fontconfig. Include `libxkbcommon-x11-devel` for X11 linking.
 
 ```sh
-cargo build --locked
-RECAVER_HOME=/path/to/recaver ./target/debug/waygate
+cargo build --locked --release --target-dir target/waygate-builds
+RECAVER_HOME=/path/to/recaver ./target/waygate-builds/release/waygate
 ```
 
 1. Put `ReCaver-nightly` or `ReCaver-light` in the directory specified by `RECAVER_HOME`, place it beside Waygate, or drop the executable onto the window.
@@ -34,9 +34,11 @@ RECAVER_HOME=/path/to/recaver ./target/debug/waygate
 
 **Only run trusted executables and mods.** Native code runs with your account permissions. Each imported mod gets its own profile. In **Mods**, choose **Add to copy** to combine mods in a separate profile. Toggle each mod independently before launch. Waygate checks duplicate TOML identifiers and declared native file types, including ELF architecture on Linux x86-64 and ARM64. These checks do not establish ABI compatibility. Android native libraries require a compatible desktop build.
 
-Glass animates Horizon’s pixel sunset with ReLaunch’s skyline and frosts the panels from the rendered backdrop. Performance uses solid panels and skips the scenery. Narrow windows switch to a compact toolbar.
+The fixed-size, borderless window has its own title bar, minimize and close controls, and a Settings page. Frosted glass only changes the panels; the ReLaunch dusk artwork remains visible with solid panels. Background animation can be turned off independently. **Settings → Engine** edits the selected profile’s native settings. New Nightly profiles start on Vulkan, and Waygate reports failures instead of accepting an OpenGL fallback. Use **Settings → Launcher** for appearance and desktop shortcuts. See the [engine settings reference](docs/engine-settings.md) for platform differences.
 
-**Overview** selects the runtime and renderer. **Diagnostics** displays recent engine output with the newest lines first. Waygate pings the engine every five seconds while it runs.
+**Settings → Desktop shortcut** adds Waygate to the current user’s app menu (GNOME/KDE and other freedesktop desktops) or Windows Start menu. On macOS, open a packaged `Caver Waygate.app` to add it to your personal Applications folder. Register from the location where you plan to keep the launcher; if you move it, run the shortcut action again from the new location.
+
+**Log** displays recent engine output with the newest lines first. Waygate pings the engine every five seconds while it runs.
 
 ## Store and library
 
@@ -57,17 +59,33 @@ With the game closed, select **Back up saves** to copy the engine's Documents tr
 
 ## Development
 
+Debug includes full symbols and debug assertions. Release uses size optimization,
+ThinLTO and symbol stripping. It keeps panic unwinding. The two builds can share
+a checkout without replacing the existing `target/debug/waygate`:
+
 ```sh
-cargo test --locked
-./target/debug/waygate import /path/to/assets /path/to/mod
-./target/debug/waygate smoke
+cargo build --locked --target-dir target/waygate-builds
+cargo build --locked --release --target-dir target/waygate-builds
+cp target/waygate-builds/debug/waygate target/waygate-builds/waygate-debug
+cp target/waygate-builds/release/waygate target/waygate-builds/waygate-release
+```
+
+On Windows, use the same Cargo commands and copy the `.exe` outputs. Set
+`RUST_BACKTRACE=1` to display Rust backtraces in Debug. See
+[release measurements](docs/release-builds.md) for the build choices and test scope.
+
+
+```sh
+cargo test --locked --target-dir target/waygate-builds
+./target/waygate-builds/waygate-debug import /path/to/assets /path/to/mod
+./target/waygate-builds/waygate-debug smoke
 ```
 
 The smoke command starts every configured profile, checks the engine connection and requests shutdown. It runs actual mods and may write game settings. For isolated testing, set a temporary `XDG_DATA_HOME` before both import and smoke. Nightly smoke tests request Vulkan.
 
 Run `cargo test --locked live_catalogs -- --ignored --nocapture` to fetch both live catalogs, verify packages and test installation in temporary storage. This test expects the current Co-Ops and SwCLI listings.
 
-Waygate uses the Horizon launcher's scenery, glass components, fonts and icons. See [credits, adaptations and third-party licenses](CREDITS.md).
+Waygate adapts Horizon's glass rendering and uses its fonts and icons. See [credits, adaptations and third-party licenses](CREDITS.md).
 
 See the [session protocol](docs/RCSP.md) for engine flags, messages and lifecycle events.
 

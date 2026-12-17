@@ -167,18 +167,18 @@ fn parse(data: &[u8], official: bool) -> Result<Vec<Listing>> {
     entries.retain(|e| !e.id.is_empty() && e.url.starts_with("https://"));
     Ok(entries)
 }
+fn thumbnail(data: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    reader.limits(limits);
+    Ok(reader.decode()?.thumbnail(160, 160))
+}
 fn artwork(dir: &Path, url: &str) -> Result<PathBuf> {
     let path = dir.join(format!("{:x}.png", Sha256::digest(url.as_bytes())));
     if !path.is_file() {
-        let data = get(url, 4 * 1024 * 1024, false)?;
-        let mut reader =
-            image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        reader.limits(limits);
-        let art = reader.decode()?.thumbnail(160, 160);
-        art.save(&path)?;
+        thumbnail(&get(url, 4 * 1024 * 1024, false)?)?.save(&path)?;
     }
     Ok(path)
 }
@@ -302,6 +302,18 @@ mod tests {
         assert!(package.verify(b"abd").is_err());
         assert!(package.verify(b"ab").is_err());
         assert!(parse(b"e30=\nYWJj\n", true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn store_thumbnails_retain_supported_formats() -> Result<()> {
+        use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+        let original = image::DynamicImage::new_rgb8(240, 120);
+        for format in [Png, Jpeg, WebP, Gif] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            original.write_to(&mut bytes, format)?;
+            let art = thumbnail(bytes.get_ref())?;
+            assert_eq!((art.width(), art.height()), (160, 80), "{format:?}");
+        }
         Ok(())
     }
     #[test]

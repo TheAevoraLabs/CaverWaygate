@@ -13,7 +13,7 @@ gpui = {package="gpui-fast", version="=0.1.15"}
 gpui_platform = {package="gpui-fast-platform",version="=0.1.15", features=["wayland","x11","font-kit"]}
 horizon-launcher-scenery = {path="vendor/horizon/scenery"}
 horizon-theme = {path="vendor/horizon/horizon-theme"}
-toml = "=0.8.23"
+toml = "=1.2.3"
 ureq = "=3.1.4"
 ring = "=0.17.14"
 base64 = "=0.22.1"
@@ -24,9 +24,27 @@ serde = {version="=1.0.230",features=["derive"]}
 directories = "=6.0.0"
 zip = {version="=4.6.1",default-features=false,features=["deflate"]}
 [profile.dev]
-debug=0
+debug = 2
+debug-assertions = true
+strip = "none"
 incremental=false
 
 
 [profile.dev.package.horizon-launcher-scenery]
 opt-level = 3
+
+[build-dependencies]
+embed-resource = "=3.0.12"
+
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+debug = 0
+incremental = false
+strip = "symbols"
+panic = "unwind"
+
+[patch.crates-io]
+gpui-fast = { path = "vendor/gpui-fast" }

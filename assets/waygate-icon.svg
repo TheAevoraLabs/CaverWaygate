@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#32334d"/><stop offset="1" stop-color="#15182c"/>
+    </linearGradient>
+    <linearGradient id="stone" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#fff0c4"/><stop offset=".68" stop-color="#efbd7e"/><stop offset="1" stop-color="#c7814c"/>
+    </linearGradient>
+    <radialGradient id="portal" cx=".5" cy=".68" r=".72">
+      <stop stop-color="#aa84dc"/><stop offset="1" stop-color="#382e61"/>
+    </radialGradient>
+  </defs>
+  <rect x="10" y="13" width="236" height="236" rx="52" fill="#101222"/>
+  <rect x="10" y="7" width="236" height="236" rx="52" fill="url(#tile)" stroke="#58536d" stroke-width="3"/>
+  <path d="M79 198v-83c0-38 22-59 49-70 27 11 49 32 49 70v83z" fill="url(#portal)"/>
+  <path d="M60 195v-80c0-44 27-72 68-90 41 18 68 46 68 90v80h-18v-80c0-33-18-55-50-71-32 16-50 38-50 71v80z" fill="url(#stone)"/>
+  <path d="M48 191h160v17H48z" fill="url(#stone)"/>
+  <path d="M128 75l11 35 29 11-29 10-11 34-11-34-29-10 29-11z" fill="#fbeacc"/>
+  <path d="M128 95v51m-20-25h40" stroke="#fff8ed" stroke-width="2" stroke-linecap="round"/>
+</svg>

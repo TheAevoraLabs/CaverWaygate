@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Quantum Creeper / Aevora Labs
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod desktop;
+mod engine_settings;
 mod horizon;
 mod library;
+mod scenery;
 mod store;
 mod ui;
 use library::*;
@@ -21,7 +24,11 @@ fn main() -> Result<()> {
                 println!("{} {}", lib.profile().title, lib.dir().display());
                 lib.launch(
                     true,
-                    |event| println!("{event}"),
+                    |event| {
+                        if let LaunchStatus::Message(text) = event {
+                            println!("{text}");
+                        }
+                    },
                     std::sync::mpsc::channel().1,
                 )?;
             }

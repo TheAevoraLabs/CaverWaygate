@@ -1,23 +1,36 @@
 // SPDX-FileCopyrightText: 2026 Quantum Creeper / Aevora Labs
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::desktop;
+use crate::engine_settings::{self, Change, GlPreset, Renderer, VulkanPreset, WindowMode};
 use crate::horizon::{self, icon, white};
-use crate::library::Library;
+use crate::library::{
+    ForeignModAction, LaunchOutcome, LaunchStatus, Library, NativeModWarning, SessionCommand,
+};
+use crate::scenery::Dusk;
 use gpui::{prelude::*, *};
-use horizon_launcher_scenery::{glass, scene::Scene};
+use horizon_launcher_scenery::glass;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::{path::PathBuf, sync::Arc};
 #[derive(Clone)]
 enum CommandUi {
     Play,
-    Mode,
+    NativeDecision(bool),
+    Glass,
+    Motion,
+    RegisterDesktop,
     Backup,
     Refresh,
     Install(usize),
     Details(usize),
     LaunchProfile(usize),
     Runtime(bool),
-    Renderer,
+    Native(Change),
+    Budget(u16),
+    GpuTrace(bool),
+    DebugTools(bool),
+    WindowMode(WindowMode),
+    SettingsTab(bool),
     Profile(usize),
     Page(usize),
     Toggle(usize),
@@ -41,29 +54,64 @@ impl Render for Hint {
             .child(self.0.clone())
     }
 }
+enum UiSessionEvent {
+    Status(LaunchStatus),
+    Ended(String),
+}
+
 struct Home {
     detail: Option<usize>,
     query: String,
     focus: FocusHandle,
-    scene: Entity<Scene>,
-    banner: Arc<Image>,
+    scene: Entity<Dusk>,
+    swordigo_icon: Arc<Image>,
+    launcher_icon: Arc<Image>,
+    frost_size: Option<Size<Pixels>>,
     page: usize,
+    engine_tab: bool,
     log: String,
     elapsed: Option<std::time::Instant>,
     lib: Library,
     message: String,
-    stop: Option<Sender<()>>,
-    events: Receiver<String>,
-    sender: Sender<String>,
+    stop: Option<Sender<SessionCommand>>,
+    native_warning: Option<NativeModWarning>,
+    events: Receiver<UiSessionEvent>,
+    sender: Sender<UiSessionEvent>,
     busy: bool,
 }
 impl Home {
     fn action(&mut self, action: CommandUi, cx: &mut Context<Self>) {
-        if self.busy {
+        if let CommandUi::NativeDecision(allow) = action {
+            if self.native_warning.take().is_some()
+                && let Some(stop) = &self.stop
+            {
+                let _ = stop.send(if allow {
+                    SessionCommand::Continue
+                } else {
+                    SessionCommand::Stop
+                });
+                self.message = if allow {
+                    "Continuing launch"
+                } else {
+                    "Cancelling launch"
+                }
+                .into();
+            }
+            return;
+        }
+        if self.native_warning.is_some() {
+            return;
+        }
+        if self.busy && !matches!(action, CommandUi::Page(_) | CommandUi::SettingsTab(_)) {
             return;
         }
         use CommandUi::*;
         match action {
+            NativeDecision(_) => return,
+            SettingsTab(engine) => {
+                self.engine_tab = engine;
+                return;
+            }
             Page(i) => {
                 if i != self.page {
                     self.query.clear();
@@ -95,12 +143,18 @@ impl Home {
                 cx.reveal_path(&self.lib.dir());
                 return;
             }
-            Mode => {
-                self.lib.performance = !self.lib.performance;
+            RegisterDesktop => {
+                self.message = match desktop::register() {
+                    Ok(message) => message.into(),
+                    Err(err) => format!("Could not add shortcut: {err}"),
+                };
+                return;
             }
+            Glass => self.lib.solid_panels = !self.lib.solid_panels,
+            Motion => self.lib.reduce_motion = !self.lib.reduce_motion,
             Play => {
                 if let Some(stop) = &self.stop {
-                    let _ = stop.send(());
+                    let _ = stop.send(SessionCommand::Stop);
                     self.message = "Stopping game".into();
                     return;
                 }
@@ -114,17 +168,15 @@ impl Home {
                     let result = lib.launch(
                         false,
                         |s| {
-                            let _ = events.send(s);
+                            let _ = events.send(UiSessionEvent::Status(s));
                         },
                         rx,
                     );
-                    let _ = events.send(format!(
-                        "!{}",
-                        match result {
-                            Ok(()) => "Game closed".into(),
-                            Err(e) => e.to_string(),
-                        }
-                    ));
+                    let _ = events.send(UiSessionEvent::Ended(match result {
+                        Ok(LaunchOutcome::Closed) => "Game closed".into(),
+                        Ok(LaunchOutcome::Cancelled) => "Launch cancelled".into(),
+                        Err(e) => e.to_string(),
+                    }));
                 });
                 self.watch(cx);
                 return;
@@ -161,7 +213,7 @@ impl Home {
             Install(i) => {
                 self.work(cx, move |lib| {
                     lib.install(i)?;
-                    if lib.profile().blocked.is_some() {
+                    if lib.profile().blocked_reason().is_some() {
                         Ok("Added to library · desktop port required")
                     } else {
                         Ok("Installed in a new profile")
@@ -172,10 +224,23 @@ impl Home {
             Runtime(light) => {
                 self.lib.profiles[self.lib.selected].light = light;
             }
-            Renderer => {
-                let p = &mut self.lib.profiles[self.lib.selected];
-                p.vulkan = !p.vulkan;
+            Native(change) => {
+                self.message = match self.lib.set_engine_settings(change) {
+                    Ok(()) => "Saved for the next game launch".into(),
+                    Err(err) => format!("Could not save engine settings: {err}"),
+                };
+                return;
             }
+            Budget(fps) => self.lib.profiles[self.lib.selected].launch_options.budget = fps,
+            DebugTools(enabled) => {
+                self.lib.profiles[self.lib.selected]
+                    .launch_options
+                    .debug_tools = enabled;
+            }
+            GpuTrace(enabled) => {
+                self.lib.profiles[self.lib.selected].launch_options.trace = enabled
+            }
+            WindowMode(mode) => self.lib.profiles[self.lib.selected].launch_options.window = mode,
             Toggle(i) => {
                 let p = &mut self.lib.profiles[self.lib.selected];
                 if p.disabled.contains(&i) {
@@ -279,16 +344,24 @@ impl Home {
                 if !this
                     .update(cx, |s, cx| {
                         while let Ok(e) = s.events.try_recv() {
-                            if let Some(msg) = e.strip_prefix('!') {
-                                s.stop = None;
-                                s.elapsed = None;
-                                s.message = msg.into();
-                            } else {
-                                s.message = if e == "pong" {
-                                    "Connected   /   RCSP 1".into()
-                                } else {
-                                    e
-                                };
+                            match e {
+                                UiSessionEvent::Ended(message) => {
+                                    s.stop = None;
+                                    s.native_warning = None;
+                                    s.elapsed = None;
+                                    s.message = message;
+                                }
+                                UiSessionEvent::Status(LaunchStatus::NativeWarning(warning)) => {
+                                    s.message = "Waiting for native compatibility decision".into();
+                                    s.native_warning = Some(warning);
+                                }
+                                UiSessionEvent::Status(LaunchStatus::Message(message)) => {
+                                    s.message = if message == "pong" {
+                                        "Connected   /   RCSP 1".into()
+                                    } else {
+                                        message
+                                    };
+                                }
                             }
                             cx.notify();
                         }
@@ -306,25 +379,183 @@ impl Home {
         })
         .detach();
     }
-    fn art(&self, path: Option<&PathBuf>, side: f32) -> Div {
+    fn native_warning_overlay(
+        &self,
+        warning: &NativeModWarning,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut list = div()
+            .id("native-warning-mod-list")
+            .max_h(px(236.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3();
+        for item in &warning.mods {
+            let name = if item.name.is_empty() {
+                &item.id
+            } else {
+                &item.name
+            };
+            let effect = match item.action {
+                ForeignModAction::SkipMod => "This mod will not run.",
+                ForeignModAction::SkipNative => {
+                    "Lua and assets will load. Features that require the native library will not work."
+                }
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(white(0.045))
+                    .child(div().text_color(rgb(0xf3ce99)).child(name.clone()))
+                    .child(caption(format!("Ships: {}", item.targets.join(", "))))
+                    .child(caption(effect)),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.75))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(560.))
+                    .p_6()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(rgb(0x7c6140))
+                    .bg(rgb(0x181a2a))
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Native mod libraries unavailable"),
+                    )
+                    .child(caption(format!(
+                        "This ReCaver build needs {}. Ask the mod author for a compatible build.",
+                        warning.host
+                    )))
+                    .child(list)
+                    .child(caption("Continuing applies to this session only."))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_3()
+                            .child(self.button("Exit", CommandUi::NativeDecision(false), false, cx))
+                            .child(self.button(
+                                "Continue",
+                                CommandUi::NativeDecision(true),
+                                true,
+                                cx,
+                            )),
+                    ),
+            )
+    }
+    fn art(&self, path: Option<&PathBuf>, original: bool, side: f32) -> Div {
         let frame = div()
             .size(px(side))
             .relative()
             .rounded_lg()
             .overflow_hidden()
+            .border_1()
+            .border_color(white(0.14))
             .flex_none();
         if let Some(p) = path {
-            frame.child(img(p.clone()).size_full())
-        } else {
+            frame.child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
+        } else if original {
             frame.child(
-                img(self.banner.clone())
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .h(px(side * 1.12))
-                    .w(px(side * 2.)),
+                img(self.swordigo_icon.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
             )
+        } else {
+            frame
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(linear_gradient(
+                    145.,
+                    linear_color_stop(rgb(0x33304e), 0.),
+                    linear_color_stop(rgb(0x191c31), 1.),
+                ))
+                .child(
+                    svg()
+                        .path("waygate/mod.svg")
+                        .size(px(side * 0.63))
+                        .text_color(rgb(0xd1c3f8)),
+                )
         }
+    }
+
+    fn titlebar(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .h(px(47.))
+            .flex_none()
+            .items_center()
+            .border_b_1()
+            .border_color(white(0.08))
+            .bg(rgba(0x101221e8))
+            .child(
+                div()
+                    .id("title-drag")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(18.))
+                    .on_mouse_down(MouseButton::Left, |e, w, _| {
+                        if e.click_count == 1 {
+                            w.start_window_move();
+                        }
+                    })
+                    .child(img(self.launcher_icon.clone()).size(px(26.)).flex_none())
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(desktop::NAME),
+                    ),
+            )
+            .child(
+                self.button("Settings", CommandUi::Page(6), self.page == 6, cx)
+                    .h(px(30.))
+                    .mr_4(),
+            )
+            .child(window_control(
+                "minimize",
+                "Minimize",
+                icon("minus-sign", 16., white(0.80)),
+                Some(false),
+            ))
+            .child(window_control(
+                "maximize",
+                "Fixed-size window",
+                svg()
+                    .path("waygate/maximize.svg")
+                    .size(px(15.))
+                    .text_color(white(0.26)),
+                None,
+            ))
+            .child(window_control(
+                "close",
+                "Close",
+                icon("cancel-01", 17., white(0.88)),
+                Some(true),
+            ))
     }
     fn button(
         &self,
@@ -342,6 +573,7 @@ impl Home {
             LaunchProfile(i) => format!("launch{i}"),
             Toggle(i) => format!("mod{i}"),
             Restore(p) | Add(p) => p.display().to_string(),
+            Native(change) => format!("engine-{change:?}"),
             _ => format!("{:?}-{label}", std::mem::discriminant(&op)),
         });
         let glyph = match op {
@@ -350,13 +582,13 @@ impl Home {
             Duplicate => Some("copy-01"),
             Pick(false) => Some("plus-sign"),
             Pick(true) => Some("folder-01"),
-            Mode => Some("sliders-horizontal"),
+            Page(6) => Some("sliders-horizontal"),
+            RegisterDesktop => Some("computer"),
             Backup => Some("download-04"),
             _ => None,
         };
         let hint = if label.is_empty() {
             match op {
-                Mode => Some("Switch appearance"),
                 Duplicate => Some("Duplicate profile"),
                 Folder => Some("Open profile folder"),
                 Pick(false) => Some("Import file"),
@@ -367,6 +599,11 @@ impl Home {
             None
         };
         let play = matches!(op, Play);
+        let disabled = self.stop.is_some()
+            && matches!(
+                op,
+                Native(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Runtime(_)
+            );
         let base = div()
             .id(id)
             .flex()
@@ -374,7 +611,8 @@ impl Home {
             .items_center()
             .justify_center()
             .gap_2()
-            .cursor_pointer()
+            .when(!disabled, |d| d.cursor_pointer())
+            .when(disabled, |d| d.opacity(0.48))
             .text_sm()
             .font_weight(FontWeight::MEDIUM)
             .rounded(px(11.))
@@ -384,21 +622,23 @@ impl Home {
             .border_color(white(if active { 0.32 } else { 0.10 }))
             .bg(white(if active { 0.15 } else { 0.065 }))
             .text_color(white(0.91))
-            .when(!play, |d| {
+            .when(!play && !disabled, |d| {
                 d.hover(|s| s.bg(white(0.18)).border_color(white(0.32)))
             });
         let base = if play {
-            let b = base
-                .h(px(56.))
-                .w(px(205.))
-                .rounded(px(14.))
+            base.h(px(48.))
+                .w(px(164.))
+                .rounded(px(10.))
                 .text_lg()
-                .font_weight(FontWeight::SEMIBOLD);
-            if self.lib.performance {
-                b.bg(rgb(0x6043eb))
-            } else {
-                horizon::play(b).hover(|d| d.bg(rgb(0x7458ff)))
-            }
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_color(rgb(0xf3cf95))
+                .bg(linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(0xf3cb91), 0.),
+                    linear_color_stop(rgb(0xd99f62), 1.),
+                ))
+                .text_color(rgb(0x251627))
+                .hover(|d| d.bg(rgb(0xffda9e)))
         } else {
             base
         };
@@ -406,15 +646,85 @@ impl Home {
             d.tooltip(move |_, cx| cx.new(|_| Hint(text.into())).into())
         })
         .when_some(glyph, |d, g| {
-            d.child(icon(g, if play { 20. } else { 17. }, white(0.94)))
+            d.child(icon(
+                g,
+                if play { 20. } else { 17. },
+                if play {
+                    Hsla::from(rgb(0x251627))
+                } else {
+                    white(0.94)
+                },
+            ))
         })
         .when(!label.is_empty(), |d| d.child(label))
-        .on_click(cx.listener(move |s, _, _, cx| {
+        .on_click(cx.listener(move |s, _, w, cx| {
+            if disabled {
+                return;
+            }
             s.action(op.clone(), cx);
+            if matches!(op, Motion) {
+                s.scene.update(cx, |d, cx| {
+                    d.set_motion(!s.lib.reduce_motion && w.is_window_active());
+                    cx.notify();
+                });
+            }
             cx.notify()
         }))
     }
 }
+fn window_control(
+    id: &'static str,
+    hint: &'static str,
+    glyph: Svg,
+    close: Option<bool>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(44.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(move |_, cx| cx.new(|_| Hint(hint.into())).into())
+        .child(glyph)
+        .when_some(close, |d, close| {
+            d.cursor_pointer()
+                .hover(move |d| {
+                    if close {
+                        d.bg(rgb(0xa33846))
+                    } else {
+                        d.bg(white(0.12))
+                    }
+                })
+                .on_click(move |_, window, _| {
+                    if close {
+                        window.remove_window();
+                    } else {
+                        window.minimize_window();
+                    }
+                })
+        })
+}
+
+fn section(title: &'static str, description: &'static str) -> Div {
+    div()
+        .pt_5()
+        .pb_2()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .mt_1()
+                .text_sm()
+                .text_color(white(0.67))
+                .child(description),
+        )
+}
+
 fn caption(s: impl Into<SharedString>) -> Div {
     div()
         .text_xs()
@@ -456,9 +766,13 @@ impl Render for Home {
         use CommandUi::*;
         let l = &self.lib;
         let p = l.profile();
-        let glass = !l.performance;
+        let glass = !l.solid_panels;
+        let size = window.viewport_size();
+        if glass && self.frost_size != Some(size) {
+            Dusk::frost(size);
+            self.frost_size = Some(size);
+        }
         let compact = window.viewport_size().width < px(850.);
-        let narrow = window.viewport_size().width < px(600.);
         let active = p
             .mods
             .iter()
@@ -468,13 +782,16 @@ impl Render for Home {
         let resources = l.assets.join("menu.scene").is_file();
         let engine = l.engines[p.light as usize].is_file();
         let runtime = if p.light { "Light" } else { "Nightly" };
-        let look = horizon_theme::glass::Glass::default_look();
-        glass::set_look(horizon::steady_plates(look, look.base));
+        let settings = l.engine_settings();
+        let renderer = settings.renderer(p.light);
+        let mut look = horizon_theme::glass::Glass::default_look();
+        look.tint = 0.055;
+        glass::set_look(horizon::steady_plates(look, 0x141625));
         glass::begin_build(window);
-        glass::set_plain(!glass, None);
+        glass::set_plain(!glass, Some(0x33374a));
         let height = f32::from(window.viewport_size().height);
-        let mut rail = glass::plate(20.)
-            .w(px(76.))
+        let mut rail = glass::plate(14.)
+            .w(px(68.))
             .flex_none()
             .flex()
             .flex_col()
@@ -483,9 +800,9 @@ impl Render for Home {
             .gap_3()
             .child(
                 self.button("", Pick(false), false, cx)
-                    .w(px(54.))
-                    .h(px(44.))
-                    .border_color(rgb(0x6652bf)),
+                    .w(px(46.))
+                    .h(px(37.))
+                    .border_color(white(0.14)),
             );
         let mut list = div()
             .id("profiles")
@@ -506,50 +823,30 @@ impl Render for Home {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .size(px(54.))
-                    .rounded(px(13.))
+                    .size(px(46.))
+                    .rounded(px(10.))
                     .cursor_pointer()
                     .border_1()
                     .border_color(if selected {
-                        Hsla::from(rgba(0xb4a6ffab))
+                        Hsla::from(rgba(0xf5ca8ba8))
                     } else {
                         white(0.08)
                     })
                     .bg(if selected {
-                        Hsla::from(rgba(0x7151ff44))
+                        Hsla::from(rgba(0xd5a35a30))
                     } else {
                         white(0.04)
                     })
                     .hover(|d| d.bg(white(0.16)))
-                    .child(self.art(item.artwork.as_ref(), 38.).when(
-                        !item.mods.is_empty() && item.artwork.is_none(),
-                        |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .right_0()
-                                    .bottom_0()
-                                    .bg(rgb(0x6546cf))
-                                    .rounded_sm()
-                                    .px_1()
-                                    .text_xs()
-                                    .child(format!("{}", i + 1)),
-                            )
-                        },
-                    ))
+                    .child(self.art(item.artwork.as_ref(), item.mods.is_empty(), 34.))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.action(Profile(i), cx);
                         cx.notify()
                     })),
             );
         }
-        rail = rail
-            .child(list)
-            .child(self.button("", Pick(true), false, cx))
-            .child(self.button("", Mode, l.performance, cx))
-            .child(caption("0.1.0"));
-        let mut nav = glass::plate(15.).flex().items_center().h(px(46.)).px_1();
-        let mut tabs = Vec::new();
+        rail = rail.child(list).child(caption(env!("CARGO_PKG_VERSION")));
+        let mut nav = div().flex().items_center().gap_1().h(px(37.));
         for (i, (name, glyph)) in [
             ("Home", "dashboard-square-01"),
             ("Mods", "puzzle"),
@@ -564,150 +861,336 @@ impl Render for Home {
             let on = self.page == i;
             nav = nav.child(
                 div()
-                    .id(("top", i))
-                    .relative()
+                    .id(("nav", i))
                     .h_full()
                     .flex()
                     .items_center()
-                    .px(px(if narrow {
-                        4.
-                    } else if compact {
-                        8.
-                    } else {
-                        12.
-                    }))
-                    .text_color(white(if on { 1. } else { 0.66 }))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(white(1.)))
-                    .child(name)
-                    .when(on, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(px(4.))
-                                .left(px(10.))
-                                .right(px(10.))
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(rgb(0x987fff)),
-                        )
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if i >= 4 {
-                            s.focus.focus(w, cx);
-                        }
-                        s.action(Page(i), cx);
-                        cx.notify()
-                    })),
-            );
-            if i >= 4 {
-                continue;
-            }
-            let title = if compact {
-                name
-            } else {
-                ["Overview", "Installed mods", "Save files", "Session log"][i]
-            };
-            tabs.push(
-                horizon::tab(format!("tab-{i}").into(), on)
-                    .flex_1()
-                    .min_w_0()
+                    .gap_2()
+                    .px_3()
+                    .rounded(px(8.))
                     .text_sm()
-                    .when(!compact, |d| {
-                        d.child(icon(glyph, 16., white(if on { 1. } else { 0.72 })))
-                    })
-                    .child(title)
-                    .when(i == 1 && active > 0, |d| {
-                        d.child(caption(active.to_string()))
-                    })
-                    .when(!glass && on, |d| d.bg(rgb(0x493f6c)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(white(if on { 0.98 } else { 0.74 }))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(rgba(0xdab08024)))
+                    .hover(|d| d.bg(white(0.12)).text_color(white(1.)))
+                    .child(icon(
+                        glyph,
+                        15.,
+                        if on {
+                            Hsla::from(rgb(0xf3ce99))
+                        } else {
+                            white(0.62)
+                        },
+                    ))
+                    .child(name)
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if i >= 4 {
+                        if matches!(i, 4 | 5) {
                             s.focus.focus(w, cx);
                         }
                         s.action(Page(i), cx);
-                        cx.notify()
+                        cx.notify();
                     })),
             );
         }
-        let strip = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(px(2.))
-            .px(px(8.))
-            .pt(px(8.))
-            .pb(px(4.));
-        let strip = if glass && self.page < 4 {
-            horizon::pill_strip("home-tabs", self.page, 38., 8., strip, tabs)
-        } else {
-            strip.children(tabs)
-        };
-        let mut page = div().px_8().pb_6().flex().flex_col();
+        let mut page = div().px(px(22.)).pb(px(19.)).flex().flex_col();
         match self.page {
             0 => {
                 page = page
-                    .child(
-                        row(
-                            "Engine",
-                            if engine {
-                                "Runtime located"
-                            } else {
-                                "Import the selected executable"
-                            },
-                        )
-                        .child(self.button("Nightly", Runtime(false), !p.light, cx))
-                        .child(self.button(
-                            "Light",
-                            Runtime(true),
-                            p.light,
-                            cx,
-                        )),
-                    )
-                    .child(
-                        row(
-                            "Renderer",
-                            if p.light {
-                                "Fixed-function OpenGL"
-                            } else {
-                                "Use engine settings or override for this profile"
-                            },
-                        )
-                        .when(!p.light, |d| {
-                            d.child(self.button(
-                                if p.vulkan { "Vulkan" } else { "Automatic" },
-                                Renderer,
-                                p.vulkan,
-                                cx,
-                            ))
-                        }),
-                    )
+                    .child(section(
+                        "Expedition overview",
+                        "This profile has its own configuration and saves.",
+                    ))
                     .child(
                         row(
                             "Game assets",
                             if resources {
-                                l.assets.display().to_string()
+                                "Swordigo resources linked"
                             } else {
-                                "Drop an APK, ZIP or extracted resources folder here".into()
+                                "Import a Swordigo APK or resource folder"
                             },
                         )
                         .child(self.button(
-                            "Profile folder",
-                            Folder,
+                            if resources {
+                                "Open profile"
+                            } else {
+                                "Import file"
+                            },
+                            if resources { Folder } else { Pick(false) },
                             false,
+                            cx,
+                        )),
+                    )
+                    .child(row(
+                        "Runtime",
+                        if engine {
+                            format!("{runtime} · {}", renderer.label())
+                        } else {
+                            "Selected engine not found".into()
+                        },
+                    ));
+            }
+            6 if self.engine_tab => {
+                let label = if self.stop.is_some() {
+                    "Stop the game to edit here. Use the in-game settings for supported live changes."
+                } else {
+                    "Saved to the selected profile. Changes apply on the next game launch."
+                };
+                page = page.child(section("Engine & display", label)).child(
+                    row(
+                        "Runtime",
+                        if engine {
+                            "Runtime located"
+                        } else {
+                            "Import the selected executable"
+                        },
+                    )
+                    .child(self.button("Nightly", Runtime(false), !p.light, cx))
+                    .child(self.button("Light", Runtime(true), p.light, cx)),
+                );
+                if p.light {
+                    page = page.child(row(
+                        "Renderer",
+                        "Light uses fixed-function OpenGL. Vulkan and OpenGL 3.3 require Nightly.",
+                    ));
+                } else {
+                    page = page.child(
+                        row(
+                            "Renderer",
+                            "Vulkan is the default. Waygate does not accept an OpenGL fallback.",
+                        )
+                        .children(Renderer::ALL.iter().map(|&r| {
+                            self.button(r.label(), Native(Change::Renderer(r)), r == renderer, cx)
+                        })),
+                    );
+                }
+                page = page.child(
+                    row("Window mode", "How the game window opens on desktop.").children(
+                        engine_settings::WindowMode::ALL.iter().map(|&mode| {
+                            self.button(
+                                mode.label(),
+                                WindowMode(mode),
+                                mode == p.launch_options.window,
+                                cx,
+                            )
+                        }),
+                    ),
+                );
+                if renderer == Renderer::Vulkan {
+                    let pv = settings.vulkan == VulkanPreset::ProVanilla;
+                    let choices = VulkanPreset::ALL
+                        .iter()
+                        .copied()
+                        .filter(|q| *q != VulkanPreset::Auto);
+                    page = page
+                        .child(section(
+                            "Vulkan graphics",
+                            "Quality presets are separate from adaptive performance.",
+                        ))
+                        .child(
+                            row(
+                                "Quality preset",
+                                if settings.vulkan == VulkanPreset::Auto {
+                                    "The engine maps legacy Auto to Balanced on desktop."
+                                } else {
+                                    "Select the starting shader and quality tier."
+                                },
+                            )
+                            .children(choices.map(|q| {
+                                self.button(
+                                    q.label(),
+                                    Native(Change::Vulkan(q)),
+                                    q == settings.vulkan
+                                        || q == VulkanPreset::Balanced
+                                            && settings.vulkan == VulkanPreset::Auto,
+                                    cx,
+                                )
+                            })),
+                        );
+                    if !pv {
+                        let perf = settings.performance;
+                        page = page
+                            .child(
+                                row(
+                                    "Render resolution cap",
+                                    "Limits internal world resolution; the HUD stays native.",
+                                )
+                                .child(self.button(
+                                    perf.cap_label(),
+                                    Native(Change::Performance(engine_settings::Performance {
+                                        mode: perf.cycle_cap(),
+                                        ..perf
+                                    })),
+                                    false,
+                                    cx,
+                                )),
+                            )
+                            .child(
+                                row(
+                                    "Adaptive quality",
+                                    "Adjusts quality and world resolution within the cap.",
+                                )
+                                .child(self.button(
+                                    if perf.adaptive { "On" } else { "Off" },
+                                    Native(Change::Performance(engine_settings::Performance {
+                                        adaptive: !perf.adaptive,
+                                        ..perf
+                                    })),
+                                    perf.adaptive,
+                                    cx,
+                                )),
+                            );
+                        if perf.adaptive {
+                            page = page.child(
+                                row(
+                                    "GPU budget target",
+                                    "Target for adaptive quality. This does not limit frame rate.",
+                                )
+                                .children(
+                                    engine_settings::BUDGETS.iter().map(|&fps| {
+                                        self.button(
+                                            format!("{fps} FPS"),
+                                            Budget(fps),
+                                            fps == p.launch_options.target(),
+                                            cx,
+                                        )
+                                    }),
+                                ),
+                            );
+                        }
+                    }
+                    page = page.child(
+                        row(
+                            "GPU timing samples",
+                            "Writes periodic Vulkan performance measurements to the session log.",
+                        )
+                        .child(self.button(
+                            if p.launch_options.trace { "On" } else { "Off" },
+                            GpuTrace(!p.launch_options.trace),
+                            p.launch_options.trace,
+                            cx,
+                        )),
+                    );
+                } else if renderer == Renderer::Gl3 {
+                    page = page
+                        .child(section(
+                            "OpenGL graphics",
+                            "Uses ReCaver's native programmable renderer presets.",
+                        ))
+                        .child(
+                            row(
+                                "Quality preset",
+                                "Select the OpenGL 3.3 shader and quality tier.",
+                            )
+                            .children(GlPreset::ALL.iter().map(|&q| {
+                                self.button(q.label(), Native(Change::Gl(q)), q == settings.gl, cx)
+                            })),
+                        );
+                }
+                if renderer == Renderer::Vulkan && settings.vulkan == VulkanPreset::ProVanilla {
+                    page = page.child(
+                        row(
+                            "Pro Vanilla MSAA",
+                            "Multisample antialiasing for the Pro Vanilla preset.",
+                        )
+                        .child(self.button(
+                            if settings.msaa { "On" } else { "Off" },
+                            Native(Change::Msaa(!settings.msaa)),
+                            settings.msaa,
+                            cx,
+                        )),
+                    );
+                }
+                page = page
+                    .child(section("Gameplay", "Options shared with ReLaunch."))
+                    .child(
+                        row(
+                            "Original pause menu",
+                            "Use the Swordigo-style pause menu instead of the ReCaver menu.",
+                        )
+                        .child(self.button(
+                            if settings.original_pause { "On" } else { "Off" },
+                            Native(Change::OriginalPause(!settings.original_pause)),
+                            settings.original_pause,
+                            cx,
+                        )),
+                    )
+                    .child(section(
+                        "Diagnostics",
+                        "Optional developer tools for this profile.",
+                    ))
+                    .child(
+                        row(
+                            "Console & F3 overlay",
+                            "Opt in to ReCaver’s console, F3 and Shift+F3 shortcuts.",
+                        )
+                        .child(self.button(
+                            if p.launch_options.debug_tools {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            DebugTools(!p.launch_options.debug_tools),
+                            p.launch_options.debug_tools,
+                            cx,
+                        )),
+                    );
+            }
+            6 => {
+                page = page
+                    .child(section(
+                        "Appearance",
+                        "Customize the launcher without changing the game.",
+                    ))
+                    .child(
+                        row(
+                            "Frosted glass",
+                            "Blur behind panels. The artwork stays visible in either mode.",
+                        )
+                        .child(self.button(
+                            if glass { "On" } else { "Off" },
+                            Glass,
+                            glass,
                             cx,
                         )),
                     )
                     .child(
                         row(
-                            "New profile",
-                            "Copy the current mod configuration with fresh engine saves",
+                            "Background animation",
+                            "Sword sparks and fireflies. Turn off to keep a still scene.",
                         )
                         .child(self.button(
-                            "Duplicate",
-                            Duplicate,
+                            if l.reduce_motion { "Off" } else { "On" },
+                            Motion,
+                            !l.reduce_motion,
+                            cx,
+                        )),
+                    )
+                    .child(
+                        row(
+                            "Desktop shortcut",
+                            format!("Find Waygate in your {}.", desktop::menu()),
+                        )
+                        .child(self.button(
+                            format!("Add to {}", desktop::menu()),
+                            RegisterDesktop,
+                            false,
+                            cx,
+                        )),
+                    )
+                    .child(section(
+                        "Files",
+                        "Link shared assets or add a profile from a local file.",
+                    ))
+                    .child(
+                        row(
+                            "Import",
+                            "Choose an APK, ZIP, runtime executable, or trusted mod folder.",
+                        )
+                        .child(self.button("Import file", Pick(false), false, cx))
+                        .child(self.button(
+                            "Import folder",
+                            Pick(true),
                             false,
                             cx,
                         )),
@@ -827,7 +1310,7 @@ impl Render for Home {
                         .items_center()
                         .gap_3()
                         .pt_4()
-                        .child(self.art(e.art.as_ref(), 44.))
+                        .child(self.art(e.art.as_ref(), false, 44.))
                         .child(
                             div()
                                 .flex_1()
@@ -923,7 +1406,7 @@ impl Render for Home {
                         .items_center()
                         .gap_3()
                         .pt_4()
-                        .child(self.art(profile.artwork.as_ref(), 48.))
+                        .child(self.art(profile.artwork.as_ref(), profile.mods.is_empty(), 48.))
                         .child(
                             div()
                                 .flex_1()
@@ -949,12 +1432,12 @@ impl Render for Home {
                                 ))),
                         );
                     card = card.child(self.button("Open", Profile(i), l.selected == i, cx));
-                    if profile.blocked.is_none() {
+                    if profile.blocked_reason().is_none() {
                         card = card.child(self.button("Play", LaunchProfile(i), false, cx))
                     }
                     page = page.child(card);
-                    if let Some(reason) = &profile.blocked {
-                        page = page.child(caption(reason.clone()).text_color(rgb(0xffce92)))
+                    if let Some(reason) = profile.blocked_reason() {
+                        page = page.child(caption(reason.to_owned()).text_color(rgb(0xffce92)))
                     }
                     page = page.child(
                         div()
@@ -1008,24 +1491,9 @@ impl Render for Home {
             .items_center()
             .gap_3()
             .flex_none()
-            .h(px(48.))
-            .child(
-                glass::plate(14.)
-                    .id("waygate-home")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.page = 0;
-                        cx.notify()
-                    }))
-                    .w(px(76.))
-                    .h(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("game-controller-01", 22., white(0.9))),
-            )
+            .h(px(40.))
             .child(nav)
-            .when(self.page >= 4 && !compact, |d| {
+            .when(matches!(self.page, 4 | 5) && !compact, |d| {
                 d.child(
                     div()
                         .id("search")
@@ -1053,36 +1521,42 @@ impl Render for Home {
                 )
             })
             .child(div().flex_1())
-            .when(
-                self.page < 4 && window.viewport_size().width > px(1000.),
-                |d| {
-                    d.child(self.button("Import file", Pick(false), false, cx))
-                        .child(self.button("Import folder", Pick(true), false, cx))
-                },
-            )
-            .when(!narrow, |d| {
-                d.child(self.button(if glass { "Glass" } else { "Performance" }, Mode, false, cx))
+            .when(!compact && self.page != 6, |d| {
+                d.child(
+                    self.button("Import file", Pick(false), false, cx)
+                        .h(px(32.)),
+                )
+                .child(
+                    self.button("Import folder", Pick(true), false, cx)
+                        .h(px(32.)),
+                )
             });
         let mut hero = div()
             .flex()
             .flex_col()
             .justify_center()
             .flex_none()
-            .h(px(
-                (height * 0.655 - 74.).clamp(222., height.max(500.) - 280.)
-            ))
+            .h(px((height * 0.42).clamp(240., 320.)))
             .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf0c695))
+                    .child("W A Y G A T E   /   A C T I V E   P R O F I L E"),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(self.art(p.artwork.as_ref(), 56.))
+                    .child(self.art(p.artwork.as_ref(), p.mods.is_empty(), 60.))
                     .child(
                         div()
                             .font_family(horizon_theme::glass::DISPLAY_FONT)
                             .text_size(px(if compact { 28. } else { 42. }))
-                            .line_height(px(58.))
+                            .line_height(px(53.))
+                            .max_w(px(if compact { 280. } else { 450. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .child(p.title.clone()),
@@ -1092,7 +1566,9 @@ impl Render for Home {
                 div().flex().child(
                     div()
                         .rounded_lg()
-                        .bg(gpui::black().opacity(0.27))
+                        .bg(rgba(0x121725a8))
+                        .border_1()
+                        .border_color(white(0.10))
                         .px_3()
                         .py_1()
                         .text_sm()
@@ -1119,7 +1595,7 @@ impl Render for Home {
                     .flex()
                     .gap(px(10.))
                     .items_center()
-                    .when(p.blocked.is_none() || active == 0, |d| {
+                    .when(p.blocked_reason().is_none() || active == 0, |d| {
                         d.child(self.button(
                             if self.stop.is_some() {
                                 "Stop game"
@@ -1131,18 +1607,18 @@ impl Render for Home {
                             cx,
                         ))
                     })
-                    .when(p.blocked.is_some() && active > 0, |d| {
+                    .when(p.blocked_reason().is_some() && active > 0, |d| {
                         d.child(self.button("Desktop port required", Page(5), false, cx))
                     })
                     .child(
                         self.button("", Folder, false, cx)
-                            .size(px(56.))
-                            .rounded(px(14.)),
+                            .size(px(48.))
+                            .rounded(px(10.)),
                     )
                     .child(
                         self.button("", Duplicate, false, cx)
-                            .size(px(56.))
-                            .rounded(px(14.)),
+                            .size(px(48.))
+                            .rounded(px(10.)),
                     ),
             );
         if let Some(t) = self.elapsed {
@@ -1153,50 +1629,79 @@ impl Render for Home {
                 secs % 60
             )))
         }
-        let panel = glass::plate(20.)
+        let panel = glass::plate(14.)
+            .when(self.page == 0 && !compact, |d| d.max_w(px(560.)))
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .when(self.page < 4, |d| d.child(strip))
+            .when(self.page == 6, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px(px(22.))
+                        .pt_3()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(white(0.09))
+                        .child(self.button("Engine", SettingsTab(true), self.engine_tab, cx))
+                        .child(self.button("Launcher", SettingsTab(false), !self.engine_tab, cx)),
+                )
+            })
             .child(
                 div()
-                    .id(("content", self.page))
+                    .id((
+                        "content",
+                        self.page * 2 + usize::from(self.page == 6 && self.engine_tab),
+                    ))
                     .flex_1()
                     .overflow_y_scroll()
                     .child(page),
+            );
+        let footer = div()
+            .flex()
+            .flex_none()
+            .h(px(26.))
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(rgb(if self.stop.is_some() {
+                        0x85d1b7
+                    } else {
+                        0xe8b67a
+                    })),
             )
             .child(
                 div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .px_6()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(white(0.08))
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(rgb(if self.stop.is_some() {
-                                0x4ade80
-                            } else {
-                                0xad99ff
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(white(0.76))
-                            .child(self.message.clone()),
-                    ),
-            );
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(white(0.73))
+                    .child(self.message.clone()),
+            )
+            .child(div().text_xs().text_color(white(0.51)).child(if self.busy {
+                "WORKING"
+            } else {
+                "LOCAL LIBRARY"
+            }));
         div()
             .id("home")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
-                if s.page < 4 {
+                if s.native_warning.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.action(CommandUi::NativeDecision(false), cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if !matches!(s.page, 4 | 5) {
                     return;
                 }
                 match e.keystroke.key.as_str() {
@@ -1212,23 +1717,10 @@ impl Render for Home {
             }))
             .relative()
             .size_full()
-            .bg(rgb(0x0a0919))
+            .bg(rgb(0x101221))
             .text_color(white(1.))
             .font_family(horizon_theme::FONT)
-            .when(glass, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .child(self.scene.clone()),
-                )
-                .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
-                    s.scene.update(cx, |scene, cx| {
-                        scene.point(e.position, w.viewport_size(), cx)
-                    })
-                }))
-            })
+            .child(self.scene.clone())
             .on_drop(
                 cx.listener(|s, paths: &ExternalPaths, _, cx| s.import(paths.paths().to_vec(), cx)),
             )
@@ -1238,15 +1730,14 @@ impl Render for Home {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .p(px(14.))
-                    .gap(px(12.))
-                    .child(header)
+                    .child(self.titlebar(cx))
                     .child(
                         div()
                             .flex()
                             .flex_1()
                             .min_h_0()
-                            .gap(px(if compact { 12. } else { 30. }))
+                            .gap(px(14.))
+                            .p(px(14.))
                             .child(rail)
                             .child(
                                 div()
@@ -1254,12 +1745,17 @@ impl Render for Home {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .when(!compact, |d| d.pr_4())
-                                    .when(self.page < 4, |d| d.child(hero))
-                                    .child(panel),
+                                    .gap(px(8.))
+                                    .child(header)
+                                    .when(self.page == 0, |d| d.child(hero))
+                                    .child(panel)
+                                    .child(footer),
                             ),
                     ),
             )
+            .when_some(self.native_warning.as_ref(), |root, warning| {
+                root.child(self.native_warning_overlay(warning, cx))
+            })
     }
 }
 pub fn run(lib: Library) {
@@ -1292,31 +1788,58 @@ pub fn run(lib: Library) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Caver Waygate".into()),
+                        title: Some(desktop::NAME.into()),
+                        appears_transparent: true,
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(520.), px(610.))),
+                    window_decorations: Some(WindowDecorations::Client),
+                    is_resizable: false,
+                    is_minimizable: true,
+                    app_id: Some(desktop::ID.into()),
+                    icon: image::load_from_memory(desktop::ICON)
+                        .ok()
+                        .map(|img| Arc::new(img.into_rgba8())),
+                    app_owns_titlebar_drag: true,
+                    window_min_size: Some(bounds.size),
                     ..Default::default()
                 },
-                move |_, cx| {
+                move |window, cx| {
                     cx.new(move |cx| {
+                        let scene = cx.new(|_| Dusk::new());
+                        scene.update(cx, |d, _| {
+                            d.set_motion(!lib.reduce_motion && window.is_window_active())
+                        });
+                        cx.observe_window_activation(window, |s: &mut Home, w, cx| {
+                            s.scene.update(cx, |d, cx| {
+                                d.set_motion(!s.lib.reduce_motion && w.is_window_active());
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                         let (sender, events) = channel();
                         Home {
                             detail: None,
                             query: String::new(),
                             focus: cx.focus_handle(),
-                            scene: cx.new(|_| Scene::new()),
-                            banner: Arc::new(Image::from_bytes(
-                                ImageFormat::Webp,
-                                include_bytes!("../assets/relaunch_skyline.webp").to_vec(),
+                            scene,
+                            frost_size: None,
+                            launcher_icon: Arc::new(Image::from_bytes(
+                                ImageFormat::Png,
+                                desktop::ICON.to_vec(),
+                            )),
+                            swordigo_icon: Arc::new(Image::from_bytes(
+                                ImageFormat::Png,
+                                include_bytes!("../assets/swordigo-icon.png").to_vec(),
                             )),
                             page: 0,
+                            engine_tab: true,
                             log: String::new(),
                             elapsed: None,
                             lib,
                             events,
                             sender,
                             stop: None,
+                            native_warning: None,
                             message: "Drop an APK, ZIP or trusted mod folder to import".into(),
                             busy: false,
                         }
