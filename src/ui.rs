@@ -19,6 +19,11 @@ enum CommandUi {
     Glass,
     Motion,
     RegisterDesktop,
+    External(bool),
+    Beta(bool),
+    Update(bool),
+    RegisterEngine(bool),
+    SelectEngine(usize),
     Backup,
     Refresh,
     Install(usize),
@@ -78,6 +83,8 @@ struct Home {
     events: Receiver<UiSessionEvent>,
     sender: Sender<UiSessionEvent>,
     busy: bool,
+    checked: [bool; 2],
+    play_after_check: bool,
 }
 impl Home {
     fn action(&mut self, action: CommandUi, cx: &mut Context<Self>) {
@@ -158,6 +165,13 @@ impl Home {
                     self.message = "Stopping game".into();
                     return;
                 }
+                let idx = self.lib.profile().light as usize;
+                if !self.lib.runtimes.external && !self.checked[idx] {
+                    self.checked[idx] = true;
+                    self.play_after_check = true;
+                    self.action(Update(false), cx);
+                    return;
+                }
                 let lib = self.lib.clone();
                 let events = self.sender.clone();
                 let (tx, rx) = channel();
@@ -183,6 +197,74 @@ impl Home {
             }
             _ if self.stop.is_some() => {
                 self.message = "Stop the game to change profiles".into();
+                return;
+            }
+            External(mode) => self.lib.runtimes.external = mode,
+            Beta(beta) => {
+                self.lib.beta = beta;
+                self.checked = [false; 2];
+            }
+            Update(launcher) => {
+                let (tx, rx) = channel();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(120))
+                            .await;
+                        if !this
+                            .update(cx, |s, cx| {
+                                if let Some((done, total)) = rx.try_iter().last()
+                                    && s.busy
+                                {
+                                    s.message = format!("Downloading · {}%", done * 100u64 / total);
+                                    cx.notify();
+                                }
+                                s.busy
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                self.work(cx, move |lib| {
+                    lib.update(launcher, &|a, b| {
+                        let _ = tx.send((a, b));
+                    })
+                });
+                self.message = "Checking signed catalog…".into();
+                return;
+            }
+            SelectEngine(index) => {
+                let e = &self.lib.runtimes.registered[index];
+                self.lib.engines[e.light as usize] = e.path.clone();
+                self.lib.profiles[self.lib.selected].light = e.light;
+                self.lib.runtimes.external = true;
+            }
+            RegisterEngine(manage) => {
+                let paths = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Run trusted engine to check capabilities".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = paths.await
+                        && let Some(path) = paths.into_iter().next()
+                    {
+                        let _ = this.update(cx, |s, cx| {
+                            s.work(cx, move |lib| {
+                                if manage {
+                                    return lib.manage_local(&path);
+                                }
+                                lib.register(&path)?;
+                                Ok("External engine registered")
+                            })
+                        });
+                    }
+                })
+                .detach();
                 return;
             }
             Pick(folder) => {
@@ -307,15 +389,48 @@ impl Home {
                 s.lib = lib;
                 s.message = msg;
                 s.busy = false;
+                if std::mem::take(&mut s.play_after_check)
+                    && s.lib.engine(s.lib.profile().light).is_file()
+                {
+                    s.action(CommandUi::Play, cx);
+                }
                 cx.notify()
             });
         })
         .detach();
     }
     fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.busy || self.stop.is_some() {
+            return;
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress = count.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if !this
+                    .update(cx, |s, cx| {
+                        let n = progress.load(std::sync::atomic::Ordering::Relaxed);
+                        if s.busy && n > 0 {
+                            s.message = format!("Extracting Swordigo · {n} files");
+                            cx.notify();
+                        }
+                        s.busy
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         self.work(cx, move |lib| {
             for path in paths {
-                lib.import(&path)?;
+                lib.import_progress(&path, &|n| {
+                    count.store(n, std::sync::atomic::Ordering::Relaxed)
+                })?;
             }
             Ok("Import complete")
         })
@@ -568,6 +683,7 @@ impl Home {
         let label = label.into();
         let id = SharedString::from(match &op {
             Profile(i) => format!("profile{i}"),
+            SelectEngine(i) => format!("external-{i}"),
             Install(i) => format!("install{i}"),
             Details(i) => format!("details{i}"),
             LaunchProfile(i) => format!("launch{i}"),
@@ -779,8 +895,8 @@ impl Render for Home {
             .enumerate()
             .filter(|(i, _)| !p.disabled.contains(i))
             .count();
-        let resources = l.assets.join("menu.scene").is_file();
-        let engine = l.engines[p.light as usize].is_file();
+        let resources = !l.assets.as_os_str().is_empty() && l.assets.join("menu.scene").is_file();
+        let engine = l.engine(p.light).is_file();
         let runtime = if p.light { "Light" } else { "Nightly" };
         let settings = l.engine_settings();
         let renderer = settings.renderer(p.light);
@@ -901,26 +1017,35 @@ impl Render for Home {
                         "Expedition overview",
                         "This profile has its own configuration and saves.",
                     ))
-                    .child(
-                        row(
-                            "Game assets",
-                            if resources {
-                                "Swordigo resources linked"
-                            } else {
-                                "Import a Swordigo APK or resource folder"
-                            },
-                        )
-                        .child(self.button(
-                            if resources {
-                                "Open profile"
-                            } else {
-                                "Import file"
-                            },
-                            if resources { Folder } else { Pick(false) },
+                    .child(if resources {
+                        row("Game assets", "Swordigo resources linked").child(self.button(
+                            "Open profile",
+                            Folder,
                             false,
                             cx,
-                        )),
-                    )
+                        ))
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(section(
+                                "Add Swordigo assets",
+                                "Use your own APK, XAPK, APKS or extracted game directory.",
+                            ))
+                            .child(self.button(
+                                "Import Swordigo APK — Recommended",
+                                Pick(false),
+                                true,
+                                cx,
+                            ))
+                            .child(self.button(
+                                "Select existing assets directory",
+                                Pick(true),
+                                false,
+                                cx,
+                            ))
+                    })
                     .child(row(
                         "Runtime",
                         if engine {
@@ -948,20 +1073,109 @@ impl Render for Home {
                     .child(self.button("Nightly", Runtime(false), !p.light, cx))
                     .child(self.button("Light", Runtime(true), p.light, cx)),
                 );
+                page = page.child(
+                    row("Engine management", l.engine(p.light).display().to_string())
+                        .child(self.button("Managed", External(false), !l.runtimes.external, cx))
+                        .child(self.button("External", External(true), l.runtimes.external, cx)),
+                );
+                page = page
+                    .child(
+                        row(
+                            "Update channel",
+                            format!(
+                                "Waygate {} · build {} · #{}",
+                                env!("CARGO_PKG_VERSION"),
+                                env!("WAYGATE_BUILD"),
+                                env!("WAYGATE_ABSOLUTE")
+                            ),
+                        )
+                        .child(self.button("Stable", Beta(false), !l.beta, cx))
+                        .child(self.button("Beta", Beta(true), l.beta, cx)),
+                    )
+                    .child(
+                        row("Launcher", "Close Waygate after staging the update.")
+                            .child(self.button("Update Waygate", Update(true), false, cx)),
+                    );
+                if !l.runtimes.external {
+                    page = page.child(
+                        row("Managed engine", "Checks on first launch of each edition.")
+                            .child(self.button(
+                                if engine {
+                                    "Update engine"
+                                } else {
+                                    "Install engine"
+                                },
+                                Update(false),
+                                false,
+                                cx,
+                            ))
+                            .child(self.button(
+                                "Install local copy",
+                                RegisterEngine(true),
+                                false,
+                                cx,
+                            )),
+                    );
+                }
+                if l.runtimes.external {
+                    page = page.child(
+                        row(
+                            "External engines",
+                            "Registration runs the selected executable.",
+                        )
+                        .child(self.button(
+                            "Register engine",
+                            RegisterEngine(false),
+                            false,
+                            cx,
+                        )),
+                    );
+                    for (i, e) in l.runtimes.registered.iter().enumerate() {
+                        page = page.child(
+                            row(
+                                e.path.display().to_string(),
+                                format!(
+                                    "{} · {} · {}",
+                                    if e.light { "Light" } else { "Nightly" },
+                                    e.platform,
+                                    e.sha256.chars().take(12).collect::<String>()
+                                ),
+                            )
+                            .child(self.button(
+                                "Use",
+                                SelectEngine(i),
+                                l.engine(p.light) == e.path,
+                                cx,
+                            )),
+                        );
+                    }
+                }
                 if p.light {
                     page = page.child(row(
                         "Renderer",
-                        "Light uses fixed-function OpenGL. Vulkan and OpenGL 3.3 require Nightly.",
+                        "Light uses OpenGL 1 (Legacy). Switch to Nightly for Vulkan.",
                     ));
                 } else {
                     page = page.child(
                         row(
                             "Renderer",
-                            "Vulkan is the default. Waygate does not accept an OpenGL fallback.",
+                            "Vulkan is the default. Choose OpenGL 1 for legacy hardware.",
                         )
-                        .children(Renderer::ALL.iter().map(|&r| {
+                        .children(settings.renderers(p.light).map(|r| {
                             self.button(r.label(), Native(Change::Renderer(r)), r == renderer, cx)
                         })),
+                    );
+                    page = page.child(
+                        row(
+                            "Use deprecated rendering backends",
+                            "Show OpenGL 3.3 for compatibility.",
+                        )
+                        .child(self.button(
+                            if settings.deprecated { "On" } else { "Off" },
+                            Native(Change::Deprecated(!settings.deprecated)),
+                            settings.deprecated,
+                            cx,
+                        )),
                     );
                 }
                 page = page.child(
@@ -1074,7 +1288,7 @@ impl Render for Home {
                 } else if renderer == Renderer::Gl3 {
                     page = page
                         .child(section(
-                            "OpenGL graphics",
+                            "OpenGL 3.3 (Deprecated)",
                             "Uses ReCaver's native programmable renderer presets.",
                         ))
                         .child(
@@ -1087,7 +1301,9 @@ impl Render for Home {
                             })),
                         );
                 }
-                if renderer == Renderer::Vulkan && settings.vulkan == VulkanPreset::ProVanilla {
+                if (renderer == Renderer::Vulkan && settings.vulkan == VulkanPreset::ProVanilla)
+                    || (renderer == Renderer::Gl3 && settings.gl == GlPreset::ProVanilla)
+                {
                     page = page.child(
                         row(
                             "Pro Vanilla MSAA",
@@ -1842,6 +2058,8 @@ pub fn run(lib: Library) {
                             native_warning: None,
                             message: "Drop an APK, ZIP or trusted mod folder to import".into(),
                             busy: false,
+                            checked: [false; 2],
+                            play_after_check: false,
                         }
                     })
                 },

@@ -12,13 +12,14 @@ Built with Rust and [GPUI Fast](https://github.com/longbridge/gpui-fast) 0.1.15.
 | --- | --- |
 | Fedora Linux · Wayland | Nightly tested through the GPUI window on an isolated Sway desktop with software Vulkan. |
 | Fedora Linux · X11 | Launcher UI, Nightly OpenGL 3.3 and Light OpenGL ES 1.1 tested in Xvfb. Vulkan sessions were tested separately on Wayland. |
-| Windows and macOS | Planned targets. Builds and runtime behavior are unverified. |
+| Windows x64 | MSVC builds. Session tests under Wine. Native graphics, input and audio require Windows QA. |
+| macOS | Unverified. |
 
 Nightly and Light are selectable per profile. Both completed the Fedora session smoke test.
 
 ## Getting started
 
-Bring a trusted RCSP v1 build of ReCaver and your own Swordigo resources. The repository includes neither the engine executable nor game assets.
+Bring your own Swordigo resources. Until signed desktop catalogs go live, use a trusted local RCSP v1 ReCaver build. The repository includes neither the engine executable nor game assets.
 
 For a Fedora source build, use Rust 1.99 with Cargo, a working Vulkan driver and the development libraries for XCB, xkbcommon, FreeType and Fontconfig. Include `libxkbcommon-x11-devel` for X11 linking.
 
@@ -27,8 +28,8 @@ cargo build --locked --release --target-dir target/waygate-builds
 RECAVER_HOME=/path/to/recaver ./target/waygate-builds/release/waygate
 ```
 
-1. Put `ReCaver-nightly` or `ReCaver-light` in the directory specified by `RECAVER_HOME`, place it beside Waygate, or drop the executable onto the window.
-2. Drop an APK, ZIP or extracted resources directory onto Waygate. Extracted resources are used in place. All profiles share the selected asset source.
+1. In **Settings → Engine & display**, pick Nightly or Light. Managed mode supports a local copy or a signed catalog install. External mode lets you register a trusted executable at its current path. Registration runs its capability probe. Waygate also discovers standard filenames beside the launcher or in `RECAVER_HOME`.
+2. Choose **Import Swordigo APK — Recommended** for an APK, XAPK or APKS bundle, or **Select existing assets directory** for extracted resources. Extracted resources are used in place. All profiles share the selected asset source.
 3. Select **Swordigo** to play without mods. Drop a trusted desktop mod folder or archive containing `mod.toml` or `mod.json` to create a separate modded profile.
 4. Choose the runtime and press **Play**. Use **Stop game** to request a graceful shutdown.
 
@@ -88,6 +89,127 @@ Run `cargo test --locked live_catalogs -- --ignored --nocapture` to fetch both l
 Waygate adapts Horizon's glass rendering and uses its fonts and icons. See [credits, adaptations and third-party licenses](CREDITS.md).
 
 See the [session protocol](docs/RCSP.md) for engine flags, messages and lifecycle events.
+
+### Windows x64
+
+Use the MSVC Rust toolchain, Visual Studio C++ build tools and a Windows SDK
+with FXC for native Release builds. Run `cargo build --locked` and
+`cargo build --locked --release`. Install the x64 Visual C++ runtime on the
+destination. Keep SDL3.dll beside the matching libc++ ReCaver-nightly.exe
+and ReCaver-light.exe. Set RECAVER_HOME to that folder or place them beside
+waygate.exe. Waygate uses %LOCALAPPDATA%\Aevora\CaverWaygate\data.
+
+Run `tools/windows-cross.sh` and `tools/windows-cross.sh --release` with the
+following prerequisites. Set RECAVER_SOURCE for a checkout outside ~/CaverEngine.
+
+For Linux cross builds, install the x86_64-pc-windows-msvc Rust standard
+library. Use clang-cl and llvm-lib for the target CC, CXX and AR, lld-link as
+Cargo's target linker and llvm-rc on PATH. Supply the CRT, UCRT, shared and
+UM include paths in target CFLAGS and CXXFLAGS, and the CRT, UCRT and UM x64
+library directories via target Rust flags (-Lnative). ReCaver's
+windows/build/msvc-sysroot supplies these directories. Add
+`--target x86_64-pc-windows-msvc` to both Cargo commands. Debug and
+cross builds embed the generated HLSL and compile it on the destination.
+
+Run `python tools/session_smoke.py LAUNCHER ENGINE_DIR RESOURCES` in a
+fresh Windows test account, or add `--wine /path/to/wine64` on Linux with
+a disposable initialized WINEPREFIX. The script creates a test library,
+refuses an existing directory and leaves Windows logs for inspection.
+Linux runs use temporary XDG data. Check both editions, the Lua probe,
+renderer, ping and clean exit. Separately exercise the GPUI window on Windows.
+
+## Assets and installations
+
+Waygate validates the shared resources at startup. Imports use a new directory
+under `assets/vanilla-<id>/`. Android `assets/resources/` becomes `resources/`
+and `res/raw/music_<track>.mp3` becomes `music/<track>.mp3`. The desktop
+resolver searches that sibling directory. Split APKs are selected by content.
+Conflicting paths fail closed. Validation checks 916 nonempty files listed in
+`assets/vanilla-files.txt` and nine tracks. This tests layout and completeness,
+not provenance. Different game versions may require a revised baseline.
+An import switches the saved path only after validation. Existing folders stay
+in place. Old generations remain available for manual recovery.
+
+Use `waygate import PATH`, `waygate register-engine PATH` or
+`waygate manage-engine PATH` for local setup. The latter copies the executable
+and the Windows SDL3 DLL. Existing library selections migrate to external mode.
+Managed mode checks the selected edition on first Play each session. An installed
+or discovered executable remains usable if the feed is offline. External mode
+skips engine downloads. Profiles, settings, saves and mods live outside package
+directories. Stop the game before changing installations. Use the stable or
+beta buttons in Engine & display for both products. Launcher updates are manual.
+Close the launcher within 120 seconds after staging. The staged executable
+waits for the session lock, keeps a sibling hard-link backup, replaces the
+launcher, checks its version command and restarts it. Installation needs a
+writable directory supporting hard links and the standard executable name.
+Keep the previous binary until you have checked GPUI startup. With Waygate
+closed, rename the previous binary back to the standard name for manual recovery.
+
+## Publisher workflow
+
+Waygate takes its semantic version from Cargo.toml. Increment `release-build`
+for each distributed launcher build, including prereleases. The locked
+`.waygate-build` counter gives local builds a checkout-specific absolute number.
+The publisher sequence is separate. For an official build set
+`WAYGATE_DISTRIBUTION=beta` or `stable` before Cargo runs. Check
+`waygate --version-json` on the target platform. Supply the release build,
+not the checkout counter, to reserve. ReCaver uses its own version and
+monotonically increasing engine build. Do not reuse another checkout's local
+counter as a global release sequence.
+
+Run from CaverWaygate with Python 3.11+, OpenSSL and the sibling CaverEngine
+checkout (or set `RECAVER_SOURCE`). The publisher imports the ReLaunch signing,
+verification and GitHub utilities. Back up the separate desktop SQLite database
+and adjacent packages. Keep the channel key outside both repositories.
+The following example is for a beta Linux launcher. Substitute the
+**sequence printed by reserve** for N. For an engine use product recaver,
+edition nightly or light and the corresponding ReCaver executable. Use
+windows-x86_64 for Windows and include SDL3.dll and LICENSE-LLVM.txt with each
+Windows engine. Include applicable notices using LICENSE*.txt filenames.
+Never package vanilla assets or profile data.
+
+```sh
+export LEDGER="$HOME/.local/state/caver-waygate/publisher/desktop.sqlite"
+python3 tools/desktop_release.py reserve waygate --ledger "$LEDGER" \
+  --channel beta --platform linux-x86_64 --edition launcher --version 0.1.0 --build 1
+python3 tools/desktop_release.py package waygate --ledger "$LEDGER" --sequence N \
+  --files target/release/waygate
+python3 tools/desktop_release.py inspect waygate --ledger "$LEDGER" --sequence N
+python3 tools/desktop_release.py seal waygate --ledger "$LEDGER" --sequence N --key "$CHANNEL_KEY"
+```
+
+Inspect checks ZIP contents and executable architecture. Verify the actual
+version, license inventory, RCSP capabilities and smoke results separately
+before sealing. Signing checks the pinned ReLaunch channel public key.
+Each product reserves its own sequence across channels, platforms and editions.
+The client pins the channel key, checks catalog expiry, sequence and build
+floors, verifies package size and SHA-256, then probes the staged executable.
+Catalog paths on the SDK gh-pages branch are
+`update/desktop/PRODUCT/CHANNEL/PLATFORM/EDITION/catalog`. Release tags use
+`desktop-PRODUCT-CHANNEL-ARTIFACT` and assets use `SHA256.zip`.
+
+Only after explicit authorization for each network write, use the same
+product, ledger and sequence with action `draft` and then `promote`, adding
+`--approve-network-write` to each. Configure gh for TheAevoraLabs/ReCaver-SDK
+and enable immutable releases first. Promotion makes the release public and
+updates the matching Pages file. After deployment run `verify-live` with the
+same product, ledger and sequence. Before 28-day expiry use `renew` or
+`withdraw` with the latest signed sequence and `--key`. Promote the new
+sequence separately after approval. Withdrawal stops future downloads and
+does not uninstall an existing build. Keep Android paths and ledgers unchanged.
+
+### Offline QA
+
+```sh
+cargo test --locked
+python3 tools/test_desktop_release.py
+python3 tools/asset_smoke.py target/debug/waygate /path/to/original-swordigo.apk
+python3 tools/session_smoke.py target/debug/waygate /path/to/engines /path/to/resources
+```
+
+Asset smoke uses Linux temporary storage and a standard original APK with
+res/raw music. The publisher test uses a disposable key and ledger on Linux.
+Live distribution verification requires an approved release.
 
 ## License
 

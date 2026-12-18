@@ -17,3 +17,9 @@ Bundled fonts include [Geist](vendor/horizon/horizon-theme/fonts/OFL-Geist.txt),
 ## ReLaunch and the community
 
 The Waygate dusk image is a crop and color grade of ReLaunch’s skyline from CaverEngine’s Android launcher resources. The square Swordigo profile icon is Touch Foo’s original Android app icon. The Aevora catalog public key comes from CaverEngine’s Android launcher resources. The embedded RSA verification key is the PKCS#1 DER representation of the public PEM. Waygate reads the Aevora and Kiwi catalogs. Mod authors retain ownership of their packages, icons and descriptions. They are downloaded independently and are not part of Waygate's license.
+
+## Windows backend
+
+The vendored gpui-fast-windows 0.1.15 retains its Apache 2.0 license.
+Waygate makes Direct Manipulation optional and embeds generated HLSL in
+Debug and cross builds. Native Windows Release builds retain FXC compilation.

@@ -95,6 +95,10 @@ pub struct Library {
     pub selected: usize,
     pub assets: PathBuf,
     pub engines: [PathBuf; 2],
+    #[serde(default)]
+    pub runtimes: crate::engines::Engines,
+    #[serde(default)]
+    pub beta: bool,
     #[serde(default, alias = "performance")]
     pub solid_panels: bool,
     #[serde(default)]
@@ -293,6 +297,7 @@ fn unpack(file: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
+        crate::assets::safe_path(entry.name())?;
         let name = entry.enclosed_name().ok_or("Unsafe archive path")?;
         if entry.is_symlink() {
             return Err("Archive contains links".into());
@@ -308,6 +313,19 @@ fn unpack(file: &Path, dst: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn engine_command(exe: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new(exe);
+        // CREATE_NO_WINDOW keeps the console engine's inherited RCSP pipes.
+        command.creation_flags(0x08000000);
+        command
+    }
+    #[cfg(not(windows))]
+    Command::new(exe)
+}
+
 impl Library {
     pub fn open() -> Result<Self> {
         let dirs = directories::ProjectDirs::from("org", "Aevora", "CaverWaygate")
@@ -316,7 +334,13 @@ impl Library {
         fs::create_dir_all(&root)?;
         let file = root.join("library.json");
         let mut lib: Self = if file.exists() {
-            serde_json::from_slice(&fs::read(file)?)?
+            let data: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+            let legacy = data.get("runtimes").is_none();
+            let mut saved: Self = serde_json::from_value(data)?;
+            if legacy && saved.engines.iter().any(|e| !e.as_os_str().is_empty()) {
+                saved.runtimes.external = true;
+            }
+            saved
         } else {
             Self {
                 profiles: vec![Profile {
@@ -350,11 +374,17 @@ impl Library {
                 }
             }
         }
+        if crate::assets::validate(&lib.assets).is_err() {
+            lib.assets.clear();
+        }
         Ok(lib)
     }
     pub fn save(&self) -> Result<()> {
-        let tmp = self.root.join("library.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let tmp = self.root.join(format!("library-{}.tmp", stamp()));
+        let mut output = fs::File::create_new(&tmp)?;
+        output.write_all(&serde_json::to_vec_pretty(self)?)?;
+        output.sync_all()?;
+        drop(output);
         fs::rename(tmp, self.root.join("library.json"))?;
         Ok(())
     }
@@ -455,7 +485,7 @@ impl Library {
         Ok(())
     }
     pub fn import(&mut self, path: &Path) -> Result<()> {
-        self.import_package(path, None)
+        self.import_progress(path, &|_| {})
     }
     pub fn import_package(
         &mut self,
@@ -475,6 +505,7 @@ impl Library {
             && p.is_file()
             && matches!(name.as_str(), "ReCaver-nightly" | "ReCaver-light")
         {
+            self.runtimes.external = true;
             self.engines[name.ends_with("light") as usize] = p;
             return self.save();
         }
@@ -502,14 +533,21 @@ impl Library {
             if listing.is_some() {
                 return Err("Downloaded package has no mod manifest".into());
             }
-            self.assets = resources(&p).ok_or("Expected resources or a mod manifest")?;
+            let selected = resources(&p).ok_or("Expected resources or a mod manifest")?;
+            crate::assets::validate(&selected)?;
+            let old = self.assets.clone();
+            self.assets = selected;
             if let Some(stage) = extracted.take() {
                 let relative = self.assets.strip_prefix(&stage.0)?.to_owned();
                 let installed = self.root.join(format!("assets-{}", stamp()));
                 fs::rename(&stage.0, &installed)?;
                 self.assets = installed.join(relative);
             }
-            return self.save();
+            if let Err(e) = self.save() {
+                self.assets = old;
+                return Err(e);
+            }
+            return Ok(());
         }
         let m = manifest(&dirs[0])?;
         let meta = if m.meta.id.is_some() || m.meta.name.is_some() {
@@ -640,26 +678,19 @@ impl Library {
     ) -> Result<LaunchOutcome> {
         let profile = self.profile();
         let d = self.dir();
-        let exe = &self.engines[profile.light as usize];
+        let exe = self.engine(profile.light);
         if !exe.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());
         }
-        let cap = Command::new(exe).arg("--capabilities-json").output()?;
-        let info: serde_json::Value =
-            serde_json::from_slice(&cap.stdout).map_err(|_| "Engine lacks session support")?;
-        if info["variant"] != if profile.light { "light" } else { "nightly" }
-            || !cap.status.success()
-            || info["rcsp"] != 1
-            || info["explicitMods"] != true
-        {
-            return Err("Incompatible engine".into());
+        let (light, native_preflight) = crate::engines::probe(exe)?;
+        if light != profile.light {
+            return Err("Wrong engine edition for this profile".into());
         }
-        let native_preflight = info["nativeModPreflight"] == true;
         if self.assets.as_os_str().is_empty() {
             return Err("Import game assets first".into());
         }
         let assets = resources(&self.assets).ok_or("Import game assets first")?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = engine_command(exe);
         for (flag, dir) in [
             ("--data-dir", "data"),
             ("--save-dir", "saves"),
@@ -739,6 +770,8 @@ impl Library {
         let mut awaiting_decision = false;
         let mut cancelled = false;
         let mut refusal = None;
+        let mut stopping = None;
+        let shutdown_timeout = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
         loop {
             for signal in renders.try_iter() {
                 // In-game settings may intentionally switch backends after a successful boot.
@@ -806,11 +839,12 @@ impl Library {
             if pong && confirmed && !connected && !awaiting_decision && !cancelled {
                 connected = true;
                 if smoke {
+                    stopping = Some(std::time::Instant::now() + shutdown_timeout);
                     let _ = input.write_all(b"Q");
                 }
                 status(LaunchStatus::Message("pong".into()));
             }
-            if connected && !smoke && std::time::Instant::now() >= next_ping {
+            if connected && stopping.is_none() && !smoke && std::time::Instant::now() >= next_ping {
                 let _ = input.write_all(b"?");
                 next_ping = std::time::Instant::now() + std::time::Duration::from_secs(5);
             }
@@ -820,7 +854,8 @@ impl Library {
                     awaiting_decision = false;
                     deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                 }
-                Ok(SessionCommand::Stop) => {
+                Ok(SessionCommand::Stop) if stopping.is_none() => {
+                    stopping = Some(std::time::Instant::now() + shutdown_timeout);
                     let _ = input.write_all(b"Q");
                     if awaiting_decision {
                         awaiting_decision = false;
@@ -857,6 +892,11 @@ impl Library {
                 }
                 break;
             }
+            if stopping.is_some_and(|end| std::time::Instant::now() >= end) {
+                game.kill()?;
+                game.wait()?;
+                return Err("Engine did not respond to shutdown and was terminated".into());
+            }
             if !connected && std::time::Instant::now() >= deadline {
                 let _ = game.kill();
                 let _ = game.wait();
@@ -889,7 +929,7 @@ fn backend_line(line: &str) -> Option<Option<Renderer>> {
 
 fn backend_failure(renderer: Renderer) -> String {
     if renderer == Renderer::Vulkan {
-        "Vulkan did not initialize. Waygate stopped the launch without accepting an OpenGL fallback. Check the session log, Vulkan driver, or explicitly choose OpenGL 3.3.".into()
+        "Vulkan did not initialize. Waygate stopped the launch without accepting an OpenGL fallback. Check the session log and Vulkan driver, or select OpenGL 1 (Legacy) in Engine & display.".into()
     } else {
         format!(
             "{} did not initialize. Check the session log.",
@@ -987,7 +1027,8 @@ printf '%s\n' '[Renderer] Active backend vulkan' >&2
 printf '%s\n' 'RCSP/1 ready'
 [ "$(head -c 1)" = '?' ] || exit 1
 printf '%s\n' 'RCSP/1 pong'
-[ "$(head -c 1)" = Q ]
+[ "$(head -c 1)" = Q ] || exit 1
+if [ -f hang ]; then exec sleep 30; fi
 "#,
         )?;
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
@@ -1033,6 +1074,24 @@ printf '%s\n' 'RCSP/1 pong'
         let (_tx, rx) = channel();
         let error = lib.launch(true, |_| {}, rx).unwrap_err();
         assert!(error.to_string().contains("cannot approve"));
+        assert!(!marker.exists());
+        fs::write(lib.dir().join("hang"), b"")?;
+        let (tx, rx) = channel();
+        let error = lib
+            .launch(
+                false,
+                |event| match event {
+                    LaunchStatus::NativeWarning(_) => tx.send(SessionCommand::Continue).unwrap(),
+                    LaunchStatus::Message(m) if m == "pong" => {
+                        tx.send(SessionCommand::Stop).unwrap()
+                    }
+                    _ => {}
+                },
+                rx,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("terminated"));
+        fs::remove_file(&marker)?;
         assert!(!marker.exists());
         Ok(())
     }
@@ -1124,6 +1183,21 @@ printf '%s\n' 'RCSP/1 pong'
                 zip.write_all(b"fixture")?;
                 if file == "unsafe.zip" {
                     break;
+                }
+            }
+            if file != "unsafe.zip" {
+                for name in crate::assets::BASELINE
+                    .lines()
+                    .filter(|n| !matches!(*n, "menu.scene" | "gamedata.gdata"))
+                    .map(|n| format!("assets/resources/{n}"))
+                    .chain(
+                        crate::assets::MUSIC
+                            .iter()
+                            .map(|t| format!("assets/music/{t}.mp3")),
+                    )
+                {
+                    zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+                    zip.write_all(b"fixture")?;
                 }
             }
             zip.finish()?;

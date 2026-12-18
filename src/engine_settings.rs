@@ -29,8 +29,8 @@ macro_rules! choices {
 
 choices!(Renderer, Vulkan,
     Vulkan => ("vulkan", "Vulkan"),
-    Gl3 => ("gl3", "OpenGL 3.3"),
-    Es1 => ("es1", "OpenGL ES 1.1"),
+    Es1 => ("es1", "OpenGL 1 (Legacy)"),
+    Gl3 => ("gl3", "OpenGL 3.3 (Deprecated)"),
 );
 
 choices!(VulkanPreset, Auto,
@@ -210,8 +210,11 @@ fn token(path: &Path, name: &str) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
+const DEPRECATED: &str = "deprecated_renderers.txt";
+
 #[derive(Default)]
 pub struct NativeSettings {
+    pub deprecated: bool,
     pub saved_renderer: Option<Renderer>,
     pub vulkan: VulkanPreset,
     pub gl: GlPreset,
@@ -230,6 +233,7 @@ impl NativeSettings {
             })
             .unwrap_or_default();
         Self {
+            deprecated: token(documents, DEPRECATED).as_deref() == Some("on"),
             saved_renderer: token(documents, RENDERER)
                 .as_deref()
                 .and_then(Renderer::parse),
@@ -250,12 +254,21 @@ impl NativeSettings {
         }
     }
 
+    pub fn renderers(&self, light: bool) -> impl Iterator<Item = Renderer> {
+        let deprecated = self.deprecated;
+        Renderer::ALL.iter().copied().filter(move |&r| {
+            if light {
+                r == Renderer::Es1
+            } else {
+                r != Renderer::Gl3 || deprecated
+            }
+        })
+    }
+
     pub fn renderer(&self, light: bool) -> Renderer {
-        if light {
-            Renderer::Es1
-        } else {
-            self.saved_renderer.unwrap_or_default()
-        }
+        self.renderers(light)
+            .find(|&r| Some(r) == self.saved_renderer)
+            .unwrap_or(if light { Renderer::Es1 } else { Renderer::Vulkan })
     }
 }
 
@@ -266,6 +279,7 @@ pub enum Change {
     Gl(GlPreset),
     Msaa(bool),
     OriginalPause(bool),
+    Deprecated(bool),
     Performance(Performance),
 }
 
@@ -291,6 +305,7 @@ pub fn write(documents: &Path, change: Change) -> Result<()> {
         Change::Renderer(r) => (RENDERER, r.token().to_owned()),
         Change::Vulkan(p) => (VULKAN, p.token().to_owned()),
         Change::Gl(p) => (GL, p.token().to_owned()),
+        Change::Deprecated(on) => (DEPRECATED, status(on).into()),
         Change::Msaa(on) => (MSAA, status(on).into()),
         Change::OriginalPause(on) => (PAUSE, status(on).into()),
         Change::Performance(p) => (
@@ -317,7 +332,7 @@ pub fn write(documents: &Path, change: Change) -> Result<()> {
 
 /// Copy just the native preferences this interface edits, not game progress or logs.
 pub fn copy_preferences(from: &Path, to: &Path) -> Result<()> {
-    for name in [RENDERER, VULKAN, GL, MSAA, PAUSE, PERFORMANCE] {
+    for name in [RENDERER, VULKAN, GL, MSAA, PAUSE, PERFORMANCE, DEPRECATED] {
         match fs::read(from.join(name)) {
             Ok(bytes) => atomic_write(to, name, &bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -341,6 +356,9 @@ mod tests {
         );
         assert_eq!(NativeSettings::load(&saves).renderer(true), Renderer::Es1);
         write(&saves, Change::Renderer(Renderer::Gl3))?;
+        assert_eq!(NativeSettings::load(&saves).renderer(false), Renderer::Vulkan);
+        write(&saves, Change::Deprecated(true))?;
+        assert_eq!(NativeSettings::load(&saves).renderer(false), Renderer::Gl3);
         write(&saves, Change::Vulkan(VulkanPreset::High))?;
         write(&saves, Change::Gl(GlPreset::Ultra))?;
         write(&saves, Change::Msaa(false))?;
@@ -354,7 +372,9 @@ mod tests {
         let copy = root.join("copy");
         copy_preferences(&saves, &copy)?;
         let set = NativeSettings::load(&copy);
-        assert_eq!(set.saved_renderer, Some(Renderer::Gl3));
+        assert_eq!(set.renderer(false), Renderer::Gl3);
+        write(&copy, Change::Deprecated(false))?;
+        assert_eq!(NativeSettings::load(&copy).renderer(false), Renderer::Vulkan);
         assert_eq!(set.vulkan, VulkanPreset::High);
         assert_eq!(set.gl, GlPreset::Ultra);
         assert!(!set.msaa);
@@ -367,6 +387,16 @@ mod tests {
         );
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn renderer_choices_follow_profile_and_runtime() {
+        use Renderer::*;
+        let mut settings = NativeSettings::default();
+        assert!(settings.renderers(false).eq([Vulkan, Es1]));
+        settings.deprecated = true;
+        assert!(settings.renderers(false).eq([Vulkan, Es1, Gl3]));
+        assert!(settings.renderers(true).eq([Es1]));
     }
 
     #[test]
