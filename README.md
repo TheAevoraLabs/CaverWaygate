@@ -29,7 +29,7 @@ RECAVER_HOME=/path/to/recaver ./target/waygate-builds/release/waygate
 ```
 
 1. In **Settings → Engine & display**, pick Nightly or Light. Managed mode supports a local copy or a signed catalog install. External mode lets you register a trusted executable at its current path. Registration runs its capability probe. Waygate also discovers standard filenames beside the launcher or in `RECAVER_HOME`.
-2. Choose **Import Swordigo APK — Recommended** for an APK, XAPK or APKS bundle, or **Select existing assets directory** for extracted resources. Extracted resources are used in place. All profiles share the selected asset source.
+2. Choose **Import Swordigo APK — Recommended** for an APK, APKM, XAPK or APKS bundle, or **Select existing assets directory** for extracted resources. Extracted resources are used in place. All profiles share the selected asset source.
 3. Select **Swordigo** to play without mods. Drop a trusted desktop mod folder or archive containing `mod.toml` or `mod.json` to create a separate modded profile.
 4. Choose the runtime and press **Play**. Use **Stop game** to request a graceful shutdown.
 

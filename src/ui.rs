@@ -1031,7 +1031,7 @@ impl Render for Home {
                             .gap_2()
                             .child(section(
                                 "Add Swordigo assets",
-                                "Use your own APK, XAPK, APKS or extracted game directory.",
+                                "Use your own APK, APKM, XAPK, APKS or extracted game directory.",
                             ))
                             .child(self.button(
                                 "Import Swordigo APK — Recommended",

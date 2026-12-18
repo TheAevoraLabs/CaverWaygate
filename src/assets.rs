@@ -138,7 +138,7 @@ impl Library {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
-        if !path.is_file() || !matches!(ext.as_str(), "apk" | "apks" | "xapk") {
+        if !path.is_file() || !matches!(ext.as_str(), "apk" | "apks" | "xapk" | "apkm") {
             return self.import_package(path, None);
         }
         let shared = self.root.join("assets");

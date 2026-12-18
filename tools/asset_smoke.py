@@ -24,11 +24,27 @@ with tempfile.TemporaryDirectory() as temp:
     if apk is not None:
         active = load(apk)
         with zipfile.ZipFile(apk) as original:
-            imported = [n for n in original.namelist()
-                        if n.startswith("assets/resources/") and not n.endswith("/")]
+            candidates = [original]
+            if apk.suffix.lower() != ".apk":
+                candidates = [zipfile.ZipFile(io.BytesIO(original.read(n)))
+                              for n in original.namelist() if n.lower().endswith(".apk")]
+            imported = 0
+            tracks = 0
+            for candidate in candidates:
+                for name in candidate.namelist():
+                    if name.startswith("assets/resources/") and not name.endswith("/"):
+                        assert (active / name.removeprefix("assets/resources/")).read_bytes() == candidate.read(name)
+                        imported += 1
+                    elif name.startswith("res/raw/music_") and name.lower().endswith((".mp3", ".ogg")):
+                        stem, extension = name.removeprefix("res/raw/music_").rsplit(".", 1)
+                        output = stem.replace("-", "_") + "." + extension.lower()
+                        assert (active.parent / "music" / output).read_bytes() == candidate.read(name)
+                        tracks += 1
+                if candidate is not original:
+                    candidate.close()
             assert imported, "No resources in the original APK fixture"
-            for name in imported:
-                assert (active / name.removeprefix("assets/resources/")).read_bytes() == original.read(name)
+            assert len(json.loads(library.read_text())["profiles"]) == 1, "Bundle was treated as a mod"
+            print(f"{apk.suffix}: {imported} resources and {tracks} music tracks matched exactly")
     partial = root / "partial.apk"
     with zipfile.ZipFile(partial, "w") as z:
         z.writestr("assets/resources/mod/custom.scl", b"scene fixture")
@@ -45,9 +61,12 @@ with tempfile.TemporaryDirectory() as temp:
     with zipfile.ZipFile(split, "w") as tracks, zipfile.ZipFile(base, "w") as main:
         tracks.writestr("res/raw/music_custom-track.OGG", b"optional audio")
         main.writestr("assets/resources/mod/custom.scl", b"scene fixture")
-    for ext in ["xapk","apks"]:
+    for ext in ["xapk", "apks", "apkm"]:
         path = root / ("bundle." + ext)
         with zipfile.ZipFile(path,"w") as z:
+            if ext == "apkm":
+                # APKMirror metadata is not a Waygate mod manifest.
+                z.writestr("info.json", '{"pname":"com.touchfoo.swordigo"}')
             z.writestr("splits/audio.apk",split.getvalue())
             z.writestr("splits/base-master.apk",base.getvalue())
         active = load(path)
@@ -61,4 +80,4 @@ with tempfile.TemporaryDirectory() as temp:
             z.writestr(name,b"broken")
         assert load(bad,False)==active and library.read_bytes()==before
     assert not (root / "escape").exists()
-    print("Partial APK, direct folder, XAPK/APKS, optional music and rollback passed")
+    print("Partial APK, direct folder, XAPK/APKS/APKM, optional music and rollback passed")
