@@ -120,13 +120,12 @@ renderer, ping and clean exit. Separately exercise the GPUI window on Windows.
 
 ## Assets and installations
 
-Waygate validates the shared resources at startup. Imports use a new directory
-under `assets/vanilla-<id>/`. Android `assets/resources/` becomes `resources/`
-and `res/raw/music_<track>.mp3` becomes `music/<track>.mp3`. The desktop
-resolver searches that sibling directory. Split APKs are selected by content.
-Conflicting paths fail closed. Validation checks 916 nonempty files listed in
-`assets/vanilla-files.txt` and nine tracks. This tests layout and completeness,
-not provenance. Different game versions may require a revised baseline.
+Waygate imports the assets present in a user-supplied game archive or folder.
+Android `assets/resources/` becomes `resources/`, and
+`res/raw/music_<track>.mp3` or `.ogg` becomes `music/<track>.<ext>`.
+Split APKs are read by content. Missing files, including music, do not block
+an import. Launching still depends on the assets the engine actually needs.
+Unsafe archive entries and conflicting paths are rejected.
 An import switches the saved path only after validation. Existing folders stay
 in place. Old generations remain available for manual recovery.
 
@@ -207,8 +206,8 @@ python3 tools/asset_smoke.py target/debug/waygate /path/to/original-swordigo.apk
 python3 tools/session_smoke.py target/debug/waygate /path/to/engines /path/to/resources
 ```
 
-Asset smoke uses Linux temporary storage and a standard original APK with
-res/raw music. The publisher test uses a disposable key and ledger on Linux.
+Asset smoke uses Linux temporary storage and synthetic partial APKs and split
+bundles. Supply an original APK to check its extracted files too. The publisher test uses a disposable key and ledger on Linux.
 Live distribution verification requires an approved release.
 
 ## License

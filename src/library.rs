@@ -280,13 +280,13 @@ fn overlay_progress(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 fn resources(p: &Path) -> Option<PathBuf> {
-    [
-        p.to_owned(),
-        p.join("resources"),
-        p.join("assets/resources"),
-    ]
-    .into_iter()
-    .find(|d| d.join("menu.scene").is_file() && d.join("gamedata.gdata").is_file())
+    [p.join("assets/resources"), p.join("resources")]
+        .into_iter()
+        .find(|d| d.is_dir())
+        .or_else(|| {
+            (p.join("menu.scene").is_file() || p.join("gamedata.gdata").is_file())
+                .then(|| p.to_owned())
+        })
 }
 fn unpack(file: &Path, dst: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(fs::File::open(file)?)?;
@@ -533,7 +533,9 @@ impl Library {
             if listing.is_some() {
                 return Err("Downloaded package has no mod manifest".into());
             }
-            let selected = resources(&p).ok_or("Expected resources or a mod manifest")?;
+            // Explicitly selected input can be a partial resource export. In
+            // contrast, startup auto-discovery requires a recognizable layout.
+            let selected = resources(&p).unwrap_or(p);
             crate::assets::validate(&selected)?;
             let old = self.assets.clone();
             self.assets = selected;
@@ -689,7 +691,7 @@ impl Library {
         if self.assets.as_os_str().is_empty() {
             return Err("Import game assets first".into());
         }
-        let assets = resources(&self.assets).ok_or("Import game assets first")?;
+        let assets = &self.assets;
         let mut cmd = engine_command(exe);
         for (flag, dir) in [
             ("--data-dir", "data"),
@@ -1168,45 +1170,20 @@ if [ -f hang ]; then exec sleep 30; fi
         for file in ["source.apk", "source.zip", "unsafe.zip"] {
             let path = root.join(file);
             let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
-            for name in [
-                "assets/resources/menu.scene",
-                "assets/resources/gamedata.gdata",
-            ] {
-                zip.start_file(
-                    if file == "unsafe.zip" {
-                        "../escape"
-                    } else {
-                        name
-                    },
-                    zip::write::SimpleFileOptions::default(),
-                )?;
-                zip.write_all(b"fixture")?;
-                if file == "unsafe.zip" {
-                    break;
-                }
-            }
-            if file != "unsafe.zip" {
-                for name in crate::assets::BASELINE
-                    .lines()
-                    .filter(|n| !matches!(*n, "menu.scene" | "gamedata.gdata"))
-                    .map(|n| format!("assets/resources/{n}"))
-                    .chain(
-                        crate::assets::MUSIC
-                            .iter()
-                            .map(|t| format!("assets/music/{t}.mp3")),
-                    )
-                {
-                    zip.start_file(name, zip::write::SimpleFileOptions::default())?;
-                    zip.write_all(b"fixture")?;
-                }
-            }
+            let name = if file == "unsafe.zip" {
+                "../escape"
+            } else {
+                "assets/resources/only_custom_asset.scl"
+            };
+            zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+            zip.write_all(b"fixture")?;
             zip.finish()?;
             if file == "unsafe.zip" {
                 assert!(lib.import(&path).is_err());
                 assert!(!root.join("escape").exists())
             } else {
                 lib.import(&path)?;
-                assert!(lib.assets.join("menu.scene").exists())
+                assert_eq!(fs::read(lib.assets.join("only_custom_asset.scl"))?, b"fixture");
             }
         }
         let assets = lib.assets.clone();

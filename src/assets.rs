@@ -7,42 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Names common to the original 1.0 and 1.1 APKs and the desktop reference.
-pub(crate) const BASELINE: &str = include_str!("../assets/vanilla-files.txt");
-pub(crate) const MUSIC: &[&str] = &[
-    "1_boss23",
-    "1_dung73",
-    "1_hero2",
-    "1_plaintest2",
-    "2cave2",
-    "gameover",
-    "heartbeat",
-    "momentofwonder",
-    "squire_new2",
-];
-
-fn present(p: &Path) -> bool {
-    p.symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0)
-}
-
+// The supplied game version or mod controls which assets are present.
 pub fn validate(resources: &Path) -> Result<()> {
-    if resources.as_os_str().is_empty() {
-        return Err("Select Swordigo resources".into());
-    }
-    for name in BASELINE.lines() {
-        if !present(&resources.join(name)) {
-            return Err(format!("Missing or empty Swordigo resource: {name}").into());
-        }
-    }
-    for track in MUSIC {
-        if !["music", "../music", "."].iter().any(|d| {
-            ["mp3", "ogg"]
-                .iter()
-                .any(|ext| present(&resources.join(d).join(format!("{track}.{ext}"))))
-        }) {
-            return Err(format!("Missing Swordigo music: {track}.mp3").into());
-        }
+    if resources.as_os_str().is_empty() || !resources.is_dir() {
+        return Err("Select a Swordigo resources directory".into());
     }
     Ok(())
 }
@@ -61,7 +29,7 @@ pub(crate) fn safe_path(name: &str) -> Result<()> {
         || name.contains(['\\', ':', '\0', '*', '?', '"', '<', '>', '|'])
         || name.trim_end_matches('/').split('/').any(|part| {
             let stem = part.split('.').next().unwrap().trim().to_ascii_uppercase();
-            part.is_empty()
+            matches!(part, "" | "." | "..")
                 || part.ends_with(['.', ' '])
                 || part.chars().any(char::is_control)
                 || matches!(
@@ -124,10 +92,14 @@ impl Extraction<'_> {
                     .or_else(|| name.strip_prefix("assets/music/"))
                     .or_else(|| name.strip_prefix("music/"))
                 {
-                    if m.contains('/') || !m.ends_with(".mp3") {
+                    let Some((track, ext)) = m.rsplit_once('.') else {
+                        continue;
+                    };
+                    let ext = ext.to_ascii_lowercase();
+                    if track.contains('/') || !matches!(ext.as_str(), "mp3" | "ogg") {
                         continue;
                     }
-                    format!("music/{}", m.replace('-', "_"))
+                    format!("music/{}.{ext}", track.replace('-', "_"))
                 } else {
                     continue;
                 };
@@ -182,8 +154,11 @@ impl Library {
             progress,
         }
         .read(path, ext != "apk")?;
+        if !pending.0.join("resources").is_dir() && !pending.0.join("music").is_dir() {
+            return Err("No Swordigo assets found in this archive".into());
+        }
         let resources = pending.0.join("resources");
-        validate(&resources)?;
+        fs::create_dir_all(&resources)?;
         let previous = std::mem::replace(&mut self.assets, resources);
         if let Err(err) = self.save() {
             self.assets = previous;

@@ -8,7 +8,8 @@ import sys
 import tempfile
 import zipfile
 
-exe, apk = map(Path, sys.argv[1:])
+exe = Path(sys.argv[1]).resolve()
+apk = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 if sys.platform != "linux":
     raise SystemExit("Run in Linux with isolated XDG data")
 with tempfile.TemporaryDirectory() as temp:
@@ -20,31 +21,44 @@ with tempfile.TemporaryDirectory() as temp:
         assert (proc.returncode == 0) == valid, (path, proc.stderr)
         return Path(json.loads(library.read_text())["assets"])
 
-    active = load(apk)
-    with zipfile.ZipFile(apk) as original:
-        music = "res/raw/music_1_boss23.mp3"
-        assert (active.parent / "music/1_boss23.mp3").read_bytes() == original.read(music)
-        split = io.BytesIO()
-        base = io.BytesIO()
-        with zipfile.ZipFile(split,"w") as tracks, zipfile.ZipFile(base,"w") as main:
-            for name in original.namelist():
-                if name.startswith("res/raw/music_"):
-                    tracks.writestr(name, original.read(name))
-                elif name.startswith("assets/resources/"):
-                    main.writestr(name, original.read(name))
+    if apk is not None:
+        active = load(apk)
+        with zipfile.ZipFile(apk) as original:
+            imported = [n for n in original.namelist()
+                        if n.startswith("assets/resources/") and not n.endswith("/")]
+            assert imported, "No resources in the original APK fixture"
+            for name in imported:
+                assert (active / name.removeprefix("assets/resources/")).read_bytes() == original.read(name)
+    partial = root / "partial.apk"
+    with zipfile.ZipFile(partial, "w") as z:
+        z.writestr("assets/resources/mod/custom.scl", b"scene fixture")
+    active = load(partial)
+    assert (active / "mod/custom.scl").read_bytes() == b"scene fixture"
+    assert not (active / "menu.scene").exists()
+    assert not (active.parent / "music").exists()
+    folder = root / "direct"
+    folder.mkdir()
+    (folder / "manual.scl").write_bytes(b"manual fixture")
+    assert load(folder) == folder
+    split = io.BytesIO()
+    base = io.BytesIO()
+    with zipfile.ZipFile(split, "w") as tracks, zipfile.ZipFile(base, "w") as main:
+        tracks.writestr("res/raw/music_custom-track.OGG", b"optional audio")
+        main.writestr("assets/resources/mod/custom.scl", b"scene fixture")
     for ext in ["xapk","apks"]:
         path = root / ("bundle." + ext)
         with zipfile.ZipFile(path,"w") as z:
             z.writestr("splits/audio.apk",split.getvalue())
             z.writestr("splits/base-master.apk",base.getvalue())
         active = load(path)
-        assert (active / "menu.scene").is_file()
+        assert (active / "mod/custom.scl").read_bytes() == b"scene fixture"
+        assert (active.parent / "music/custom_track.ogg").read_bytes() == b"optional audio"
         path.unlink()
     before = library.read_bytes()
-    for name in ["../escape","assets/resources/CON.txt","assets/resources/menu.scene","bad.apk"]:
+    for name in ["../escape", "assets/resources/CON.txt", "bad.apk", "unrelated.txt"]:
         bad = root / "bad.apks"
         with zipfile.ZipFile(bad,"w") as z:
             z.writestr(name,b"broken")
         assert load(bad,False)==active and library.read_bytes()==before
     assert not (root / "escape").exists()
-    print("APK, split XAPK/APKS, music mapping and failed import preservation passed")
+    print("Partial APK, direct folder, XAPK/APKS, optional music and rollback passed")
