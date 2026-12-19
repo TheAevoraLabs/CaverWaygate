@@ -33,14 +33,19 @@ int main() {
     auto error = [&](uint32_t expected) { uint32_t value; CHECK(g.read(data, &value, sizeof(value)) && value == expected); };
     std::string collected;
     Word received = 100;
+    unsigned allocations=0;
     GuestFormat fmt(g, data, [&](Word stream, std::string_view bytes) {
         received = stream;
         collected += bytes;
         return true;
+    }, [&](std::size_t bytes) -> Word {
+        ++allocations;
+        return bytes<=32 ? data+0x4200 : 0;
     });
-    const std::array<const char*,9> names{{
+    const std::array<const char*,14> names{{
         "snprintf","vsnprintf","printf","fprintf","vfprintf",
         "__vsprintf_chk","__sprintf_chk","__vsnprintf_chk","__snprintf_chk",
+        "sscanf","vasprintf","openlog","closelog","syslog",
     }};
     std::array<uint8_t, 4096> instructions{};
     for (size_t i = 0; i < names.size(); ++i) {
@@ -115,6 +120,35 @@ int main() {
     check_fatal(5,{out,0,5,put(format,"%s"),va}); // no room for NUL
     check_fatal(5,{out,0,0,put(format,""),va});
     check_fatal(7,{out,17,0,16,put(format,"%s"),va});
+    const auto load = [&](Word addr, unsigned n=8) {
+        std::array<uint8_t,8> bytes{};
+        CHECK(g.read(addr,bytes.data(),n));
+        Word value=0;
+        for (unsigned i=0;i<n;++i) value|=Word(bytes[i])<<(8*i);
+        return value;
+    };
+    CHECK(call(9,{put(arg," -0x2f 5.5 blade-9!"),put(format,"%i %lf %5[a-z]-%*d%n"),
+                  out,out+8,out+16,out+24})==3);
+    CHECK(load(out,4)==uint32_t(-47) && load(out+8)==fp(5.5) && load(out+24,4)==18);
+    expect(out+16,"blade");
+    CHECK(call(9,{put(arg,""),put(format,"%d"),out})==-1);
+    CHECK(call(9,{put(arg,"z"),put(format,"%d"),out})==0);
+    CHECK(call(9,{put(arg,"1"),put(format,"%d"),0})==-1); error(EFAULT);
+    put(arg,"saved");
+    CHECK(call(10,{out,put(format,"%s:%d:%.1f"),va})==12);
+    CHECK(load(out)==data+0x4200 && allocations==1);
+    expect(load(out),"saved:81:3.5");
+    CHECK(call(10,{out,put(format,"%40s"),va})==-1); error(ENOMEM);
+    CHECK(load(out)==0 && allocations==2);
+    CHECK(call(10,{1,put(format,"%s"),va})==-1); error(EFAULT);
+    CHECK(allocations==2);
+    collected.clear();
+    call(11,{put(arg,"mod\x1b"),0,24});
+    call(13,{6,put(format,"event %u\n"),42});
+    CHECK(collected=="[Syslog/30] mod : event 42 \n" && received==0);
+    call(12,{});
+    call(13,{3,put(format,"reset")});
+    CHECK(collected=="[Syslog/30] mod : event 42 \n[Syslog/11] reset\n");
     CHECK(!fmt.dispatch("vsprintf"));
-    std::cout << "Guest ARM64 fixed/variadic register/stack printf, snprintf and rejection tests passed\n";
+    std::cout << "Guest ARM64 printf/scanf, allocator-backed vasprintf and private syslog tests passed\n";
 }

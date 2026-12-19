@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <utility>
@@ -236,31 +237,206 @@ int render(std::string_view fmt, Args& args, std::string& out) {
     }
     return 0;
 }
+bool put(Guest& g, Word ptr, Word value, unsigned count) {
+    std::array<uint8_t,8> bytes{};
+    for (unsigned i=0; i<count; ++i) bytes[i]=static_cast<uint8_t>(value >> (8*i));
+    return ptr && ptr <= word_max-count && g.write(ptr, bytes.data(), count);
+}
+
+bool space(char c) { return contains(" \t\n\r\v\f", c); }
+
+// Returns the number assigned (or EOF) via result. Failures in host/guest
+// memory or unsupported conversions are errors rather than matching failures.
+int scan(Guest& g, std::string_view format, const std::string& input, int& result) {
+    Args args(g);
+    args.x=2;
+    std::size_t pos=0, fi=0;
+    int assigned=0;
+    bool completed=false;
+    auto stop=[&](bool input_failure) {
+        result = input_failure && !completed ? -1 : assigned;
+        return 0;
+    };
+    while (fi<format.size()) {
+        const char literal=format[fi++];
+        if (space(literal)) {
+            while (pos<input.size() && space(input[pos])) ++pos;
+            continue;
+        }
+        if (literal!='%' || (fi<format.size() && format[fi]=='%')) {
+            if (literal=='%') ++fi;
+            if (pos==input.size() || input[pos]!=literal) return stop(pos==input.size());
+            ++pos;
+            continue;
+        }
+        const bool suppress=fi<format.size() && format[fi]=='*';
+        if (suppress) ++fi;
+        int width=0;
+        const auto before=fi;
+        if (const auto e=number(format,fi,width)) return e;
+        if (fi!=before && !width) return EINVAL;
+        Size len=Size::normal;
+        if (fi<format.size()) {
+            switch (format[fi]) {
+                case 'h': ++fi; len=Size::h;
+                    if (fi<format.size() && format[fi]=='h') { ++fi; len=Size::hh; } break;
+                case 'l': ++fi; len=Size::l;
+                    if (fi<format.size() && format[fi]=='l') { ++fi; len=Size::ll; } break;
+                case 'j': ++fi; len=Size::j; break;
+                case 'z': ++fi; len=Size::z; break;
+                case 't': ++fi; len=Size::t; break;
+                default: break;
+            }
+        }
+        if (fi==format.size()) return EINVAL;
+        const char conv=format[fi++];
+        const bool numeric=contains("diuoxXp",conv), fp=contains(fp_conversions,conv);
+        const bool str=conv=='s' || conv=='c' || conv=='[';
+        if ((!numeric && !fp && !str && conv!='n') ||
+            ((str || conv=='p') && len!=Size::normal) ||
+            (fp && len!=Size::normal && len!=Size::l) ||
+            (conv=='n' && (suppress || width))) return EINVAL;
+        std::array<bool,256> selected{};
+        if (conv=='[') {
+            const bool inverse=fi<format.size() && format[fi]=='^';
+            if (inverse) ++fi;
+            if (fi<format.size() && format[fi]==']') { selected[']']=true; ++fi; }
+            while (fi<format.size() && format[fi]!=']') {
+                const unsigned first=static_cast<uint8_t>(format[fi++]);
+                selected[first]=true;
+                if (fi+1<format.size() && format[fi]=='-' && format[fi+1]!=']' &&
+                    static_cast<uint8_t>(format[fi+1])>=first) {
+                    ++fi;
+                    const auto last=static_cast<uint8_t>(format[fi++]);
+                    for (unsigned k=first;k<=last;++k) selected[k]=true;
+                }
+            }
+            if (fi==format.size()) return EINVAL;
+            ++fi;
+            if (inverse) for (auto& b:selected) b=!b;
+        }
+        if (conv!='c' && conv!='[' && conv!='n')
+            while (pos<input.size() && space(input[pos])) ++pos;
+        if (pos==input.size() && conv!='n') return stop(true);
+        std::size_t max=input.size()-pos;
+        if (width && max>static_cast<unsigned>(width)) max=static_cast<unsigned>(width);
+        if (conv=='c' && !width) max=1;
+        std::size_t used=0;
+        Word raw=0;
+        unsigned bytes=bits(len)/8;
+        if (str) {
+            if (conv=='c') {
+                if (width && max<static_cast<unsigned>(width)) return stop(true);
+                used=max;
+            } else {
+                while (used<max && (conv=='s' ? !space(input[pos+used]) :
+                           selected[static_cast<uint8_t>(input[pos+used])])) ++used;
+            }
+            if (!used) return stop(false);
+        } else if (conv=='n') {
+            raw=pos;
+        } else {
+            // Feed libc a bounded host-owned copy, never a guest pointer or format.
+            const std::string token=input.substr(pos,max);
+            char* end=nullptr;
+            if (fp) {
+                if (len==Size::l) {
+                    const double f=std::strtod(token.c_str(),&end);
+                    static_assert(sizeof(f)==sizeof(raw));
+                    std::memcpy(&raw,&f,sizeof(f));
+                    bytes=8;
+                } else {
+                    const float f=std::strtof(token.c_str(),&end);
+                    uint32_t value;
+                    std::memcpy(&value,&f,sizeof(value));
+                    raw=value;
+                    bytes=4;
+                }
+            } else {
+                const int base=conv=='i' ? 0 : conv=='o' ? 8 : contains("xXp",conv) ? 16 : 10;
+                raw=contains("di",conv) ? static_cast<Word>(std::strtoll(token.c_str(),&end,base)) :
+                                          std::strtoull(token.c_str(),&end,base);
+                if (conv=='p') bytes=8;
+            }
+            used=static_cast<std::size_t>(end-token.c_str());
+            if (!used) return stop(false);
+        }
+        if (!suppress) {
+            Word dst;
+            if (!args.next(false,dst) || !dst) return EFAULT;
+            if (str) {
+                const std::string value=input.substr(pos,used);
+                const auto count=used+(conv!='c');
+                if (dst>word_max-count || !g.write(dst,value.c_str(),count)) return EFAULT;
+            } else if (!put(g,dst,raw,bytes)) return EFAULT;
+            if (conv!='n') ++assigned;
+        }
+        if (conv!='n') completed=true;
+        pos+=used;
+    }
+    result=assigned;
+    return 0;
+}
+
+void sanitize_log(std::string& value) {
+    for (char& c:value) if (static_cast<unsigned char>(c)<32 || c==127) c=' ';
+}
 } // namespace
 
-GuestFormat::GuestFormat(Guest& guest, Word errno_cell, Output output)
-    : guest_(&guest), errno_cell_(errno_cell), output_(std::move(output)) {}
+struct GuestFormat::LogState { std::string ident; unsigned facility=8; };
+
+GuestFormat::GuestFormat(Guest& guest, Word errno_cell, Output output, Allocate allocate)
+    : guest_(&guest), errno_cell_(errno_cell), output_(std::move(output)),
+      allocate_(std::move(allocate)), log_(std::make_shared<LogState>()) {}
 
 std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const {
     const bool sized_checked = name == "__snprintf_chk" || name == "__vsnprintf_chk";
     const bool sized = name == "snprintf" || name == "vsnprintf" || sized_checked;
     const bool checked = name == "__sprintf_chk" || name == "__vsprintf_chk";
     const bool stream = name == "fprintf" || name == "vfprintf";
-    const bool list = name == "vsnprintf" || name == "vfprintf" ||
+    const bool asprintf = name == "vasprintf";
+    const bool scanning = name == "sscanf";
+    const bool syslog = name == "syslog";
+    const bool openlog = name == "openlog";
+    const bool closelog = name == "closelog";
+    const bool list = asprintf || name == "vsnprintf" || name == "vfprintf" ||
                       name == "__vsprintf_chk" || name == "__vsnprintf_chk";
     const bool android_log = name == "__android_log_print";
-    if (!sized && !checked && !stream && !android_log && name != "printf") return std::nullopt;
-    return Guest::Import([owner=guest_, e=errno_cell_, sink=output_, sized, sized_checked,
-                          checked, stream, list, android_log](Guest& g) {
+    if (!sized && !checked && !stream && !android_log && !scanning && !asprintf &&
+        !syslog && !openlog && !closelog && name != "printf") return std::nullopt;
+    return Guest::Import([owner=guest_, fallback_errno=errno_cell_, sink=output_, sized, sized_checked,
+                          checked, stream, list, android_log, asprintf, scanning, syslog,
+                          openlog, closelog, log=log_, allocate=allocate_](Guest& g) {
         if (&g != owner) return false;
         auto fail = [&](int code) {
             const std::array<uint8_t, 4> bytes{{static_cast<uint8_t>(code), static_cast<uint8_t>(code >> 8), 0, 0}};
-            return g.write(e, bytes.data(), bytes.size()) && g.write_register(0, Word(-1));
+            return g.write(g.errno_address(fallback_errno), bytes.data(), bytes.size()) && g.write_register(0, Word(-1));
         };
+        if (openlog || closelog) {
+            std::string ident;
+            if (openlog && g.read_register(0)) {
+                if (text(g,g.read_register(0),128,true,ident)) return false;
+                sanitize_log(ident);
+            }
+            log->ident=std::move(ident);
+            const unsigned facility=openlog ? static_cast<unsigned>(g.read_register(2)) & 0x3f8 : 0;
+            log->facility=facility ? facility : 8;
+            return true; // Void; there is deliberately no syslog connection.
+        }
+        if (scanning) {
+            std::string source, format;
+            int result=0;
+            if (const int error=text(g,g.read_register(0),output_limit+1,true,source)) return fail(error);
+            if (const int error=text(g,g.read_register(1),format_limit,true,format)) return fail(error);
+            if (const int error=scan(g,format,source,result)) return fail(error);
+            return g.write_register(0,static_cast<Word>(result));
+        }
+        const Word out_ptr=g.read_register(0);
+        if (asprintf && (!out_ptr || !put(g,out_ptr,0,8))) return fail(EFAULT);
         // Bionic ignores the fortify flag itself, but checks the compiler's
         // byte-size bound. A known overflow stops guest execution rather than
         // returning success or leaving behind a truncated string.
-        const unsigned fmt_lane = sized_checked ? 4 : checked ? 3 : (sized || android_log) ? 2 : stream ? 1 : 0;
+        const unsigned fmt_lane = sized_checked ? 4 : checked ? 3 : (sized || android_log) ? 2 : (stream || asprintf || syslog) ? 1 : 0;
         if (sized_checked && g.read_register(1) > g.read_register(3)) return false;
         std::string format, rendered;
         if (const int error = text(g, g.read_register(fmt_lane), format_limit, true, format)) return fail(error);
@@ -269,7 +445,19 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
         if (list && !args.va(g.read_register(args.x))) return fail(EFAULT);
         if (const int error = render(format, args, rendered)) return fail(error);
         const auto rendered_size = rendered.size();
-        if (checked) {
+        if (asprintf) {
+            if (!allocate) return fail(ENOSYS);
+            const Word memory=allocate(rendered_size+1);
+            if (!memory) return fail(ENOMEM);
+            if (!g.write(memory,rendered.c_str(),rendered_size+1) || !put(g,out_ptr,memory,8))
+                return fail(EFAULT);
+        } else if (syslog) {
+            sanitize_log(rendered);
+            unsigned priority=static_cast<unsigned>(out_ptr) & 0x3ff;
+            if (!(priority & 0x3f8)) priority |= log->facility;
+            return sink && sink(0,"[Syslog/"+std::to_string(priority)+"] "+
+                                   (log->ident.empty() ? "" : log->ident+": ")+rendered+"\n");
+        } else if (checked) {
             if (g.read_register(2) <= rendered_size ||
                 !g.write(g.read_register(0), rendered.c_str(), rendered_size + 1)) return false;
         } else if (sized) {

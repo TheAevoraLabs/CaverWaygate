@@ -125,7 +125,7 @@ struct GuestLocale::State {
 
     Word arg(std::size_t index) const { return guest.read_register(index); }
     bool result(Word value) { return guest.write_register(0, value); }
-    bool error(std::uint32_t value) { return errno_cell && write_le(guest, errno_cell, value); }
+    bool error(std::uint32_t value) { return errno_cell && write_le(guest, guest.errno_address(errno_cell), value); }
     bool failure(std::uint32_t value) { return error(value) && result(0); }
 
     locale_t native(Mode mode) const { return mode == Mode::c ? c.value : utf8.value; }

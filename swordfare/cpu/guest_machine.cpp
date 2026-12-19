@@ -96,6 +96,47 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     struct Continuation { VAddr link; VAddr stack; Import finish; };
     std::optional<Scheduled> scheduled;
     std::vector<Continuation> continuations;
+    static constexpr std::uint64_t quantum = 10'000;
+    VAddr active_id = 1;
+    VAddr errno_ptr = 0, last_worker = 0;
+    std::uint64_t slice_left = UINT64_MAX;
+    bool retry = false;
+    struct Thread {
+        VAddr pc = 0, sp = 0, tls = 0, errno_ptr = 0;
+        std::array<std::uint64_t,31> regs{};
+        std::array<Dynarmic::A64::Vector,32> vecs{};
+        std::uint32_t pstate = 0, fpcr = 0, fpsr = 0;
+        std::vector<Continuation> frames;
+        std::optional<VAddr> result, exit_value;
+        Import on_exit;
+    };
+    std::map<VAddr,Thread> workers;
+
+    void save(Thread& state) {
+        state.pc=jit->GetPC(); state.sp=jit->GetSP();
+        state.tls=tls; state.errno_ptr=errno_ptr;
+        state.regs=jit->GetRegisters(); state.vecs=jit->GetVectors();
+        state.pstate=jit->GetPstate(); state.fpcr=jit->GetFpcr(); state.fpsr=jit->GetFpsr();
+        state.frames=std::move(continuations);
+    }
+    void restore(VAddr id, Thread& state) {
+        active_id=id; tls=state.tls; errno_ptr=state.errno_ptr;
+        jit->SetPC(state.pc); jit->SetSP(state.sp);
+        jit->SetRegisters(state.regs); jit->SetVectors(state.vecs);
+        jit->SetPstate(state.pstate); jit->SetFpcr(state.fpcr); jit->SetFpsr(state.fpsr);
+        continuations=std::move(state.frames);
+        gate.reset(); stop.reset(); fault_pc.reset(); fault_address=0;
+        monitor.Clear(); jit->ClearExclusiveState();
+    }
+    auto next_worker() {
+        auto it=workers.upper_bound(last_worker);
+        for (std::size_t count=0;count<workers.size();++count,++it) {
+            if (it==workers.end()) it=workers.begin();
+            if (!it->second.result) return it;
+        }
+        return workers.end();
+    }
+
 
     explicit Impl(bool enable_rw_page_table) : rw_pages(enable_rw_page_table ? page_count : 0) {
         Dynarmic::A64::UserConfig config{};
@@ -373,9 +414,10 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
 
     void AddTicks(std::uint64_t used) override {
         ticks -= std::min(used, ticks);
+        if (slice_left != UINT64_MAX) slice_left -= std::min(used, slice_left);
         if (profile_slice) profile_ticks_left -= std::min(used, profile_ticks_left);
     }
-    std::uint64_t GetTicksRemaining() override { return std::min(ticks, profile_ticks_left); }
+    std::uint64_t GetTicksRemaining() override { return std::min({ticks, profile_ticks_left, slice_left}); }
     std::uint64_t GetCNTPCT() override { return start_ticks - ticks; }
 };
 
@@ -430,6 +472,45 @@ bool GuestMachine::configure_thread(Address stack_top, Address tls) {
     impl_->stack_top = stack_top;
     impl_->tls = tls;
     return true;
+}
+
+bool GuestMachine::start_thread(Address id, Address entry, Address arg, Address stack_top,
+                                Address tls, Address errno_ptr, Import on_exit) {
+    auto& m=*impl_;
+    if (!m.dispatching || id<=1 || m.workers.size()>=16 || entry%4 ||
+        !m.allowed(entry,4,Access::execute) || stack_top<16 || stack_top%16 ||
+        !m.allowed(stack_top-16,16,Access::write) || !m.allowed(tls,48,Access::write) ||
+        !m.allowed(errno_ptr,4,Access::write)) return false;
+    Impl::Thread worker;
+    worker.pc=entry;worker.sp=stack_top;worker.tls=tls;worker.errno_ptr=errno_ptr;
+    worker.regs[0]=arg;worker.regs[30]=return_address;
+    worker.fpcr=m.jit->GetFpcr(); worker.on_exit=std::move(on_exit);
+    if (!m.workers.emplace(id,std::move(worker)).second) return false;
+    if (m.slice_left==UINT64_MAX) m.slice_left=Impl::quantum;
+    return true;
+}
+
+GuestMachine::Address GuestMachine::current_thread() const noexcept { return impl_->active_id; }
+GuestMachine::Address GuestMachine::errno_address(Address fallback) const noexcept {
+    return impl_->errno_ptr ? impl_->errno_ptr : fallback;
+}
+bool GuestMachine::retry_import_after_yield() {
+    auto& m=*impl_;
+    if (!m.running || !m.dispatching || m.retry || m.scheduled) return false;
+    m.retry=true;
+    return true;
+}
+bool GuestMachine::thread_pending(Address id) const noexcept {
+    const auto it=impl_->workers.find(id);
+    return it!=impl_->workers.end() && !it->second.result;
+}
+std::optional<GuestMachine::Address> GuestMachine::thread_result(Address id) const noexcept {
+    const auto it=impl_->workers.find(id);
+    return it==impl_->workers.end() ? std::nullopt : it->second.result;
+}
+bool GuestMachine::release_thread(Address id) {
+    if (id==impl_->active_id || !thread_result(id)) return false;
+    return impl_->workers.erase(id)!=0;
 }
 
 bool GuestMachine::bind_import(Address address, Import fn) {
@@ -499,7 +580,7 @@ std::optional<GuestMachine::Address> GuestMachine::pristine_guest_entry(Address 
 bool GuestMachine::schedule_callback(Address entry, std::array<std::uint64_t, 8> args,
                                      Import finish) {
     auto& m = *impl_;
-    if (!m.running || !m.dispatching || m.scheduled || !finish || entry % 4 ||
+    if (!m.running || !m.dispatching || m.scheduled || m.retry || !finish || entry % 4 ||
         !m.allowed(entry, 4, Access::execute) || m.continuations.size() >= 64)
         return false;
     m.scheduled.emplace(Impl::Scheduled{entry, args, std::move(finish)});
@@ -615,23 +696,95 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
         m.jit->SetVector(i, {scalar_fp_bits[i], 0});
     m.jit->SetRegister(30, return_address);
 
+    Impl::Thread main;
+    std::optional<Address> main_return;
+    m.retry=false;
+    m.slice_left=m.next_worker()==m.workers.end() ? UINT64_MAX : Impl::quantum;
+    const auto reset_slice=[&] {
+        m.slice_left=(m.active_id!=1 || m.next_worker()!=m.workers.end()) ? Impl::quantum : UINT64_MAX;
+    };
+    const auto switch_thread=[&]() {
+        if (m.active_id!=1 && !main_return) {
+            m.save(m.workers.at(m.active_id));
+            m.restore(1,main);
+            reset_slice();
+            return true;
+        }
+        if (m.active_id!=1) return false; // one worker quantum after foreground return
+        const auto next=m.next_worker();
+        if (next==m.workers.end()) return false;
+        m.save(main);
+        m.last_worker=next->first;
+        m.restore(next->first,next->second);
+        reset_slice();
+        return true;
+    };
+    const auto finish=[&](CallResult result) {
+        if (m.active_id!=1) {
+            m.restore(1,main);
+        }
+        m.retry=false; m.slice_left=UINT64_MAX;
+        return result;
+    };
     while (m.ticks) {
         m.jit->Run();
         m.cache_pending=false;
         const auto pc = m.jit->GetPC();
-        if (m.stop) return {*m.stop, 0, m.fault_pc.value_or(pc), m.fault_address};
-        if (m.gate == return_address) return {CallStatus::returned, read_register(0), return_address};
-        if (!m.profile_ticks_left) {
-            if (!m.gate) {
-                m.record_sample(pc);
-                m.profile_ticks_left = m.profile_slice;
-                if (m.ticks) continue;
-                break;
+        if (m.stop) return finish({*m.stop, 0, m.fault_pc.value_or(pc), m.fault_address});
+        if (m.gate == return_address) {
+            if (m.active_id==1) {
+                main_return=read_register(0);
+                if (!switch_thread()) return finish({CallStatus::returned,*main_return,return_address});
+            } else {
+                auto& worker=m.workers.at(m.active_id);
+                if (!worker.exit_value) worker.exit_value=read_register(0);
+                if (worker.on_exit) {
+                    m.dispatching=true;
+                    bool ok=false;
+                    try { ok=worker.on_exit(*this); } catch (...) {}
+                    m.dispatching=false;
+                    if (!ok || m.retry) return finish({CallStatus::import_failed,0,return_address});
+                    if (m.scheduled) {
+                        auto next=std::move(*m.scheduled);
+                        m.scheduled.reset();
+                        if (!m.ticks) return finish({CallStatus::tick_limit,0,return_address});
+                        --m.ticks;
+                        m.continuations.push_back({return_address,m.jit->GetSP(),std::move(next.finish)});
+                        for (std::size_t i=0;i<next.args.size();++i) m.jit->SetRegister(i,next.args[i]);
+                        m.jit->SetRegister(30,callback_return);
+                        m.jit->SetPC(next.entry);
+                        m.gate.reset();
+                        if (!m.slice_left) {
+                            if (switch_thread()) continue;
+                            if (main_return) {
+                                m.save(worker);
+                                return finish({CallStatus::returned,*main_return,return_address});
+                            }
+                        }
+                        continue;
+                    }
+                }
+                worker.result=*worker.exit_value;
+                if (main_return) return finish({CallStatus::returned,*main_return,return_address});
+                m.restore(1,main);
+                reset_slice();
             }
-            // A real import/return stop is not a guest instruction sample,
-            // but must be serviced before beginning the next interval.
-            m.profile_ticks_left = m.profile_slice;
+            continue;
         }
+        if (!m.profile_ticks_left) {
+            if (!m.gate) m.record_sample(pc);
+            m.profile_ticks_left=m.profile_slice;
+        }
+        if (!m.gate && !m.slice_left) {
+            if (switch_thread()) continue;
+            if (main_return) {
+                m.save(m.workers.at(m.active_id));
+                return finish({CallStatus::returned,*main_return,return_address});
+            }
+            reset_slice();
+            if (m.ticks) continue;
+        }
+        if (!m.gate && m.profile_slice && m.ticks) continue;
         if (!m.gate || !m.ticks) break;
         const auto address = *m.gate;
         m.gate.reset();
@@ -653,9 +806,9 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
             m.original_step.reset();
             m.invalidate_code(*original);
             if (m.stop)
-                return {*m.stop,0,m.fault_pc.value_or(m.jit->GetPC()),m.fault_address};
+                return finish({*m.stop,0,m.fault_pc.value_or(m.jit->GetPC()),m.fault_address});
             if (m.gate)
-                return {CallStatus::guest_exception,0,*m.gate,*m.gate};
+                return finish({CallStatus::guest_exception,0,*m.gate,*m.gate});
             if (!m.profile_ticks_left) m.profile_ticks_left=m.profile_slice;
             continue;
         }
@@ -668,7 +821,7 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
         Import completed;
         if (address == callback_return) {
             if (m.continuations.empty() || m.jit->GetSP() != m.continuations.back().stack)
-                return {CallStatus::import_failed, 0, address};
+                return finish({CallStatus::import_failed, 0, address});
             auto frame = std::move(m.continuations.back());
             m.continuations.pop_back();
             link = frame.link;
@@ -677,6 +830,7 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
             m.trace_import(address, link);
         }
         --m.ticks; // Also bound chains of host gates.
+        if (m.slice_left != UINT64_MAX && m.slice_left) --m.slice_left;
         try {
             m.dispatching = true;
             using Clock = std::chrono::steady_clock;
@@ -690,9 +844,20 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
                 row.nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
             }
             m.dispatching = false;
-            if (!ok) return {CallStatus::import_failed, 0, address};
+            if (!ok) return finish({CallStatus::import_failed, 0, address});
         } catch (...) {
-            return {CallStatus::import_failed, 0, address};
+            return finish({CallStatus::import_failed, 0, address});
+        }
+        if (m.retry) {
+            m.retry=false;
+            if (completed) return finish({CallStatus::import_failed,0,address});
+            m.jit->SetPC(address);
+            if (switch_thread()) continue;
+            if (main_return) {
+                m.save(m.workers.at(m.active_id));
+                return finish({CallStatus::returned,*main_return,return_address});
+            }
+            return finish({CallStatus::thread_deadlock,0,address});
         }
         if (m.scheduled) {
             auto next = std::move(*m.scheduled);
@@ -705,8 +870,20 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
             m.jit->SetRegister(30, link);
             m.jit->SetPC(link);
         }
+        if (!m.slice_left) {
+            if (switch_thread()) continue;
+            if (main_return) {
+                m.save(m.workers.at(m.active_id));
+                return finish({CallStatus::returned,*main_return,return_address});
+            }
+            reset_slice();
+        }
     }
-    return {CallStatus::tick_limit, 0, m.jit->GetPC()};
+    if (main_return && m.active_id!=1) {
+        m.save(m.workers.at(m.active_id));
+        return finish({CallStatus::returned,*main_return,return_address});
+    }
+    return finish({CallStatus::tick_limit, 0, m.jit->GetPC()});
 }
 
 } // namespace swordfare::cpu

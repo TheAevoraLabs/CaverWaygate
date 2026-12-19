@@ -22,20 +22,37 @@ control for 120 stock frames and clean shutdown. To repeat the fixture:
 bash swordfare/graphics/test-mod-egl-local.sh RUNNER PREFLIGHT STOCK_ELF RESOURCES_DIR
 ```
 
-The installed RLSwordigo build itself is **not playable on Legacy yet**.
-Both Waygate builds reached strict linking and stopped before mod
-initialization with these 13 unresolved names:
+The 13 previously missing imports are implemented: the three
+`pthread_attr_*` functions, `pthread_create`, the three read/write lock
+operations, `dladdr`, `openlog`/`closelog`/`syslog`, `sscanf`, and
+`vasprintf`. Legacy runs up to eight cooperative guest workers with separate
+AArch64 register state, mapped stacks, TLS, errno, and thread-specific
+destructors. Workers share guest memory and use the runner's single host
+thread. This is not Android's full pthread scheduler: custom stack
+addresses, real-time scheduling, and guest network/syscall passthrough are
+not supported. Log messages go only to the session log. `dladdr` reports
+loaded guest modules and defined symbols rather than host addresses.
+Missing strong imports still stop the link transaction.
 
-- Thread attributes and creation: `pthread_attr_destroy`, `pthread_attr_init`,
-  `pthread_attr_setdetachstate`, `pthread_create`.
-- Reader/writer locks: `pthread_rwlock_rdlock`, `pthread_rwlock_unlock`,
-  `pthread_rwlock_wrlock`.
-- Library introspection: `dladdr`.
-- Logging: `closelog`, `openlog`, `syslog`.
-- Formatted input and allocation: `sscanf`, `vasprintf`.
+An NDK ARM64 fixture exercises all 13 imports together, including a reader
+blocked by a writer, guest callbacks, join/detach, two destructor passes,
+thread-local errno, a guest-allocated formatted string, and module lookup:
 
-Missing strong imports still stop the transaction. This list establishes the
-next link milestone, not that all runtime paths will work afterward. Resolve
-these against the guest ABI; do not substitute host pointers or forward
-arbitrary guest syscalls. Re-test the installed, unchanged mod before claiming
-RLSwordigo compatibility.
+```sh
+ANDROID_NDK_HOME=/path/to/ndk bash swordfare/platform/test-mod-runtime-local.sh \
+  RUNNER PREFLIGHT STOCK_ELF RESOURCES_DIR
+```
+
+The unchanged installed RLSwordigo module initialized through both local
+Fedora Waygate Debug and Release, reached the menu, rendered 120 frames and
+shut down. A separate replay on the default desktop compatibility renderer
+loaded the disposable Cairnwood Village save, sent eight touch events and
+rendered 560 frames through shutdown. It used the existing instance asset
+roots; the runner recorded 15 reads served by a mod overlay.
+
+**Remaining gap:** RLSwordigo's hardcoded Kiwi private mod path is not
+mapped to Waygate's instance mod files. The mod starts with inventory
+defaults, cannot open `armory.toml` through that path, and cannot persist its
+`.rd` inventory there. Feedback submission was not exercised. Do not read
+this as complete Kiwi feature or save compatibility; native Windows was
+not tested. No user save or installed mod was modified.

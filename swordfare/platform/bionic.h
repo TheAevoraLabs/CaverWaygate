@@ -17,6 +17,7 @@ namespace swordfare::platform {
 class Bionic {
 public:
     explicit Bionic(cpu::GuestMachine& guest, std::uint64_t base, std::size_t length);
+    std::uint64_t allocate(std::size_t bytes);
     bool bind(std::string_view name, std::uint64_t import_address);
     static const std::vector<std::string_view>& supported_imports();
 

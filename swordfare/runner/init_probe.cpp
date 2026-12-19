@@ -8,6 +8,8 @@
 #include "../graphics/Gles1Context.h"
 #include "../graphics/GuestGles1.h"
 #include "../platform/guest_files.h"
+#include "../platform/guest_dladdr.h"
+#include "../platform/guest_pthread.h"
 #include "../platform/guest_format.h"
 #include "../cpu/guest_machine.h"
 #include "../loader/plan.h"
@@ -58,14 +60,19 @@ constexpr Word jni_gates = GuestMachine::import_begin + 0x4000;
 constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
 constexpr Word io_base = 0x29001000;
+constexpr Word thread_area=0x56000000;
+constexpr Word thread_stride=0x200000;
+constexpr Word thread_stack_limit=0x100000, thread_tls_offset=0x1ff000;
+constexpr std::size_t thread_slots=8;
 constexpr Word dl_hook_token=0x7ffffff30000, dl_stock_token=0x7ffffff30010;
 constexpr std::string_view plugin_platform_functions[]{
     "__android_log_print","__register_atfork","__cxa_atexit","__cxa_finalize",
-    "clock_gettime","dlopen","dlsym","dlclose","__system_property_get","android_get_device_api_level",
+    "clock_gettime","dlopen","dlsym","dlclose","dladdr","__system_property_get","android_get_device_api_level",
     "__stack_chk_fail","__assert2","abort","android_set_abort_message",
     "getpid","getauxval","time","syscall","dl_iterate_phdr",
     "pthread_mutex_init","pthread_mutex_destroy","pthread_mutex_lock","pthread_mutex_unlock",
     "pthread_key_create","pthread_key_delete","pthread_setspecific","pthread_getspecific","pthread_once",
+    "pthread_create","pthread_join","pthread_detach","pthread_self",
     "eglGetProcAddress"
 };
 // Bionic's NDK bits/struct_file.h: LP64 legacy FILE is 152 bytes.
@@ -111,6 +118,7 @@ public:
         // supplies its own per-process guard rather than modifying guest code.
         std::random_device random;
         const Word guard = ((static_cast<Word>(random()) << 32) | random()) & ~Word{0xff};
+        thread_guard=guard;
         if (!store_word(guest, tls_base + 40, guard))
             return false;
         formatter = std::make_unique<swordfare::platform::GuestFormat>(guest,heap_base,
@@ -119,7 +127,7 @@ public:
                     stream != file_slots + 2 * file_stride) return false;
                 std::FILE* out = stream == file_slots + 2 * file_stride ? stderr : stdout;
                 return std::fwrite(bytes.data(),1,bytes.size(),out) == bytes.size();
-            });
+            },[this](std::size_t n){return libc.allocate(n);});
         if (::initstate_r(1,rng_state.data(),rng_state.size(),&rng) != 0) return false;
         locale = std::make_unique<swordfare::platform::GuestLocale>(guest,heap_base);
         for (Word i = 0; i < 3; ++i)
@@ -603,6 +611,7 @@ public:
             if (!addr && (!handle || handle==dl_hook_token)) addr=gameplay_hooks.resolve(symbol);
             return m.write_register(0,addr.value_or(0));
         }
+        if (name=="dladdr") return guest_dladdr.dispatch(m);
         if (name=="dlclose") {
             const auto handle=m.read_register(0);
             return m.write_register(0,(handle==dl_hook_token || handle==dl_stock_token)?0:UINT64_MAX);
@@ -611,7 +620,7 @@ public:
             const auto id=static_cast<std::int32_t>(m.read_register(0));
             const Word out=m.read_register(1);
             const auto fail=[&](std::uint32_t error){
-                return m.write(heap_base,&error,sizeof error) && m.write_register(0,UINT64_MAX);
+                return m.write(m.errno_address(heap_base),&error,sizeof error) && m.write_register(0,UINT64_MAX);
             };
             if (id!=CLOCK_REALTIME && id!=CLOCK_MONOTONIC && id!=CLOCK_BOOTTIME &&
                 id!=CLOCK_PROCESS_CPUTIME_ID && id!=CLOCK_THREAD_CPUTIME_ID) return fail(EINVAL);
@@ -654,7 +663,7 @@ public:
             return false;
         }
         if (swordfare::platform::has_guest_numeric_import(name))
-            return swordfare::platform::dispatch_guest_numeric(name,m,heap_base);
+            return swordfare::platform::dispatch_guest_numeric(name,m,m.errno_address(heap_base));
         if (swordfare::platform::has_guest_math_import(name))
             return swordfare::platform::dispatch_guest_math(name, m);
         if (android && name.compare(0, 6, "AAsset") == 0) {
@@ -665,6 +674,9 @@ public:
             if (!result) { failure = name + ": " + android->diagnostic(); return false; }
             return m.write_register(0, *result);
         }
+        if (auto service=pthreads.dispatch(name)) return (*service)(m);
+        if (name=="pthread_create" || name=="pthread_join" || name=="pthread_detach" || name=="pthread_self")
+            return thread_call(name,m);
         if (name == "pthread_mutex_init" || name == "pthread_mutex_lock" ||
             name == "pthread_mutex_unlock" || name == "pthread_mutex_destroy") {
             return mutex(name, m);
@@ -691,18 +703,21 @@ public:
             if (!m.can_write(target,4)) return m.write_register(0,EINVAL);
             const auto key = next_key++;
             if (!m.write(target,&key,sizeof key)) return false;
-            keys.emplace(key,ThreadKey{m.read_register(1),0});
+            keys.emplace(key,ThreadKey{m.read_register(1),{}});
             return m.write_register(0,0);
         }
         if (name == "pthread_key_delete" || name == "pthread_getspecific" ||
             name == "pthread_setspecific") {
             const auto key = static_cast<std::uint32_t>(m.read_register(0));
             const auto it = keys.find(key);
-            if (name == "pthread_getspecific")
-                return m.write_register(0,it == keys.end() ? 0 : it->second.value);
+            if (name=="pthread_getspecific") {
+                if (it==keys.end()) return m.write_register(0,0);
+                const auto value=it->second.values.find(m.current_thread());
+                return m.write_register(0,value==it->second.values.end()?0:value->second);
+            }
             if (it == keys.end()) return m.write_register(0,EINVAL);
             if (name == "pthread_key_delete") keys.erase(it);
-            else it->second.value=m.read_register(1);
+            else it->second.values[m.current_thread()]=m.read_register(1);
             return m.write_register(0,0);
         }
         if (name == "pthread_cond_broadcast") {
@@ -723,15 +738,22 @@ public:
             if (control % 4 || !m.read(control, &state, sizeof state) || state > 2)
                 return false;
             if (state == 2) return m.write_register(0, 0);
-            // A running initializer on this single guest thread would recurse.
-            if (state == 1) { failure = "recursive pthread_once"; return false; }
-            state = 1;
-            if (!m.write(control, &state, sizeof state)) return false;
-            if (m.schedule_callback(fn, {}, [control](GuestMachine& cpu) {
+            if (state==1) {
+                const auto owner=once_owners.find(control);
+                if (owner==once_owners.end() || owner->second==m.current_thread()) {
+                    failure="invalid or recursive pthread_once";return false;
+                }
+                return m.retry_import_after_yield();
+            }
+            state=1;
+            if (!m.write(control,&state,sizeof state)) return false;
+            once_owners[control]=m.current_thread();
+            if (m.schedule_callback(fn, {}, [this,control](GuestMachine& cpu) {
+                once_owners.erase(control);
                 const std::uint32_t complete = 2;
-                return cpu.write(control, &complete, sizeof complete) &&
-                       cpu.write_register(0, 0);
+                return cpu.write(control,&complete,sizeof complete) && cpu.write_register(0,0);
             })) return true;
+            once_owners.erase(control);
             state = 0;
             m.write(control, &state, sizeof state);
             return false;
@@ -754,7 +776,7 @@ public:
             std::string label;
             std::uint32_t code;
             if ((m.read_register(0) && !get_string(m,m.read_register(0),label,4096)) ||
-                !m.read(heap_base,&code,sizeof code)) return false;
+                !m.read(m.errno_address(heap_base),&code,sizeof code)) return false;
             if (!label.empty()) std::cerr << label << ": ";
             std::cerr << "guest errno " << code << '\n';
             return true;
@@ -766,8 +788,12 @@ public:
         if (name == "getpid") return m.write_register(0, static_cast<Word>(::getpid()));
         if (name == "syscall") {
             const Word nr = m.read_register(0);
-            if (nr == 178) // Android AArch64 __NR_gettid; one guest thread on runner main.
-                return m.write_register(0, static_cast<Word>(::getpid()));
+            if (nr == 178) { // Android AArch64 __NR_gettid.
+                // Preserve main's existing getpid/gettid equality. Workers
+                // have distinct virtual IDs and never create host threads.
+                const Word id=m.current_thread();
+                return m.write_register(0,id==1 ? static_cast<Word>(::getpid()) : id);
+            }
             failure = "unsupported Android syscall " + std::to_string(nr);
             return false;
         }
@@ -796,7 +822,7 @@ public:
             std::tm tm{};
             if (!localtime_r(&seconds, &tm)) {
                 const auto code = static_cast<std::uint32_t>(errno);
-                return m.write(heap_base, &code, sizeof code) && m.write_register(0, 0);
+                return m.write(m.errno_address(heap_base), &code, sizeof code) && m.write_register(0, 0);
             }
             constexpr Word result = io_base + 1024;
             constexpr Word zone = result + sizeof(GuestTm);
@@ -849,6 +875,108 @@ public:
         return false;
     }
 
+    bool prepare_guest_threads() {
+        for (std::size_t i=0;i<thread_slots;++i) {
+            const Word slot=thread_area+i*thread_stride;
+            // The page below each stack is unmapped. TLS is a separate mapping.
+            if (!guest.map_region(slot+4096,thread_stack_limit,{true,true,false}) ||
+                !guest.map_region(slot+thread_tls_offset,4096,{true,true,false})) return false;
+        }
+        threads_ready=true;
+        return true;
+    }
+
+    void reclaim_thread(std::size_t slot) {
+        const Word id=threads[slot].id;
+        if (id && guest.release_thread(id)) {
+            for (auto& key:keys) key.second.values.erase(id);
+            threads[slot]={};
+        }
+    }
+
+    bool thread_call(const std::string& name,GuestMachine& m) {
+        const Word first=m.read_register(0), second=m.read_register(1);
+        const auto result=[&](Word value){return m.write_register(0,value);};
+        if (name=="pthread_self") return result(m.current_thread());
+        if (name=="pthread_join" || name=="pthread_detach") {
+            if (name=="pthread_join" && first==m.current_thread()) return result(EDEADLK);
+            for (std::size_t i=0;i<threads.size();++i) {
+                auto& thread=threads[i];
+                if (!thread.id || first!=thread.id) continue;
+                if (thread.detached) return result(EINVAL);
+                if (name=="pthread_detach") {
+                    if (thread.joiner) return result(EINVAL);
+                    thread.detached=true;
+                    reclaim_thread(i);
+                    return result(0);
+                }
+                if (second && !m.can_write(second,8)) return result(EINVAL);
+                if (thread.joiner && thread.joiner!=m.current_thread()) return result(EINVAL);
+                if (const auto value=m.thread_result(first)) {
+                    if (second && !store_word(m,second,*value)) return false;
+                    reclaim_thread(i);
+                    return result(0);
+                }
+                thread.joiner=m.current_thread();
+                return m.retry_import_after_yield();
+            }
+            return result(ESRCH);
+        }
+        if (!threads_ready) return result(EAGAIN);
+        if (!first || first%8 || !m.can_write(first,8)) return result(EINVAL);
+        const auto attr=pthreads.decode_attr(second);
+        if (!attr || attr->stack_base || attr->stack_size<16 ||
+            attr->stack_size>thread_stack_limit || attr->guard_size>4096) return result(EINVAL);
+        for (std::size_t i=0;i<threads.size();++i) {
+            if (threads[i].detached) reclaim_thread(i);
+            if (threads[i].id) continue;
+            const Word slot=thread_area+i*thread_stride, tls=slot+thread_tls_offset;
+            const Word top=(slot+4096+attr->stack_size)&~Word{15};
+            const std::array<std::uint8_t,4096> zero{};
+            if (!m.write(tls,zero.data(),zero.size()) || !store_word(m,tls+40,thread_guard)) return false;
+            for (Word at=slot+4096;at<top;) {
+                const auto n=std::min<Word>(zero.size(),top-at);
+                if (!m.write(at,zero.data(),n)) return false;
+                at+=n;
+            }
+            constexpr Word errno_offset=0x100;
+            if (next_thread>=INT32_MAX) return result(EAGAIN);
+            const Word id=next_thread++, fn=m.read_register(2), arg=m.read_register(3);
+            if (!fn || fn%4) return result(EINVAL);
+            if (!m.start_thread(id,fn,arg,top,tls,tls+errno_offset,
+                    [this,i](GuestMachine& cpu) {return run_worker_destructor(i,cpu);}))
+                return result(EINVAL);
+            threads[i]={id,0,attr->detached,{},{},0};
+            return store_word(m,first,id) && result(0);
+        }
+        return result(EAGAIN);
+    }
+
+    bool run_worker_destructor(std::size_t slot,GuestMachine& m) {
+        auto& thread=threads[slot];
+        for (;;) {
+            if (thread.cleanup_next==thread.cleanup_keys.size()) {
+                if (thread.cleanup_pass==4) return true;
+                ++thread.cleanup_pass;
+                thread.cleanup_next=0;
+                thread.cleanup_keys.clear();
+                for (const auto& [key,state]:keys) {
+                    const auto value=state.values.find(thread.id);
+                    if (state.destructor && value!=state.values.end() && value->second)
+                        thread.cleanup_keys.push_back(key);
+                }
+                if (thread.cleanup_keys.empty()) return true;
+            }
+            const auto it=keys.find(thread.cleanup_keys[thread.cleanup_next++]);
+            if (it==keys.end() || !it->second.destructor) continue;
+            const auto value=it->second.values.find(thread.id);
+            if (value==it->second.values.end() || !value->second) continue;
+            const Word arg=value->second;
+            value->second=0;
+            return m.schedule_callback(it->second.destructor,{arg},[](GuestMachine&){return true;});
+        }
+    }
+
     bool mutex(const std::string& name, GuestMachine& m) {
         const Word address = m.read_register(0);
         std::uint16_t state;
@@ -869,21 +997,23 @@ public:
         const std::uint16_t type = state & 0xc000;
         if (type == 0xc000) return m.write_register(0, EINVAL);
         auto it = locks.find(address);
-        const auto depth = it == locks.end() ? 0u : it->second;
+        const auto depth = it == locks.end() ? 0u : it->second.depth;
+        const Word owner=it == locks.end()?0:it->second.owner;
         if (name == "pthread_mutex_lock") {
+            if (owner && owner!=m.current_thread()) return m.retry_import_after_yield();
             if (depth && type == 0) { failure = "mutex would block single guest thread"; return false; }
             if (depth && type == 0x8000) return m.write_register(0, EDEADLK);
             if (depth >= 2048) return m.write_register(0, EAGAIN);
             const auto locked = static_cast<std::uint16_t>(type | 1 | (depth << 2));
             if (!m.write(address, &locked, sizeof locked)) return false;
-            locks[address] = depth + 1;
+            locks[address] = {m.current_thread(),depth+1};
         } else if (name == "pthread_mutex_unlock") {
-            if (!depth) return m.write_register(0, EPERM);
+            if (!depth || owner!=m.current_thread()) return m.write_register(0, EPERM);
             const auto unlocked = static_cast<std::uint16_t>(
                 type | (depth > 1 ? 1 | ((depth - 2) << 2) : 0));
             if (!m.write(address, &unlocked, sizeof unlocked)) return false;
             if (depth == 1) locks.erase(address);
-            else --it->second;
+            else --it->second.depth;
         } else {
             if (depth) return m.write_register(0, EBUSY);
             const std::uint16_t destroyed = 0xffff;
@@ -1242,7 +1372,11 @@ public:
               std::array<Word, 8> floating = {}, Word tick_budget = 40'000'000) {
         failure.clear();
         const auto result = guest.call(address, args, tick_budget, floating);
-        if (result.status == CallStatus::returned) return true;
+        if (result.status == CallStatus::returned) {
+            for (std::size_t i=0;i<threads.size();++i)
+                if (threads[i].detached) reclaim_thread(i);
+            return true;
+        }
         std::cerr << phase << '[' << index << "] failed status=" << static_cast<int>(result.status)
                   << " entry=0x" << std::hex << address << " pc=0x" << result.pc
                   << " fault=0x" << result.fault_address << std::dec;
@@ -1259,20 +1393,35 @@ public:
     }
 
     GuestMachine guest;
+    swordfare::platform::GuestDladdr guest_dladdr{guest};
     swordfare::sre::Lifecycle sre_hooks;
     swordfare::sre::GameplayHooks gameplay_hooks{guest};
     std::uint64_t sre_callbacks_run=0;
     swordfare::platform::Bionic libc;
     std::map<std::string, Word> bound;
     std::map<Word,std::string> bound_names;
-    struct ThreadKey { Word destructor, value; };
+    struct ThreadKey { Word destructor;std::map<Word,Word> values; };
+    std::map<Word,Word> once_owners;
+    swordfare::platform::GuestPthread pthreads{guest,[this]{return guest.current_thread();},
+        [this]{return guest.retry_import_after_yield();}};
+    struct Worker {
+        Word id=0,joiner=0;
+        bool detached=false;
+        std::vector<std::uint32_t> cleanup_keys;
+        std::size_t cleanup_next=0;
+        unsigned cleanup_pass=0;
+    };
+    std::array<Worker,thread_slots> threads{};
+    Word next_thread=2,thread_guard=0;
+    bool threads_ready=false;
     std::map<std::uint32_t,ThreadKey> keys;
     std::uint32_t next_key = 1;
     std::map<std::string_view,Word,std::less<>> stock_jni;
     Word jni_stock_base=0;
     std::vector<Cleanup> atexit_;
     std::vector<std::array<Word,4>> fork_callbacks_;
-    std::map<Word, unsigned> locks;
+    struct MutexOwner { Word owner;unsigned depth; };
+    std::map<Word,MutexOwner> locks;
     alignas(std::int32_t) std::array<char,128> rng_state{};
     ::random_data rng{};
     std::unique_ptr<swordfare::android::Runtime> android;
@@ -1315,6 +1464,8 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
                                       region.bytes.data(),region.bytes.size()))
             throw std::runtime_error("could not map prepared guest region");
     }
+    if (!runtime.guest_dladdr.add_mapped_module(image, "libswordigo.so"))
+        throw std::runtime_error("could not catalog loaded stock guest image");
     runtime.image_base=image.base;
     std::size_t i = 0;
     for (const auto pc : image.initializers)
@@ -1378,7 +1529,8 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
                 swordfare::platform::has_guest_numeric_import(imp.name) ||
                 (runtime.graphics && runtime.graphics->Available(imp.name)) ||
                 (runtime.files && runtime.files->dispatch(imp.name).has_value()) ||
-                (runtime.formatter && runtime.formatter->dispatch(imp.name).has_value());
+                (runtime.formatter && runtime.formatter->dispatch(imp.name).has_value()) ||
+                runtime.pthreads.dispatch(imp.name).has_value();
             return allowed ? runtime.resolve(imp) : std::nullopt;
         },true);
     for (const auto& plan:plans) {
@@ -1387,7 +1539,10 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
                                           {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
                                           region.bytes.data(),region.bytes.size())) return false;
         }
+        if (!runtime.guest_dladdr.add_mapped_module(plan))
+            throw std::runtime_error("could not catalog loaded guest plugin");
     }
+    if (!runtime.prepare_guest_threads()) return false;
     std::size_t callbacks=0;
     for (const auto i:order) {
         const auto& plugin=plans[i];
@@ -1413,14 +1568,17 @@ bool run_registered_cleanup(Probe& runtime) {
     for (unsigned iteration=0;iteration<4;++iteration) {
         std::vector<std::uint32_t> pending;
         for (const auto& [id,key] : runtime.keys)
-            if (key.value && key.destructor) pending.push_back(id);
+            if (const auto value=key.values.find(1);
+                value!=key.values.end() && value->second && key.destructor) pending.push_back(id);
         if (pending.empty()) break;
         for (const auto id : pending) {
             const auto it=runtime.keys.find(id);
-            if (it==runtime.keys.end() || !it->second.value) continue;
-            const auto key=it->second;
-            it->second.value=0;
-            if (!runtime.call("pthread-key-destructor",id,key.destructor,{key.value})) return false;
+            if (it==runtime.keys.end()) continue;
+            const auto value=it->second.values.find(1);
+            if (value==it->second.values.end() || !value->second) continue;
+            const Word arg=value->second,fn=it->second.destructor;
+            value->second=0;
+            if (!runtime.call("pthread-key-destructor",id,fn,{arg})) return false;
         }
     }
     while (!runtime.atexit_.empty()) {

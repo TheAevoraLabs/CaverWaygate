@@ -13,7 +13,7 @@ namespace swordfare::cpu {
 struct Permissions { bool read = false; bool write = false; bool execute = false; };
 enum class CallStatus {
     returned, busy, invalid_entry, invalid_thread, memory_fault,
-    guest_exception, unsupported_instruction, import_failed, tick_limit
+    guest_exception, unsupported_instruction, import_failed, tick_limit, thread_deadlock
 };
 struct ImportTransition {
     std::uint64_t gate;
@@ -67,6 +67,17 @@ public:
     bool can_write(Address, std::size_t) const;
     bool configure_thread(Address stack_top, Address tls = 0);
     bool bind_import(Address, Import);
+    // Cooperative guest threads share the guest address space, never host
+    // threads. The caller owns the isolated guest stack and TLS mappings.
+    bool start_thread(Address id, Address entry, Address arg, Address stack_top,
+                      Address tls, Address errno_ptr, Import on_exit = {});
+    Address current_thread() const noexcept;
+    Address errno_address(Address fallback) const noexcept;
+    bool retry_import_after_yield();
+    bool thread_pending(Address id) const noexcept;
+    std::optional<Address> thread_result(Address id) const noexcept;
+    bool release_thread(Address id);
+
     // Runner-owned gameplay redirection. Code bytes and memory permissions
     // are unchanged. The original entry is a guest-only continuation.
     std::optional<Address> install_guest_detour(Address target, Address replacement);

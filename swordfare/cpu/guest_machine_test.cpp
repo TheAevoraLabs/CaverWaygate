@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     const bool accelerated = argc == 2 && std::string_view(argv[1]) == "--rw-page-table";
     if (argc > 1 && !accelerated) return 2;
     GuestMachine guest(accelerated);
-    const std::array<std::uint32_t, 33> words{
+    const std::array<std::uint32_t, 37> words{
         0xaa1e03f3, // mov x19, x30
         0xd63f0020, // blr x1
         0xaa1303fe, // mov x30, x19
@@ -58,6 +58,10 @@ int main(int argc, char** argv) {
         0x91000800, // add x0,x0,#2 (callback)
         0xd65f03c0, // ret to callback continuation gate
         0x3d800000, // str q0, [x0]
+        0xd65f03c0, // ret
+        0xa9bf7bfd, // stp x29,x30,[sp,#-16]!
+        0xd63f0020, // blr x1
+        0xa8c17bfd, // ldp x29,x30,[sp],#16
         0xd65f03c0, // ret
     };
     std::array<std::uint8_t, words.size() * 4> bytes{};
@@ -250,5 +254,43 @@ int main(int argc, char** argv) {
                guest.call(code + 24, {}, 16).status == CallStatus::tick_limit &&
                guest.recent_pc_profile().sites.empty(),
                "disable sampling and reset last call histogram")) return 1;
+    constexpr std::uint64_t worker_stack=0x70000,worker_tls=0x71000,worker_errno=worker_tls+0x100;
+    constexpr auto spawn_gate=import+0x304;
+    constexpr auto wait_gate=import+0x308;
+    bool destructor_started=false,destructor_completed=false;
+    if (!check(guest.map_region(worker_stack,4096,{true,true,false}) &&
+               guest.map_region(worker_tls,4096,{true,true,false}) &&
+               guest.bind_import(spawn_gate,[&](GuestMachine& m) {
+                   return m.current_thread()==1 && m.errno_address(tls)==tls &&
+                          m.start_thread(2,code+16,0,worker_stack+4096,worker_tls,worker_errno,
+                            [&](GuestMachine& worker) {
+                                if (worker.current_thread()!=2 || worker.errno_address(tls)!=worker_errno)
+                                    return false;
+                                if (destructor_started) return destructor_completed;
+                                destructor_started=true;
+                                return worker.schedule_callback(code+116,{40},[&](GuestMachine& finishing) {
+                                    destructor_completed=finishing.read_register(0)==42;
+                                    return destructor_completed;
+                                });
+                            }) &&
+                          m.schedule_callback(code+132,{55,wait_gate},[](GuestMachine& done) {
+                              return done.write_register(0,done.read_register(0)+3);
+                          });
+               }) &&
+               guest.bind_import(wait_gate,[](GuestMachine& m) {
+                   if (m.current_thread()!=1 || m.read_register(0)!=55) return false;
+                   const auto ret=m.thread_result(2);
+                   return ret ? m.write_register(0,*ret) : m.retry_import_after_yield();
+               }),"bind cooperative guest thread test")) return 1;
+    const auto threaded=guest.call(code,{0,spawn_gate},100000);
+    if (threaded.status!=CallStatus::returned || threaded.value!=worker_tls+3)
+        std::fprintf(stderr,"thread test: status=%d value=%#llx pc=%#llx fault=%#llx, exit=%d/%d\n",
+                     static_cast<int>(threaded.status),static_cast<unsigned long long>(threaded.value),
+                     static_cast<unsigned long long>(threaded.pc),static_cast<unsigned long long>(threaded.fault_address),
+                     destructor_started,destructor_completed);
+    if (!check(threaded.status==CallStatus::returned && threaded.value==worker_tls+3 &&
+               destructor_started && destructor_completed && guest.current_thread()==1 &&
+               guest.errno_address(tls)==tls && guest.release_thread(2),
+               "worker TLS, independent callback frames, retry argument/LR preservation, exit result")) return 1;
     std::printf("A64 guest machine (%s): mappings, host import/return, TLS, FP registers, budget, exclusives, fault PCs, bounded traces, and page boundaries passed\n", accelerated ? "RW pages on" : "RW pages off");
 }

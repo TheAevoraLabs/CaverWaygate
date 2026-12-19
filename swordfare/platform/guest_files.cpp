@@ -166,7 +166,7 @@ struct GuestFiles::State {
 
     bool fail(int error, int64_t value = -1) {
         const std::array<uint8_t, 4> le{{static_cast<uint8_t>(error), static_cast<uint8_t>(error >> 8), 0, 0}};
-        return guest->write(errno_cell, le.data(), le.size()) && result(value);
+        return guest->write(guest->errno_address(errno_cell), le.data(), le.size()) && result(value);
     }
     bool result(int64_t value) { return guest->write_register(0, static_cast<Word>(value)); }
 

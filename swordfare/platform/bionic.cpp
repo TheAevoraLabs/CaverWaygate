@@ -158,9 +158,9 @@ struct Bionic::State {
         const Word d = m.read_register(3);
         auto result = [&](Word value) { return m.write_register(0, value); };
         auto errno_result = [&](std::uint32_t err) {
-            return write_le<4>(m, base, err) && result(0);
+            return write_le<4>(m, m.errno_address(base), err) && result(0);
         };
-        if (name == "__errno") return result(base);
+        if (name == "__errno") return result(m.errno_address(base));
         if (name == "malloc" || name == "calloc" || name == "memalign" ||
             name == "aligned_alloc" || name == "posix_memalign") {
             const bool calloc = name == "calloc";
@@ -298,6 +298,10 @@ const std::vector<std::string_view>& Bionic::supported_imports() {
         "__strncpy_chk", "__strncpy_chk2",
     };
     return names;
+}
+
+std::uint64_t Bionic::allocate(std::size_t bytes) {
+    return state_->initialized() ? state_->allocate(bytes,16) : 0;
 }
 
 bool Bionic::bind(std::string_view name, std::uint64_t address) {
