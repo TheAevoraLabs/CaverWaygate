@@ -1,3 +1,4 @@
+#include "stock_controls.h"
 #include "text_entry.h"
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../abi/backend.hpp"
@@ -248,6 +249,7 @@ public:
             if (!resolve(Import{0,0,1026,2,false,name})) return false;
         if (!android->register_device_profile()) return false;
         native_class = android->register_class("com/touchfoo/swordigo/Native");
+        stock_controls.set_jni(jni_base,native_class);
         using TextOutcome=swordfare::android::Result;
         if (!android->register_method(native_class,"startTextInput","(Ljava/lang/String;)V",true,
                 [this](auto,const auto& args)->TextOutcome {
@@ -504,7 +506,7 @@ public:
                     KeyStep step{};
                     if (!(row>>step.frame>>step.op) || step.frame>=frames ||
                         (!keys_replay.empty() && step.frame<keys_replay.back().frame)) return false;
-                    if (step.op=="text") {
+                    if (step.op=="text" || step.op=="key-down" || step.op=="key-up") {
                         if (row.get()!=' ' || !std::getline(row,step.text) ||
                             !swordfare::runner::TextEntry::valid(step.text)) return false;
                     } else if (step.op!="select-all" && step.op!="backspace" &&
@@ -538,6 +540,12 @@ public:
                 }
                 while (key_next<keys_replay.size() && keys_replay[key_next].frame==frame) {
                     const auto& key=keys_replay[key_next++];
+                    if (key.op=="key-down" || key.op=="key-up") {
+                        const auto code=SDL_GetKeyFromName(key.text.c_str());
+                        if (code==SDLK_UNKNOWN || !desktop_key(base,0,SDL_SCANCODE_UNKNOWN,code,
+                                                               key.op=="key-down",0)) return false;
+                        continue;
+                    }
                     if (!text_entry.active()) {
                         std::cerr<<"Legacy text smoke: input was not active at frame "<<frame<<'\n';
                         return false;
@@ -580,9 +588,24 @@ public:
             }
             if (!touches.empty())
                 std::cout<<"stock_touch_events="<<next<<" max_concurrent_touches="<<max_touches<<'\n';
-            if (!keys_replay.empty())
+            if (!keys_replay.empty()) {
                 std::cout<<"stock_text_events="<<key_next<<" opened="<<text_opened
                          <<" changed="<<text_changed<<" finished="<<text_finished<<'\n';
+                std::cout<<"stock_control_presses="<<stock_controls.presses()
+                         <<" stock_control_releases="<<stock_controls.releases()<<'\n'
+                         <<"stock_skill_selected="<<stock_controls.skill_selected()
+                         <<" stock_skill_locked="<<stock_controls.skill_locked()<<'\n';
+                const auto& counts=stock_controls.button_presses();
+                std::cout<<"stock_control_buttons=";
+                bool first=true;
+                for (std::size_t i=1;i<counts.size();++i) if (counts[i]) {
+                    if (!first) std::cout<<',';
+                    std::cout<<i<<':'<<counts[i];
+                    first=false;
+                }
+                std::cout<<'\n';
+            }
+            if (!clear_desktop_inputs()) return false;
             std::cout << "stock_frames_returned=" << frames << '\n';
         }
         // Read the host framebuffer before swap: reaching draw() alone
@@ -1162,6 +1185,7 @@ public:
         if (!game_update_callbacks(SWORDF_SRE_BEFORE_UPDATE_V1,bits)) return false;
         if (!call("Native.updateApplication", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_updateApplication"), {jni_base,native_class}, {bits}, 400'000'000))
             return false;
+        if (!stock_controls.update(control_invoke())) return false;
         const auto after_update=profile?Clock::now():Clock::time_point{};
         if (pc_frame!=SIZE_MAX && elapsed_ms(start,after_update)>30.0) {
             const auto report=guest.recent_pc_profile();
@@ -1266,30 +1290,70 @@ public:
         return true;
     }
 
+    swordfare::desktop::StockControls::Invoke control_invoke() {
+        return [this](const char* label,Word entry,const std::array<Word,8>& args) {
+            return call(label,0,entry,args);
+        };
+    }
+    bool clear_desktop_inputs() {
+        desktop_bindings.cancel_all([](auto,bool){});
+        return stock_controls.cancel(control_invoke());
+    }
+    bool desktop_key(Word base,SDL_KeyboardID device,SDL_Scancode physical,
+                     SDL_Keycode key,bool down,SDL_Keymod mod) {
+        if (text_entry.active()) return true;
+        if (down && (mod&(SDL_KMOD_CTRL|SDL_KMOD_ALT|SDL_KMOD_GUI))) return true;
+        if (!stock_controls.identified()) {
+            return !down || key!=SDLK_ESCAPE || call("Native.handleBackButtonPress",0,
+                jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleBackButtonPress"),
+                {jni_base,native_class});
+        }
+        auto invoke=control_invoke();
+        if (down && (key==SDLK_RETURN || key==SDLK_KP_ENTER)) return stock_controls.skip(invoke);
+        if (down && key==SDLK_BACKSPACE) return stock_controls.backspace(invoke);
+        if (down && key>=SDLK_1 && key<=SDLK_4) return stock_controls.select_skill(key-SDLK_1,invoke);
+        if (down && key>=SDLK_KP_1 && key<=SDLK_KP_4) return stock_controls.select_skill(key-SDLK_KP_1,invoke);
+        bool ok=true;
+        desktop_bindings.key(device,physical,key,down,[&](auto a,bool press) {
+            ok=stock_controls.event(a,press,invoke);
+        });
+        return ok;
+    }
+
     bool input_and_draw_loop(Word base) {
         const auto window = context->WindowId();
         bool quit = false, down = false, minimized = false;
-        struct KeyTouch { SDL_Keycode primary, alternate; float x, y; bool first=false, second=false; };
-        // Stock HUD defaults; pointer/touch remains usable with relocated
-        // Android controls. Separate touch IDs permit moving while jumping.
-        std::array<KeyTouch,3> keyboard{{
-            {SDLK_LEFT,SDLK_A,0.097f,0.90f},
-            {SDLK_RIGHT,SDLK_D,0.235f,0.90f},
-            {SDLK_SPACE,SDLK_UP,0.904f,0.867f},
-        }};
+        // SDL reports button events only for controllers that were opened.
+        struct Gamepads {
+            bool initialized=SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+            std::map<SDL_JoystickID,SDL_Gamepad*> devices;
+            void add(SDL_JoystickID id) {
+                if (initialized && !devices.count(id))
+                    if (auto* pad=SDL_OpenGamepad(id)) devices.emplace(id,pad);
+            }
+            void remove(SDL_JoystickID id) {
+                const auto it=devices.find(id);
+                if (it==devices.end()) return;
+                SDL_CloseGamepad(it->second);devices.erase(it);
+            }
+            ~Gamepads() {
+                while (!devices.empty()) remove(devices.begin()->first);
+                if (initialized) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+            }
+        } gamepads;
+        if (gamepads.initialized) {
+            int n=0;
+            auto* ids=SDL_GetGamepads(&n);
+            if (ids) {
+                for (int i=0;i<n;++i) gamepads.add(ids[i]);
+                SDL_free(ids);
+            }
+        }
         int last_width=0,last_height=0,last_render_w=0,last_render_h=0;
         if (!context->DrawableSize(last_width,last_height) ||
             !context->RenderSize(last_render_w,last_render_h)) return false;
         struct Finger { Word id; float x,y; };
         std::map<std::pair<SDL_TouchID,SDL_FingerID>,Finger> fingers;
-        auto key_touch=[&](std::size_t index,Word action) {
-            int width=last_render_w,height=last_render_h;
-            // Cancellation uses the last presented viewport even if SDL
-            // already resized/minimized the surface that received the press.
-            if (action!=3 && !context->RenderSize(width,height)) return false;
-            const float x=width*keyboard[index].x,y=height*keyboard[index].y;
-            return send_touch(base,action,x,y,x,y,index+2,height);
-        };
         float last_x = 0, last_y = 0;
         auto last = SDL_GetTicksNS();
         const auto cancel_input=[&]() {
@@ -1300,11 +1364,7 @@ public:
                 if (!send_touch(base,3,finger.x,finger.y,finger.x,finger.y,finger.id,last_render_h)) return false;
             }
             fingers.clear();
-            for (std::size_t i=0;i<keyboard.size();++i) {
-                if ((keyboard[i].first || keyboard[i].second) && !key_touch(i,3)) return false;
-                keyboard[i].first=keyboard[i].second=false;
-            }
-            return true;
+            return clear_desktop_inputs();
         };
         SDL_Window* text_window=SDL_GetWindowFromID(window);
         if (!text_window) return false;
@@ -1447,17 +1507,29 @@ public:
                         }
                         continue;
                     }
-                    if (pressed && event.key.key==SDLK_ESCAPE &&
-                        !call("Native.handleBackButtonPress",0,jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleBackButtonPress"),{jni_base,native_class}))
-                        return false;
-                    for (std::size_t i=0;i<keyboard.size();++i) {
-                        auto& key=keyboard[i];
-                        if (event.key.key != key.primary && event.key.key != key.alternate) continue;
-                        const bool before=key.first || key.second;
-                        (event.key.key==key.primary ? key.first : key.second)=pressed;
-                        const bool after=key.first || key.second;
-                        if (before!=after && !key_touch(i,after?1:2)) return false;
-                    }
+                    if (!desktop_key(base,event.key.which,event.key.scancode,event.key.key,
+                                     pressed,event.key.mod)) return false;
+                } else if (event.type==SDL_EVENT_GAMEPAD_ADDED) {
+                    gamepads.add(event.gdevice.which);
+                } else if (event.type==SDL_EVENT_GAMEPAD_REMOVED) {
+                    bool ok=true;
+                    auto invoke=control_invoke();
+                    desktop_bindings.cancel_controller(event.gdevice.which,[&](auto a,bool) {
+                        if (ok) ok=stock_controls.cancel_action(a,invoke);
+                    });
+                    gamepads.remove(event.gdevice.which);
+                    if (!ok) return false;
+                } else if (!minimized && text_focused && !text_entry.active() &&
+                           (event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type==SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+                           gamepads.devices.count(event.gbutton.which)) {
+                    bool ok=true;
+                    auto invoke=control_invoke();
+                    desktop_bindings.controller(event.gbutton.which,
+                        static_cast<SDL_GamepadButton>(event.gbutton.button),
+                        event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN,[&](auto a,bool press) {
+                            ok=stock_controls.event(a,press,invoke);
+                        });
+                    if (!ok) return false;
                 } else if (!minimized && (event.type==SDL_EVENT_FINGER_DOWN || event.type==SDL_EVENT_FINGER_MOTION ||
                            event.type==SDL_EVENT_FINGER_UP || event.type==SDL_EVENT_FINGER_CANCELED) &&
                            event.tfinger.windowID==window && event.tfinger.touchID!=SDL_MOUSE_TOUCHID) {
@@ -1528,7 +1600,7 @@ public:
             }
             SDL_Delay(1);
         }
-        return true;
+        return clear_desktop_inputs();
     }
 
     bool call(const char* phase, std::size_t index, Word address, std::array<Word, 8> args = {},
@@ -1556,6 +1628,8 @@ public:
     }
 
     GuestMachine guest;
+    swordfare::desktop::StockControls stock_controls{guest};
+    swordfare::desktop::DesktopBindings desktop_bindings;
     swordfare::platform::GuestDladdr guest_dladdr{guest};
     swordfare::sre::Lifecycle sre_hooks;
     swordfare::sre::GameplayHooks gameplay_hooks{guest};
@@ -1632,6 +1706,8 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
     if (!runtime.guest_dladdr.add_mapped_module(image, "libswordigo.so"))
         throw std::runtime_error("could not catalog loaded stock guest image");
     runtime.image_base=image.base;
+    if (with_jni && !runtime.stock_controls.configure(image))
+        std::cerr<<"Legacy: desktop gameplay bindings unavailable for this stock image; touch still works\n";
     std::size_t i = 0;
     for (const auto pc : image.initializers)
         if (!runtime.call("initializer",i++,pc)) return false;
