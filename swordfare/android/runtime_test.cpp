@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "device_profile.h"
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -111,6 +112,18 @@ int main(int argc,char** argv){
     copy(0x600,"../outside");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);
     copy(0x600,"escaped");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);
     assert(!rt.jni(2000,{env}) && !rt.diagnostic().empty());
+    assert(rt.register_device_profile());
+    copy(0x600,"android/os/Build$VERSION");
+    const auto version=rt.jni(6,{env,0x600}).value();
+    copy(0x600,"SDK_INT");copy(0x680,"I");
+    const auto sdk=rt.jni(144,{env,version,0x600,0x680}).value();
+    assert(rt.jni(150,{env,version,sdk})==29);
+    assert(!rt.jni(145,{env,version,sdk}));
+    copy(0x600,"RELEASE");copy(0x680,"Ljava/lang/String;");
+    const auto release=rt.jni(144,{env,version,0x600,0x680}).value();
+    assert(rt.string_value(rt.jni(145,{env,version,release}).value()).value()=="10");
+    assert(device::property("ro.arch")=="arm64" && device::property("ro.product.cpu.abi")=="arm64-v8a");
+    assert(device::property("ro.serialno").empty() && device::property("ro.build.fingerprint").empty());
     const auto global=dir/"global";
     const auto mod=dir/"mods"/"selected";
     std::filesystem::create_directories(global/"resources");

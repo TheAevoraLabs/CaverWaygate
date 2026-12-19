@@ -200,6 +200,7 @@ bool Gles1Context::IsFullscreen() const {
 }
 
 Gles1Context::~Gles1Context() {
+    if (context_ && SDL_GL_GetCurrentContext()==context_) FreeCanvas(canvas_,color_,depth_);
     if (context_) SDL_GL_DestroyContext(context_);
     if (window_) SDL_DestroyWindow(window_);
     if (initialized_) SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -234,10 +235,117 @@ bool Gles1Context::ToDrawable(float& x, float& y) const {
     return true;
 }
 
+namespace {
+constexpr unsigned framebuffer=0x8d40,renderbuffer=0x8d41,read_framebuffer=0x8ca8,draw_framebuffer=0x8ca9;
+constexpr unsigned color_attachment=0x8ce0,depth_stencil_attachment=0x821a,rgba8=0x8058,depth24_stencil8=0x88f0;
+constexpr unsigned framebuffer_complete=0x8cd5,scissor_test=0x0c11,color_bit=0x4000,linear=0x2601;
+
+int crop(int extent,unsigned zoom) {
+    return std::max(1,extent*100/static_cast<int>(zoom));
+}
+}
+
+void Gles1Context::FreeCanvas(unsigned fb,unsigned color,unsigned depth) const {
+    if (!fb) return;
+    const auto delete_fb=reinterpret_cast<void(*)(int,const unsigned*)>(GetProcAddress("glDeleteFramebuffers"));
+    const auto delete_rb=reinterpret_cast<void(*)(int,const unsigned*)>(GetProcAddress("glDeleteRenderbuffers"));
+    if (delete_fb) delete_fb(1,&fb);
+    if (delete_rb) { const unsigned buffers[]{color,depth}; delete_rb(2,buffers); }
+}
+
+bool Gles1Context::SetCanvas(unsigned scale,unsigned zoom,std::string& error) {
+    error.clear();
+    int w=0,h=0;
+    if (!DrawableSize(w,h)) { error="No drawable for render scaling"; return false; }
+    if (scale<50 || scale>100 || zoom<100 || zoom>150 || w>16384 || h>16384) {
+        error="Invalid Legacy render scale or zoom"; return false;
+    }
+    if (scale==100 && zoom==100 && !canvas_) { scale_=scale; zoom_=zoom; return true; }
+    const auto bind_fb=reinterpret_cast<void(*)(unsigned,unsigned)>(GetProcAddress("glBindFramebuffer"));
+    if (scale==100 && zoom==100 && bind_fb) {
+        bind_fb(framebuffer,0);FreeCanvas(canvas_,color_,depth_);
+        canvas_=color_=depth_=0;scale_=scale;zoom_=zoom;return true;
+    }
+    if (!desktop_compatibility_ || samples_>0) {
+        error="Legacy scaling and zoom require desktop OpenGL with MSAA off"; return false;
+    }
+    const int rw=std::max(1,w*static_cast<int>(scale)/100),rh=std::max(1,h*static_cast<int>(scale)/100);
+    if (canvas_ && rw==render_w_ && rh==render_h_) {
+        if (!bind_fb) return false;
+        bind_fb(framebuffer,canvas_);scale_=scale;zoom_=zoom;return true;
+    }
+    const auto gen_fb=reinterpret_cast<void(*)(int,unsigned*)>(GetProcAddress("glGenFramebuffers"));
+    const auto gen_rb=reinterpret_cast<void(*)(int,unsigned*)>(GetProcAddress("glGenRenderbuffers"));
+    const auto bind_rb=reinterpret_cast<void(*)(unsigned,unsigned)>(GetProcAddress("glBindRenderbuffer"));
+    const auto storage=reinterpret_cast<void(*)(unsigned,unsigned,int,int)>(GetProcAddress("glRenderbufferStorage"));
+    const auto attach=reinterpret_cast<void(*)(unsigned,unsigned,unsigned,unsigned)>(GetProcAddress("glFramebufferRenderbuffer"));
+    const auto status=reinterpret_cast<unsigned(*)(unsigned)>(GetProcAddress("glCheckFramebufferStatus"));
+    if (!gen_fb || !bind_fb || !gen_rb || !bind_rb || !storage || !attach || !status ||
+        !GetProcAddress("glBlitFramebuffer") || !GetProcAddress("glDeleteFramebuffers") ||
+        !GetProcAddress("glDeleteRenderbuffers")) {
+        error="Legacy framebuffer scaling unavailable";return false;
+    }
+    unsigned fb=0,buffers[2]{};
+    gen_fb(1,&fb);gen_rb(2,buffers);
+    if (!fb || !buffers[0] || !buffers[1]) {
+        if (fb) FreeCanvas(fb,buffers[0],buffers[1]);
+        else reinterpret_cast<void(*)(int,const unsigned*)>(GetProcAddress("glDeleteRenderbuffers"))(2,buffers);
+        error="Legacy could not allocate a scaled framebuffer";return false;
+    }
+    bind_fb(framebuffer,fb);
+    bind_rb(renderbuffer,buffers[0]);storage(renderbuffer,rgba8,rw,rh);
+    attach(framebuffer,color_attachment,renderbuffer,buffers[0]);
+    bind_rb(renderbuffer,buffers[1]);storage(renderbuffer,depth24_stencil8,rw,rh);
+    attach(framebuffer,depth_stencil_attachment,renderbuffer,buffers[1]);
+    bind_rb(renderbuffer,0);
+    if (status(framebuffer)!=framebuffer_complete) {
+        bind_fb(framebuffer,canvas_);
+        FreeCanvas(fb,buffers[0],buffers[1]);
+        error="Legacy could not create a scaled framebuffer";return false;
+    }
+    FreeCanvas(canvas_,color_,depth_);
+    canvas_=fb;color_=buffers[0];depth_=buffers[1];render_w_=rw;render_h_=rh;scale_=scale;zoom_=zoom;
+    return true;
+}
+
+bool Gles1Context::RenderSize(int& w,int& h) const {
+    if (!canvas_) return DrawableSize(w,h);
+    w=render_w_;h=render_h_;return true;
+}
+
+bool Gles1Context::ToRender(float& x,float& y) const {
+    int w=0,h=0;
+    if (!DrawableSize(w,h)) return false;
+    if (canvas_) {
+        const auto cw=crop(render_w_,zoom_),ch=crop(render_h_,zoom_);
+        x=(render_w_-cw)/2+x*cw/w;
+        y=render_h_-(render_h_-ch)/2-ch+y*ch/h;
+    }
+    return true;
+}
+
 bool Gles1Context::Swap(std::string& error) const {
     if (SDL_GL_GetCurrentContext() != context_) {
         error = "The Swordfare GLES1 context is not current";
         return false;
+    }
+    if (canvas_) {
+        int w=0,h=0;
+        if (!DrawableSize(w,h)) { error="No drawable for Legacy canvas";return false; }
+        const auto bind=reinterpret_cast<void(*)(unsigned,unsigned)>(GetProcAddress("glBindFramebuffer"));
+        const auto blit=reinterpret_cast<void(*)(int,int,int,int,int,int,int,int,unsigned,unsigned)>(GetProcAddress("glBlitFramebuffer"));
+        const auto enabled=reinterpret_cast<unsigned char(*)(unsigned)>(GetProcAddress("glIsEnabled"));
+        const auto disable=reinterpret_cast<void(*)(unsigned)>(GetProcAddress("glDisable"));
+        const auto enable=reinterpret_cast<void(*)(unsigned)>(GetProcAddress("glEnable"));
+        if (!bind || !blit || !enabled || !disable || !enable) { error="Legacy canvas blit unavailable"; return false; }
+        const bool scissor=enabled(scissor_test)!=0;
+        if (scissor) disable(scissor_test);
+        bind(read_framebuffer,canvas_);bind(draw_framebuffer,0);
+        const auto cw=crop(render_w_,zoom_),ch=crop(render_h_,zoom_);
+        const int x=(render_w_-cw)/2,y=(render_h_-ch)/2;
+        blit(x,y,x+cw,y+ch,0,0,w,h,color_bit,linear);
+        bind(framebuffer,canvas_);
+        if (scissor) enable(scissor_test);
     }
     if (!SDL_GL_SwapWindow(window_)) {
         error = SDL_GetError();

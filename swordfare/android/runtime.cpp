@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "device_profile.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -132,6 +133,8 @@ struct Runtime::State {
     std::map<Word,std::shared_ptr<Object>> handles;
     std::map<std::string,Word> classes;
     std::map<Word,MethodEntry> methods;
+    struct Field { Word klass; std::string name, descriptor, text; int integer=0; };
+    std::map<Word,Field> fields;
     std::map<Word,std::pair<Word,bool>> pins;
     Word manager=0;
     std::function<std::optional<int>(const std::filesystem::path&)> open_asset_fd;
@@ -295,6 +298,27 @@ std::optional<std::string> Runtime::string_value(Word ref) const {
     auto o=state_->lookup(ref,Kind::String);if(!o)return {};
     return o->text;
 }
+bool Runtime::register_device_profile() {
+    auto& s=*state_;
+    if (!s.fields.empty()) return true;
+    const auto build=register_class("android/os/Build");
+    const auto version=register_class("android/os/Build$VERSION");
+    if (!build || !version) return false;
+    auto string_field=[&](Word klass,const char* name,std::string_view value) {
+        s.fields.emplace(++s.id,State::Field{klass,name,"Ljava/lang/String;",std::string(value),0});
+    };
+    string_field(build,"MODEL",device::model);
+    string_field(build,"BRAND",device::brand);
+    string_field(build,"MANUFACTURER",device::brand);
+    string_field(build,"DEVICE",device::device);
+    string_field(build,"PRODUCT",device::device);
+    string_field(build,"HARDWARE",device::device);
+    string_field(build,"CPU_ABI",device::abi);
+    string_field(version,"RELEASE",device::release);
+    string_field(version,"CODENAME","REL");
+    s.fields.emplace(++s.id,State::Field{version,"SDK_INT","I",{},device::sdk});
+    return true;
+}
 bool Runtime::register_method(Word klass,std::string name,std::string d,bool is_static,Method callback){
     auto& s=*state_;auto c=s.lookup(klass,Kind::Class);
     if(!c || name.empty() || !signature(d) || !callback || s.methods.size()>=65536)return false;
@@ -361,6 +385,26 @@ Result Runtime::jni(unsigned index,const Arguments& a){
             if(m.klass==c->id && m.name==*name && m.descriptor==*d && m.is_static==(index==113))return pair.first;
         }
         return s.fail("host JNI method not registered: "+*name+" "+*d);
+    }
+    case 144:{
+        const auto cls=s.lookup(a[1],Kind::Class);
+        const auto name=s.read_string(a[2],256),desc=s.read_string(a[3],256);
+        if (!cls || !name || !desc) return s.fail("invalid static field lookup");
+        for (const auto& entry:s.fields)
+            if (entry.second.klass==cls->id && entry.second.name==*name &&
+                entry.second.descriptor==*desc) return entry.first;
+        return s.fail("host JNI static field not registered: "+*name+" "+*desc);
+    }
+    case 145:case 150:{
+        const auto cls=s.lookup(a[1],Kind::Class);
+        const auto it=s.fields.find(a[2]);
+        const bool object=index==145;
+        if (!cls || it==s.fields.end() || cls->id!=it->second.klass ||
+            it->second.descriptor!=(object?"Ljava/lang/String;":"I"))
+            return s.fail("invalid static field access");
+        if (!object) return static_cast<Word>(it->second.integer);
+        const auto value=make_string(it->second.text);
+        return value ? Result{value} : s.fail("JNI string limit");
     }
     case 167:{
         auto str=s.read_string(a[1],kStringLimit);

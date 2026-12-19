@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../abi/backend.hpp"
 #include "../android/runtime.h"
+#include "../android/device_profile.h"
 #include "../android/jni_table.h"
 #include "../audio/GuestOpenAL.h"
 #include "../audio/MusicPlayer.h"
@@ -31,6 +32,8 @@
 #include <iostream>
 #include <map>
 #include <random>
+#include <sstream>
+#include <set>
 #include <fstream>
 #include <cmath>
 #include <stdexcept>
@@ -56,9 +59,9 @@ constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
 constexpr Word io_base = 0x29001000;
 constexpr Word dl_hook_token=0x7ffffff30000, dl_stock_token=0x7ffffff30010;
-constexpr std::array<std::string_view,8> plugin_platform_functions{
+constexpr std::array<std::string_view,10> plugin_platform_functions{
     "__android_log_print","__register_atfork","__cxa_atexit","__cxa_finalize",
-    "clock_gettime","dlopen","dlsym","dlclose"
+    "clock_gettime","dlopen","dlsym","dlclose","__system_property_get","android_get_device_api_level"
 };
 // Bionic's NDK bits/struct_file.h: LP64 legacy FILE is 152 bytes.
 // These are guest stream identities, dispatched by the host, not host FILE*.
@@ -206,9 +209,29 @@ public:
                 std::cerr<<"Legacy: desktop fixed-function context unavailable; using native GLES 1.1\n";
         }
         if (!context) throw std::runtime_error("SDL3/GLES context: " + graphics_error);
+        const auto setting=[](const char* key) {
+            const char* raw=std::getenv(key);
+            if (!raw) return 100u;
+            char* end=nullptr;
+            const auto value=std::strtoul(raw,&end,10);
+            if (!*raw || *end || value>150) throw std::runtime_error(std::string("Invalid ")+key);
+            return static_cast<unsigned>(value);
+        };
+        if (!context->SetCanvas(setting("SWORDF_RENDER_SCALE"),setting("SWORDF_VIEW_ZOOM"),graphics_error))
+            throw std::runtime_error(graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
         if (!graphics->Initialize(guest)) return false;
+        if (!android->register_device_profile()) return false;
         native_class = android->register_class("com/touchfoo/swordigo/Native");
+        const auto identity_string=[&](const char* method,std::string result) {
+            return android->register_method(native_class,method,"()Ljava/lang/String;",true,
+                [this,result=std::move(result)](auto,const auto& args)->swordfare::android::Result{
+                    if (!args.empty()) return std::nullopt;
+                    const auto ref=android->make_string(result);
+                    return ref ? swordfare::android::Result{ref} : std::nullopt;
+                });
+        };
+        if (!identity_string("getStoreName","offline") || !identity_string("getAnalyticsId","")) return false;
         if (!native_class || !android->register_method(native_class,
                 "isGoogleGameServicesAvailable", "()Z", true,
                 [](auto, const auto&) -> swordfare::android::Result { return 0; }))
@@ -403,29 +426,37 @@ public:
                 if (*wanted == '\0' || *end != '\0' || value < 1 || value > 6000) return false;
                 frames = value;
             }
-            struct TouchStep { std::size_t frame; Word phase; float x, y; };
+            struct TouchStep { std::size_t frame; Word phase; float x,y; Word id=1; };
             std::vector<TouchStep> touches;
+            std::size_t max_touches=0;
             if (const auto source = std::getenv("SWORDF_SMOKE_TOUCHES")) {
                 std::ifstream in(source);
-                TouchStep event;
-                bool pressed = false;
-                while (in >> event.frame >> event.phase >> event.x >> event.y) {
-                    if (touches.size() >= 128 || event.frame >= frames || !std::isfinite(event.x) ||
-                        !std::isfinite(event.y) || event.x < 0 || event.x > 960 || event.y < 0 || event.y > 540 ||
-                        (event.phase != 1 && event.phase != 2 && event.phase != 4) ||
-                        (event.phase == 1) == pressed ||
-                        (!touches.empty() && event.frame <= touches.back().frame))
-                        return false;
-                    if (event.phase != 4) pressed = event.phase == 1;
+                std::set<Word> pressed;
+                std::string line;
+                while (std::getline(in,line)) {
+                    if (line.size()>128 || touches.size()>=128) return false;
+                    std::istringstream row(line);
+                    TouchStep event{};
+                    if (!(row>>event.frame>>event.phase>>event.x>>event.y)) return false;
+                    row>>std::ws;
+                    if (!row.eof() && (!(row>>event.id) || !(row>>std::ws).eof())) return false;
+                    if (!event.id || event.id>64 || event.frame>=frames || !std::isfinite(event.x) ||
+                        !std::isfinite(event.y) || event.x<0 || event.x>960 || event.y<0 || event.y>540 ||
+                        event.phase<1 || event.phase>4 ||
+                        (event.phase==1)==(pressed.count(event.id)!=0) ||
+                        (!touches.empty() && event.frame<touches.back().frame)) return false;
+                    if (event.phase==1) pressed.insert(event.id);
+                    if (event.phase==2 || event.phase==3) pressed.erase(event.id);
+                    max_touches=std::max(max_touches,pressed.size());
                     touches.push_back(event);
                 }
-                if (!in.eof() || pressed || touches.empty()) return false;
+                if (!in.eof() || !pressed.empty() || touches.empty()) return false;
             }
             int replay_w=0,replay_h=0;
             if (!context->DrawableSize(replay_w,replay_h)) return false;
             const float replay_x_scale=replay_w/960.f,replay_y_scale=replay_h/540.f;
             std::size_t next = 0;
-            float last_x = 0, last_y = 0;
+            std::map<Word,std::pair<float,float>> previous;
             const bool profile=std::getenv("SWORDF_SMOKE_TIMINGS")!=nullptr;
             const bool pc_profile=profile && std::getenv("SWORDF_SMOKE_PC_PROFILE");
             if (pc_profile) guest.set_profile_slice(1'000'000);
@@ -434,13 +465,14 @@ public:
             for (std::size_t frame = 0; frame < frames; ++frame) {
                 FrameTimes times{};
                 const auto start=std::chrono::steady_clock::now();
-                if (next < touches.size() && touches[next].frame == frame) {
-                    auto tap = touches[next++];
-                    tap.x *= replay_x_scale; tap.y *= replay_y_scale;
-                    if (!send_touch(base,tap.phase,tap.x,tap.y,
-                                    tap.phase==1 ? tap.x : last_x,tap.phase==1 ? tap.y : last_y))
-                        return false;
-                    last_x = tap.x; last_y = tap.y;
+                while (next<touches.size() && touches[next].frame==frame) {
+                    auto tap=touches[next++];
+                    tap.x*=replay_x_scale;tap.y*=replay_y_scale;
+                    if (!context->ToRender(tap.x,tap.y)) return false;
+                    const auto last=tap.phase==1 ? std::pair{tap.x,tap.y} : previous.at(tap.id);
+                    if (!send_touch(base,tap.phase,tap.x,tap.y,last.first,last.second,tap.id)) return false;
+                    if (tap.phase==2 || tap.phase==3) previous.erase(tap.id);
+                    else previous[tap.id]={tap.x,tap.y};
                 }
                 const auto after_input=std::chrono::steady_clock::now();
                 times.input=elapsed_ms(start,after_input);
@@ -466,6 +498,8 @@ public:
                 report_timings(samples,0,samples.size(),"all");
                 report_timings(samples,low,samples.size(),"after_frame_300");
             }
+            if (!touches.empty())
+                std::cout<<"stock_touch_events="<<next<<" max_concurrent_touches="<<max_touches<<'\n';
             std::cout << "stock_frames_returned=" << frames << '\n';
         }
         // Read the host framebuffer before swap: reaching draw() alone
@@ -475,14 +509,14 @@ public:
         if (!read) return false;
         std::array<std::uint32_t,64 * 64> pixels{};
         int drawable_w=0,drawable_h=0;
-        if(!context->DrawableSize(drawable_w,drawable_h) || drawable_w<64 || drawable_h<64) return false;
+        if(!context->RenderSize(drawable_w,drawable_h) || drawable_w<64 || drawable_h<64) return false;
         read((drawable_w-64)/2,(drawable_h-64)/2,64,64,0x1908,0x1401,pixels.data());
         std::size_t different = 0;
         for (const auto pixel : pixels) different += pixel != pixels.front();
         std::cout << "frame_center_nonuniform_pixels=" << different << " of " << pixels.size() << '\n';
         if (const auto capture = std::getenv("SWORDF_SMOKE_FRAME")) {
             int width = 0, height = 0;
-            if (!context->DrawableSize(width,height) || width > 4096 || height > 4096)
+            if (!context->RenderSize(width,height) || width > 4096 || height > 4096)
                 return false;
             std::vector<std::uint32_t> frame(static_cast<std::size_t>(width)*height);
             read(0,0,width,height,0x1908,0x1401,frame.data());
@@ -697,13 +731,14 @@ public:
             atexit_.push_back({m.read_register(0), m.read_register(1), m.read_register(2)});
             return m.write_register(0, 0);
         }
+        if (name=="android_get_device_api_level")
+            return m.write_register(0,swordfare::android::device::sdk);
         if (name == "__system_property_get") {
             std::string key;
             if (!get_string(m, m.read_register(0), key, 128)) return false;
-            const char* value = key == "ro.arch" ? "arm64" : "";
-            const auto length = std::strlen(value);
-            return m.write(m.read_register(1), value, length + 1) &&
-                   m.write_register(0, length);
+            const std::string value(swordfare::android::device::property(key));
+            return m.write(m.read_register(1),value.c_str(),value.size()+1) &&
+                   m.write_register(0,value.size());
         }
         if (name == "perror") {
             std::string label;
@@ -842,7 +877,12 @@ public:
 
     bool resize(Word base) {
         int width = 0, height = 0;
-        if (!context->DrawableSize(width,height)) return false;
+        std::string error;
+        if (!context->RefreshCanvas(error)) {
+            std::cerr<<"Legacy: "<<error<<"; restoring native render size\n";
+            if (!context->SetCanvas(100,100,error)) return false;
+        }
+        if (!context->RenderSize(width,height)) return false;
         return call("Native.setApplicationViewSize", 0, base + 0x508764,
                     {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),tablet_hud?1ull:0ull,0,0});
     }
@@ -922,7 +962,7 @@ public:
     bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y,
                     Word id = 1,int height_override = 0) {
         int width = 0, height = height_override;
-        if (!height && !context->DrawableSize(width,height)) return false;
+        if (!height && !context->RenderSize(width,height)) return false;
         y = static_cast<float>(height) - y;
         previous_y = static_cast<float>(height) - previous_y;
         auto bits = [](auto value) {
@@ -947,21 +987,29 @@ public:
             {SDLK_RIGHT,SDLK_D,0.235f,0.90f},
             {SDLK_SPACE,SDLK_UP,0.904f,0.867f},
         }};
-        int last_width=0,last_height=0;
-        if (!context->DrawableSize(last_width,last_height)) return false;
+        int last_width=0,last_height=0,last_render_w=0,last_render_h=0;
+        if (!context->DrawableSize(last_width,last_height) ||
+            !context->RenderSize(last_render_w,last_render_h)) return false;
+        struct Finger { Word id; float x,y; };
+        std::map<std::pair<SDL_TouchID,SDL_FingerID>,Finger> fingers;
         auto key_touch=[&](std::size_t index,Word action) {
-            int width=last_width,height=last_height;
+            int width=last_render_w,height=last_render_h;
             // Cancellation uses the last presented viewport even if SDL
             // already resized/minimized the surface that received the press.
-            if (action!=3 && !context->DrawableSize(width,height)) return false;
+            if (action!=3 && !context->RenderSize(width,height)) return false;
             const float x=width*keyboard[index].x,y=height*keyboard[index].y;
             return send_touch(base,action,x,y,x,y,index+2,height);
         };
         float last_x = 0, last_y = 0;
         auto last = SDL_GetTicksNS();
         const auto cancel_input=[&]() {
-            if (down && !send_touch(base,3,last_x,last_y,last_x,last_y,1,last_height)) return false;
+            if (down && !send_touch(base,3,last_x,last_y,last_x,last_y,1,last_render_h)) return false;
             down=false;
+            for (const auto& entry:fingers) {
+                const auto& finger=entry.second;
+                if (!send_touch(base,3,finger.x,finger.y,finger.x,finger.y,finger.id,last_render_h)) return false;
+            }
+            fingers.clear();
             for (std::size_t i=0;i<keyboard.size();++i) {
                 if ((keyboard[i].first || keyboard[i].second) && !key_touch(i,3)) return false;
                 keyboard[i].first=keyboard[i].second=false;
@@ -1033,6 +1081,27 @@ public:
                 } else if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
                            event.key.windowID == window && !event.key.repeat && !minimized) {
                     const bool pressed=event.type==SDL_EVENT_KEY_DOWN;
+                    if (pressed && (event.key.key==SDLK_F10 || event.key.key==SDLK_F12)) {
+                        const std::array<unsigned,4> scales{100,85,70,55};
+                        const std::array<unsigned,3> zooms{100,110,125};
+                        const auto next=[](const auto& options,unsigned current) {
+                            const auto found=std::find(options.begin(),options.end(),current);
+                            return found==options.end() || std::next(found)==options.end() ?
+                                options.front() : *std::next(found);
+                        };
+                        auto scale=context->RenderScale(), zoom=context->ViewZoom();
+                        if (event.key.key==SDLK_F10) scale=next(scales,scale); else zoom=next(zooms,zoom);
+                        if (!cancel_input()) return false;
+                        std::string error;
+                        if (!context->SetCanvas(scale,zoom,error)) {
+                            std::cerr<<"Legacy: "<<error<<'\n';
+                            continue;
+                        }
+                        if (!resize(base) || !context->RenderSize(last_render_w,last_render_h)) return false;
+                        std::cout<<"legacy_canvas render="<<last_render_w<<'x'<<last_render_h
+                                 <<" scale="<<scale<<" zoom="<<zoom<<std::endl;
+                        continue;
+                    }
                     if (pressed && event.key.key==SDLK_F11) {
                         if (!cancel_input()) return false;
                         std::string error;
@@ -1062,21 +1131,51 @@ public:
                         const bool after=key.first || key.second;
                         if (before!=after && !key_touch(i,after?1:2)) return false;
                     }
-                } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                } else if (!minimized && (event.type==SDL_EVENT_FINGER_DOWN || event.type==SDL_EVENT_FINGER_MOTION ||
+                           event.type==SDL_EVENT_FINGER_UP || event.type==SDL_EVENT_FINGER_CANCELED) &&
+                           event.tfinger.windowID==window && event.tfinger.touchID!=SDL_MOUSE_TOUCHID) {
+                    const auto& touch=event.tfinger;
+                    const auto key=std::pair{touch.touchID,touch.fingerID};
+                    auto current=fingers.find(key);
+                    if (event.type==SDL_EVENT_FINGER_DOWN) {
+                        if (current!=fingers.end() || fingers.size()>=12) continue;
+                    } else if (current==fingers.end()) continue;
+                    if (event.type==SDL_EVENT_FINGER_CANCELED) {
+                        const auto f=current->second;
+                        if (!send_touch(base,3,f.x,f.y,f.x,f.y,f.id,last_render_h)) return false;
+                        fingers.erase(current);
+                        continue;
+                    }
+                    int w=0,h=0;
+                    if (!std::isfinite(touch.x) || !std::isfinite(touch.y) || !context->DrawableSize(w,h)) continue;
+                    float x=w*std::clamp(touch.x,0.f,1.f),y=h*std::clamp(touch.y,0.f,1.f);
+                    if (!context->ToRender(x,y)) continue;
+                    if (event.type==SDL_EVENT_FINGER_DOWN) {
+                        Word id=16;
+                        while (std::any_of(fingers.begin(),fingers.end(),[id](const auto& item){return item.second.id==id;})) ++id;
+                        if (!send_touch(base,1,x,y,x,y,id)) return false;
+                        fingers.emplace(key,Finger{id,x,y});
+                    } else {
+                        auto& finger=current->second;
+                        const bool up=event.type==SDL_EVENT_FINGER_UP;
+                        if (!send_touch(base,up?2:4,x,y,finger.x,finger.y,finger.id)) return false;
+                        if (up) fingers.erase(current); else { finger.x=x;finger.y=y; }
+                    }
+                } else if (!minimized && (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                             event.type == SDL_EVENT_MOUSE_BUTTON_UP) && event.button.windowID == window &&
-                           event.button.button == SDL_BUTTON_LEFT) {
+                           event.button.button == SDL_BUTTON_LEFT && event.button.which!=SDL_TOUCH_MOUSEID) {
                     const bool pressed = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
                     if (pressed != down) {
                         float x = event.button.x, y = event.button.y;
-                        if (!context->ToDrawable(x,y)) return false;
+                        if (!context->ToDrawable(x,y) || !context->ToRender(x,y)) return false;
                         if (!send_touch(base,pressed?1:2,x,y,pressed?x:last_x,pressed?y:last_y))
                             return false;
                         down = pressed;
                         last_x = x; last_y = y;
                     }
-                } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == window && down && !minimized) {
+                } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == window && event.motion.which!=SDL_TOUCH_MOUSEID && down && !minimized) {
                     float x = event.motion.x, y = event.motion.y;
-                    if (!context->ToDrawable(x,y) || !send_touch(base,4,x,y,last_x,last_y))
+                    if (!context->ToDrawable(x,y) || !context->ToRender(x,y) || !send_touch(base,4,x,y,last_x,last_y))
                         return false;
                     last_x = x; last_y = y;
                 }
@@ -1092,7 +1191,7 @@ public:
                 continue;
             }
             if (pixel_w!=last_width || pixel_h!=last_height) {
-                if (!cancel_input() || !resize(base)) return false;
+                if (!cancel_input() || !resize(base) || !context->RenderSize(last_render_w,last_render_h)) return false;
                 last_width=pixel_w; last_height=pixel_h;
             }
             if (!can_draw_frame(base,elapsed)) return false;

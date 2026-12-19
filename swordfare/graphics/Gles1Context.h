@@ -31,10 +31,19 @@ public:
     SDL_WindowID WindowId() const;
     bool DrawableSize(int& width, int& height) const;
     bool ToDrawable(float& x, float& y) const;
+    bool SetCanvas(unsigned scale, unsigned zoom, std::string& error);
+    bool RefreshCanvas(std::string& error) { return SetCanvas(scale_, zoom_, error); }
+    bool RenderSize(int& width,int& height) const;
+    bool ToRender(float& x,float& y) const;
+    unsigned RenderScale() const { return scale_; }
+    unsigned ViewZoom() const { return zoom_; }
     const std::string& Version() const { return version_; }
     const std::string& Renderer() const { return renderer_; }
 private:
     Gles1Context() = default;
+    void FreeCanvas(unsigned framebuffer,unsigned color,unsigned depth) const;
+    unsigned canvas_=0,color_=0,depth_=0,scale_=100,zoom_=100;
+    int render_w_=0,render_h_=0;
     static std::unique_ptr<Gles1Context> CreateImpl(int width, int height, bool visible,
                                                    const DisplayMode* mode, std::string& error, unsigned samples, FixedFunctionApi);
     SDL_Window* window_ = nullptr;
