@@ -29,8 +29,8 @@ package content or launch a guest.
 
 Opt-in developer previews for a trusted local parser and guest runner:
 
-    sre-package --run-kiwi PREFLIGHT RUNNER ZIP APK STOCK_ASSETS FRESH_STATE
-    sre-package --smoke-kiwi PREFLIGHT RUNNER ZIP APK STOCK_ASSETS FRESH_STATE
+    sre-package --run-kiwi PREFLIGHT RUNNER ZIP STOCK_ELF_OR_APK STOCK_ASSETS FRESH_STATE
+    sre-package --smoke-kiwi PREFLIGHT RUNNER ZIP STOCK_ELF_OR_APK STOCK_ASSETS FRESH_STATE
 
 Use an absent state directory under an existing parent, or an empty private
 directory (0700 on Unix). This writes a mod-ID marker and creates isolated
@@ -43,6 +43,11 @@ advisory slots.tsv path inventory. For a single library it also receives the
 legacy SWORDF_DEV_PLUGIN_PLAN, which the runner must ignore if it understands
 the directory. Total plugin-plan bytes are capped at 128 MiB.
 The stock plan goes to runner stdin only after its parser succeeds.
+Pass Waygate’s retained stock `libswordigo.so` and shared resources
+directory directly, or an APK/staged asset root for older developer
+workflow. A direct resources root contains `menu.scene`. The helper clears
+inherited overrides and live save/display session variables; the selected
+package has distinct writable state and a temporary read-only overlay.
 Both plans and staged resources live only until the runner exits.
 Preview passes package data to the supplied guest runner, so use only a
 trusted runner and a package you have chosen to run.

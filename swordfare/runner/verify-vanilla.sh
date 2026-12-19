@@ -26,7 +26,9 @@ cat >"$work/touches" <<'TOUCH'
 TOUCH
 bash "$here/build-local.sh" "$work/swordfare"
 export SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null
-unset SWORDF_DEV_PLUGIN_PLAN SWORDF_DEV_GLOBAL_ASSETS SWORDF_DEV_SELECTED_ASSETS SWORDF_SESSION_STOP_FILE
+# This fixed touch recording was authored with the stock phone HUD.
+export SWORDF_HUD_LAYOUT=phone SWORDF_FFP_CONTEXT=gles
+unset SWORDF_DEV_PLUGIN_PLAN SWORDF_DEV_PLUGIN_DIR SWORDF_SHARED_DOCUMENTS SWORDF_SHARED_RESOURCES SWORDF_DISPLAY_CONTROL SWORDF_DEV_GLOBAL_ASSETS SWORDF_DEV_SELECTED_ASSETS SWORDF_SESSION_STOP_FILE
 export SWORDF_SMOKE_TOUCHES="$work/touches" SWORDF_SMOKE_FRAMES=4070 SWORDF_SMOKE_FRAME="$work/frame.bmp"
 "$preflight" --write-runner-plan "$package" |
     "$work/swordfare" --menu-smoke "$work/assets" "$work" | tee "$work/output.txt"

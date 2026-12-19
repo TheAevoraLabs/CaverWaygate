@@ -131,9 +131,13 @@ public:
                 [this](auto a, auto p, auto n) { return guest.write(a,p,n); },
             }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets, overlays, shared_resources);
         files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets);
-        if (const auto saves=std::getenv("SWORDF_SHARED_DOCUMENTS"))
+        if (const auto saves=std::getenv("SWORDF_SHARED_DOCUMENTS")) {
+            if (std::getenv("SWORDF_DEV_PLUGIN_PLAN") || std::getenv("SWORDF_DEV_PLUGIN_DIR") ||
+                !overlays.global_root.empty() || !overlays.selected_mod_root.empty())
+                throw std::runtime_error("Kiwi development sessions cannot use Waygate shared saves");
             if (!files->use_shared_documents(saves))
                 throw std::runtime_error("Invalid Waygate shared save folder");
+        }
         for (const auto& root : {overlays.global_root,overlays.selected_mod_root})
             if (!root.empty() && !files->allow_asset_overlay(root))
                 throw std::runtime_error("Invalid Kiwi asset overlay root");

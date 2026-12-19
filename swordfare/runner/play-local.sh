@@ -47,5 +47,5 @@ cargo build --locked --release --manifest-path "$manifest"
 "$CARGO_TARGET_DIR/release/swordfare-preflight" --write-runner-plan "$package" >"$work/plan"
 python3 "$here/stage-stock-assets.py" "$package" "$work/assets"
 bash "$here/build-local.sh" "$work/runner"
-unset SWORDF_DEV_PLUGIN_PLAN SWORDF_DEV_GLOBAL_ASSETS SWORDF_DEV_SELECTED_ASSETS SWORDF_SESSION_STOP_FILE
+unset SWORDF_DEV_PLUGIN_PLAN SWORDF_DEV_PLUGIN_DIR SWORDF_SHARED_DOCUMENTS SWORDF_SHARED_RESOURCES SWORDF_DISPLAY_CONTROL SWORDF_DEV_GLOBAL_ASSETS SWORDF_DEV_SELECTED_ASSETS SWORDF_SESSION_STOP_FILE
 "$work/runner" --play "$work/assets" "$state" <"$work/plan"

@@ -73,12 +73,13 @@ fn hands_off_checked_plans_and_isolates_state_and_assets() {
     let assets = t.path().join("assets");
     fs::write(&apk, b"fake APK input").unwrap();
     fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("menu.scene"),b"direct Waygate resource root").unwrap();
     let executable = |path: &Path, script| {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     };
     executable(&parser, r#"#!/bin/sh
-test -z "$SWORDF_DEV_PLUGIN_PLAN$SWORDF_DEV_PLUGIN_DIR$SWORDF_DEV_SELECTED_ASSETS" || exit 71
+test -z "$SWORDF_DEV_PLUGIN_PLAN$SWORDF_DEV_PLUGIN_DIR$SWORDF_DEV_SELECTED_ASSETS$SWORDF_SHARED_DOCUMENTS$SWORDF_SHARED_RESOURCES$SWORDF_DEV_GLOBAL_ASSETS$SWORDF_DISPLAY_CONTROL" || exit 71
 test -f "$2" || exit 72
 case "$1" in
 --write-plugin-plan) printf 'plugin-plan %s %s\n' "$3" "${2##*/}";;
@@ -88,6 +89,8 @@ esac
 "#);
     executable(&runner, r#"#!/bin/sh
 test "$(cat)" = stock-plan || exit 74
+test -z "$SWORDF_SHARED_DOCUMENTS$SWORDF_DEV_GLOBAL_ASSETS$SWORDF_DISPLAY_CONTROL$SWORDF_SESSION_STOP_FILE$SWORDF_RCSP_EVENTS" || exit 89
+test "$SWORDF_SHARED_RESOURCES" = 1 || exit 90
 test -d "$2" && test -d "$3/files" && test -d "$3/cache" || exit 75
 test "$(cat "$3/.sre-kiwi-mod")" = synthetic || exit 76
 test "$(cat "$SWORDF_DEV_SELECTED_ASSETS/resources/fixture.txt")" = asset || exit 77
@@ -115,6 +118,12 @@ printf '%s\n%s\n%s\n' "$SWORDF_DEV_SELECTED_ASSETS" "$SWORDF_DEV_PLUGIN_PLAN" "$
             .env("SWORDF_DEV_PLUGIN_PLAN", "must-not-leak")
             .env("SWORDF_DEV_PLUGIN_DIR", "must-not-leak")
             .env("SWORDF_DEV_SELECTED_ASSETS", "must-not-leak")
+            .env("SWORDF_DEV_GLOBAL_ASSETS", "must-not-leak")
+            .env("SWORDF_SHARED_DOCUMENTS", "must-not-leak")
+            .env("SWORDF_SHARED_RESOURCES", "must-not-leak")
+            .env("SWORDF_DISPLAY_CONTROL", "must-not-leak")
+            .env("SWORDF_SESSION_STOP_FILE", "must-not-leak")
+            .env("SWORDF_RCSP_EVENTS", "must-not-leak")
             .output().unwrap()
     };
     for (mode, count) in [("--run-kiwi", 1), ("--run-kiwi", 2), ("--smoke-kiwi", 0)] {

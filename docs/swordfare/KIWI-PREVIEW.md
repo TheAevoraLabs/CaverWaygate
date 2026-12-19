@@ -56,3 +56,32 @@ any guest constructor executes; do not replace them with success stubs.
 
 This is not general Kiwi compatibility. Neither an existing third-party
 Kiwi native mod nor a GlossHook-dependent mod has been qualified.
+
+
+## Shared assets, isolated development state
+
+The developer runner can use the same retained ARM64 `libswordigo.so` and
+read-only `resources` directory as Waygate Legacy. It does not require the
+archive used to import the engine, and it does not duplicate the stock
+assets. The selected ZIP stays in its own temporary override root, and its
+save/cache directories are private. Inherited Waygate save/display paths
+and old overlay/plugin variables are removed by the preview helper. A
+direct native invocation that combines mod overlays or plugin plans with
+Waygate shared saves is also rejected.
+
+The pinned upstream behavior audited for continued integration is:
+`ml/libloading.c` (ABI directory precedence, optional mod_init, unload);
+`ml/utils.c` and `ml/assets_hooks.c` (global → selected → stock and separate
+resource lookup paths); `api/files/PathParser.c` and related Lua adapters
+(mod-scoped files, data and saves); and `GameView.java` / `GameRenderer.java`
+(Android input and frame pacing). This is an interoperability reference,
+not an import of upstream host hooks.
+
+Next: register engine/ABI compatibility once in Waygate; stage enabled ZIP
+overlays in explicit order; make resource reads, existence checks and audio
+agree on that order; add confined Lua file aliases and mod-profile saves.
+Only compatible Android ARM64 native modules belong in Legacy’s guest
+loader, not in the ReCaver host process. Existing arbitrary Kiwi hooks,
+Lua/VFS parity, and one-click mod execution in the normal Waygate UI
+remain unimplemented. A ZIP that is readable by both does not imply that
+its native binaries work in both.

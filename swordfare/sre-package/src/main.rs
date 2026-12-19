@@ -39,7 +39,11 @@ fn trusted_executable(path: &Path) -> Result<PathBuf> {
 
 fn clean_command(path: &Path) -> Command {
     let mut command = Command::new(path);
-    command.env_remove(PLUGIN_PLAN_ENV).env_remove(PLUGIN_DIR_ENV).env_remove(ASSETS_ENV);
+    command.env_remove(PLUGIN_PLAN_ENV).env_remove(PLUGIN_DIR_ENV).env_remove(ASSETS_ENV)
+        .env_remove("SWORDF_DEV_GLOBAL_ASSETS")
+        .env_remove("SWORDF_SHARED_DOCUMENTS").env_remove("SWORDF_SHARED_RESOURCES")
+        .env_remove("SWORDF_SESSION_STOP_FILE").env_remove("SWORDF_DISPLAY_CONTROL")
+        .env_remove("SWORDF_RCSP_EVENTS");
     command
 }
 
@@ -112,7 +116,7 @@ fn fresh_state(path: &Path, id: &str) -> Result<PathBuf> {
 }
 
 fn run_kiwi(
-    mode: &str, preflight: &Path, runner: &Path, archive: &Path, apk: &Path,
+    mode: &str, preflight: &Path, runner: &Path, archive: &Path, stock_engine: &Path,
     assets: &Path, state: &Path,
 ) -> Result<ExitStatus> {
     let preflight = trusted_executable(preflight)?;
@@ -128,9 +132,9 @@ fn run_kiwi(
     if state.starts_with(&assets) {
         return Err("FRESH_STATE must not be inside STOCK_ASSETS".into());
     }
-    let apk = apk.canonicalize()?;
-    if !apk.is_file() {
-        return Err("APK must be a regular input file".into());
+    let stock_engine = stock_engine.canonicalize()?;
+    if !stock_engine.is_file() {
+        return Err("Stock engine must be a regular input file".into());
     }
     let package = sre_package::stage_kiwi_zip(archive)?;
     if package.guest_libraries.len() > MAX_PLUGIN_SLOTS {
@@ -153,11 +157,16 @@ fn run_kiwi(
         Some(directory)
     };
     let mut stock_plan = tempfile::tempfile()?;
-    capture_plan(&preflight, "--write-runner-plan", &apk, None, &mut stock_plan, MAX_PLAN)?;
+    capture_plan(&preflight, "--write-runner-plan", &stock_engine, None, &mut stock_plan, MAX_PLAN)?;
     let state = fresh_state(&state, &package.id)?;
     let mut command = clean_command(&runner);
-    command.arg(mode).arg(assets).arg(state).stdin(Stdio::from(stock_plan))
+    command.arg(mode).arg(&assets).arg(state).stdin(Stdio::from(stock_plan))
         .env(ASSETS_ENV, package.path());
+    // Same read-only resource root as Waygate; the selected ZIP still
+    // gets a separately staged override root and dedicated writable state.
+    if assets.join("menu.scene").is_file() {
+        command.env("SWORDF_SHARED_RESOURCES", "1");
+    }
     if let Some(directory) = &plan_dir {
         command.env(PLUGIN_DIR_ENV, directory.path());
         if package.guest_libraries.len() == 1 {
@@ -187,16 +196,16 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [mode, preflight, archive] if mode == "--write-plugin-plan" =>
             report(write_plan(Path::new(preflight), Path::new(archive))),
-        [mode, preflight, runner, archive, apk, assets, state]
+        [mode, preflight, runner, archive, stock_engine, assets, state]
             if mode == "--run-kiwi" || mode == "--smoke-kiwi" =>
         {
             let runner_mode = if mode == "--smoke-kiwi" { "--menu-smoke" } else { "--play" };
             report(run_kiwi(runner_mode, Path::new(preflight), Path::new(runner), Path::new(archive),
-                Path::new(apk), Path::new(assets), Path::new(state)))
+                Path::new(stock_engine), Path::new(assets), Path::new(state)))
         }
         _ => {
             eprintln!("usage: sre-package --write-plugin-plan PREFLIGHT KIWI_ZIP");
-            eprintln!("       sre-package --run-kiwi|--smoke-kiwi PREFLIGHT RUNNER ZIP APK STOCK_ASSETS FRESH_STATE");
+            eprintln!("       sre-package --run-kiwi|--smoke-kiwi PREFLIGHT RUNNER ZIP STOCK_ELF_OR_APK STOCK_ASSETS FRESH_STATE");
             ExitCode::from(2)
         }
     }
