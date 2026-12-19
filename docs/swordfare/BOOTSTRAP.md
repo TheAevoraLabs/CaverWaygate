@@ -126,3 +126,11 @@ the visual/save results as a full campaign, native Windows or Kiwi qualification
   the stock menu through 120 presentations on the C ABI with private state.
   The default selected ReCaver was unchanged after repeated Swordfare
   registration. Native Windows remains unqualified.
+
+A separate isolated Plains checkpoint produced a visible stock sword attack
+and a magic projectile through JNI touch input. Both runs completed 427
+frames and invoked original shutdown. Debug and Release Waygate also
+exercised the registered Swordfare profile's launch route, with an actual
+120-frame C ABI sidecar run in each profile and the default ReCaver
+selection unchanged. GTK/Wayland UI clicking was not part of that isolated
+registration test.

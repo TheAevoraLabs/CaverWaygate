@@ -78,6 +78,8 @@ pub struct Profile {
     pub artwork: Option<PathBuf>,
     #[serde(default)]
     pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swordfare: Option<crate::swordfare::Profile>,
 }
 impl Profile {
     pub fn blocked_reason(&self) -> Option<&str> {
@@ -379,6 +381,33 @@ impl Library {
         }
         Ok(lib)
     }
+    /// Register the separate original-game backend without selecting it.
+    pub fn register_swordfare(&mut self, registration: crate::swordfare::Profile) -> Result<()> {
+        let profile = Profile {
+            title: "Swordfare • Original Swordigo".into(),
+            description: "Original Android engine via Swordfare; no ReCaver mods.".into(),
+            swordfare: Some(registration),
+            ..Default::default()
+        };
+        if let Some(index) = self.profiles.iter().position(|p| p.swordfare.is_some()) {
+            let old = std::mem::replace(&mut self.profiles[index], profile);
+            if let Err(error) = self.save() {
+                self.profiles[index] = old;
+                return Err(error);
+            }
+        } else {
+            let dir = self.root.join(format!("profile-{}", self.profiles.len()));
+            if fs::symlink_metadata(&dir).is_ok() {
+                return Err("Swordfare profile directory already exists".into());
+            }
+            self.profiles.push(profile);
+            if let Err(error) = self.save() {
+                self.profiles.pop();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     pub fn save(&self) -> Result<()> {
         let tmp = self.root.join(format!("library-{}.tmp", stamp()));
         let mut output = fs::File::create_new(&tmp)?;
@@ -396,6 +425,9 @@ impl Library {
     }
 
     pub fn set_engine_settings(&self, change: Change) -> Result<()> {
+        if self.profile().swordfare.is_some() {
+            return Err("ReCaver engine settings do not apply to Swordfare".into());
+        }
         let dir = self.dir();
         fs::create_dir_all(&dir)?;
         let lock = fs::File::create(dir.join("running.lock"))?;
@@ -426,6 +458,9 @@ impl Library {
     }
     // A restored copy never writes into a live profile or its mod inventory.
     pub fn fork(&mut self, backup: Option<&Path>, extra: Option<PathBuf>) -> Result<()> {
+        if self.profile().swordfare.is_some() {
+            return Err("Swordfare profiles do not use ReCaver copies, mods, or restores".into());
+        }
         let mut profile = self.profile().clone();
         if let Some(m) = extra {
             if profile.mods.iter().any(|p| p.file_name() == m.file_name()) {
@@ -469,6 +504,9 @@ impl Library {
         self.save()
     }
     pub fn backup(&self) -> Result<()> {
+        if self.profile().swordfare.is_some() {
+            return Err("Swordfare saves do not use ReCaver backups".into());
+        }
         let d = self.dir();
         let guard = fs::File::create(d.join("running.lock"))?;
         guard.try_lock()?;
@@ -680,6 +718,16 @@ impl Library {
     ) -> Result<LaunchOutcome> {
         let profile = self.profile();
         let d = self.dir();
+        if let Some(swordfare) = &profile.swordfare {
+            fs::create_dir_all(&d)?;
+            return crate::swordfare::launch_registered(
+                swordfare,
+                &d.join("swordfare"),
+                status,
+                controls,
+                smoke,
+            );
+        }
         let exe = self.engine(profile.light);
         if !exe.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());

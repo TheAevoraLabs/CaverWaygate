@@ -9,6 +9,7 @@ mod horizon;
 mod library;
 mod scenery;
 mod store;
+mod swordfare;
 mod ui;
 mod update;
 use library::*;
@@ -28,6 +29,12 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let mut swordfare_args = std::env::args_os().skip(1);
+    if let Some(switch) = swordfare_args.next()
+        && let Some(switch @ ("--swordfare" | "--swordfare-smoke")) = switch.to_str()
+    {
+        return swordfare::launch(switch, swordfare_args);
+    }
     let mut lib = Library::open()?;
     let mut args = std::env::args_os().skip(1);
     match args.next().and_then(|s| s.into_string().ok()).as_deref() {
@@ -45,6 +52,20 @@ fn main() -> Result<()> {
         Some("register-engine") => lib.register(&std::path::PathBuf::from(
             args.next().ok_or("Expected trusted executable path")?,
         ))?,
+        Some("smoke-swordfare-profile") => {
+            if args.next().is_some() { return Err("Expected: smoke-swordfare-profile".into()); }
+            lib.selected = lib.profiles.iter().position(|p| p.swordfare.is_some())
+                .ok_or("No registered Swordfare profile")?;
+            lib.launch(true, |msg| {
+                if let LaunchStatus::Message(text) = msg { println!("{text}"); }
+            }, std::sync::mpsc::channel().1)?;
+        }
+        Some("register-swordfare") => {
+            let package = std::path::PathBuf::from(args.next().ok_or("Expected original APK path")?);
+            let assets = std::path::PathBuf::from(args.next().ok_or("Expected staged assets root")?);
+            if args.next().is_some() { return Err("Expected: register-swordfare PACKAGE ASSETS_ROOT".into()); }
+            lib.register_swordfare(swordfare::validated_profile(package, assets)?)?;
+        }
         Some("import") => {
             for p in args {
                 lib.import(std::path::Path::new(&p))?;

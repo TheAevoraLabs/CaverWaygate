@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Explicit development entry point. ReCaver's normal library and launch
+//! routes do not discover or depend on the isolated Swordfare runner.
+use crate::library::{LaunchOutcome, LaunchStatus, Result, SessionCommand};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+fn sidecar(directory: &Path, name: &str) -> Result<PathBuf> {
+    let executable = directory.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if !executable.is_file() {
+        return Err(format!("Missing Swordfare sidecar: {}", executable.display()).into());
+    }
+    Ok(executable)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Profile {
+    pub(crate) package: PathBuf,
+    pub(crate) assets: PathBuf,
+}
+
+pub(crate) fn validated_profile(package: PathBuf, assets: PathBuf) -> Result<Profile> {
+    if !package.is_file() || !assets.join("resources/menu.scene").is_file() {
+        return Err("Select a stock Android package and an APK-style staged asset directory".into());
+    }
+    Ok(Profile { package: package.canonicalize()?, assets: assets.canonicalize()? })
+}
+
+pub(crate) fn launch(switch: &str, mut args: impl Iterator<Item = OsString>) -> Result<()> {
+    const USAGE: &str = "Expected: waygate --swordfare <stock package> <staged assets root> <Swordfare state directory>";
+    let package = PathBuf::from(args.next().ok_or(USAGE)?);
+    let assets = PathBuf::from(args.next().ok_or(USAGE)?);
+    let state = PathBuf::from(args.next().ok_or(USAGE)?);
+    if args.next().is_some() { return Err(USAGE.into()); }
+    let profile = validated_profile(package, assets)?;
+    let (_keep_open, control) = std::sync::mpsc::channel();
+    launch_registered(&profile, &state, |_| {}, control, switch == "--swordfare-smoke")?;
+    Ok(())
+}
+
+pub(crate) fn launch_registered(
+    profile: &Profile, state: &Path, mut status: impl FnMut(LaunchStatus),
+    control: std::sync::mpsc::Receiver<SessionCommand>, smoke: bool,
+) -> Result<LaunchOutcome> {
+    if !cfg!(target_os = "linux") {
+        return Err("Swordfare’s native runner is currently qualified on Linux only".into());
+    }
+    let package = &profile.package;
+    let assets = &profile.assets;
+    if !package.is_file() || !assets.join("resources/menu.scene").is_file() {
+        return Err("Select a stock Android package and an APK-style staged asset directory".into());
+    }
+    let here = std::env::current_exe()?;
+    let directory = here.parent().ok_or("No Waygate executable directory")?;
+    let preflight = sidecar(directory, "swordfare-preflight")?;
+    let runner = sidecar(directory, "swordfare-runner")?;
+    if state.exists() {
+        let marker = state.join(".swordfare-profile-v1");
+        if state.is_symlink() || !state.is_dir() || marker.is_symlink() || !marker.is_file() {
+            return Err("Existing state directory is not a dedicated Swordfare profile".into());
+        }
+    } else {
+        fs::create_dir(&state)?;
+        fs::write(state.join(".swordfare-profile-v1"), b"Swordfare profile v1\n")?;
+    }
+    for name in ["files", "cache"] {
+        let path = state.join(name);
+        if !path.exists() {
+            fs::create_dir(&path)?;
+        }
+        if path.is_symlink() || !path.is_dir() {
+            return Err(format!("Invalid Swordfare profile subdirectory: {name}").into());
+        }
+    }
+
+    let profile_lock = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(state.join(".running.lock"))?;
+    profile_lock.try_lock().map_err(|_| "This Swordfare profile is already running")?;
+    let stop_file = state.join(format!(".request-stop-{}-{}", std::process::id(), crate::library::stamp()));
+    struct StopFile(PathBuf);
+    impl Drop for StopFile {
+        fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+    }
+    let stop_file = StopFile(stop_file);
+    let mut loader = Command::new(preflight)
+        .arg("--write-runner-plan")
+        .arg(&package)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let input = loader.stdout.take().ok_or("No loader pipe")?;
+    let mode = if smoke { "--abi-smoke" } else { "--play" };
+    let launched = Command::new(runner).arg(mode).arg(assets).arg(state)
+        .env("SWORDF_SESSION_STOP_FILE", &stop_file.0)
+        .stdin(Stdio::from(input))
+        .spawn();
+    let mut game = match launched {
+        Ok(game) => game,
+        Err(err) => { let _ = loader.kill(); let _ = loader.wait(); return Err(err.into()); }
+    };
+    status(LaunchStatus::Message("Starting Swordfare · original ARM64".into()));
+    let mut loaded_status = None;
+    let result = (|| -> Result<_> {
+        let mut stop_at = None;
+        loop {
+            if loaded_status.is_none() {
+                loaded_status=loader.try_wait()?;
+            }
+            if let Some(exit) = game.try_wait()? { return Ok((exit, stop_at.is_some())); }
+            if let Ok(SessionCommand::Stop) = control.recv_timeout(std::time::Duration::from_millis(60))
+                && stop_at.is_none()
+            {
+                fs::File::create_new(&stop_file.0)?;
+                stop_at = Some(std::time::Instant::now());
+            }
+            if stop_at.is_some_and(|time| time.elapsed() > std::time::Duration::from_secs(15)) {
+                return Err("Swordfare did not shut down after the stop request".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    })();
+    if result.is_err() { let _ = game.kill(); let _ = game.wait(); let _ = loader.kill(); }
+    let loaded = match loaded_status { Some(status) => status, None => loader.wait()?, };
+    let (game, stopped) = result?;
+    if !loaded.success() || !game.success() {
+        return Err(format!("Swordfare session failed (loader {loaded}, runner {game})").into());
+    }
+    Ok(if stopped { LaunchOutcome::Cancelled } else { LaunchOutcome::Closed })
+}

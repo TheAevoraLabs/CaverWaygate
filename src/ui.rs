@@ -166,7 +166,10 @@ impl Home {
                     return;
                 }
                 let idx = self.lib.profile().light as usize;
-                if !self.lib.runtimes.external && !self.checked[idx] {
+                if self.lib.profile().swordfare.is_none()
+                    && !self.lib.runtimes.external
+                    && !self.checked[idx]
+                {
                     self.checked[idx] = true;
                     self.play_after_check = true;
                     self.action(Update(false), cx);
@@ -896,8 +899,15 @@ impl Render for Home {
             .filter(|(i, _)| !p.disabled.contains(i))
             .count();
         let resources = !l.assets.as_os_str().is_empty() && l.assets.join("menu.scene").is_file();
+        let swordfare = p.swordfare.is_some();
         let engine = l.engine(p.light).is_file();
-        let runtime = if p.light { "Light" } else { "Nightly" };
+        let runtime = if swordfare {
+            "Swordfare"
+        } else if p.light {
+            "Light"
+        } else {
+            "Nightly"
+        };
         let settings = l.engine_settings();
         let renderer = settings.renderer(p.light);
         let mut look = horizon_theme::glass::Glass::default_look();
@@ -1011,6 +1021,30 @@ impl Render for Home {
         }
         let mut page = div().px(px(22.)).pb(px(19.)).flex().flex_col();
         match self.page {
+            0 if swordfare => {
+                page = page
+                    .child(section(
+                        "Swordfare",
+                        "Runs the original Android engine in an independent profile.",
+                    ))
+                    .child(row("Runtime", "Swordfare · Original Swordigo"))
+                    .child(row("Game assets", "Uses this profile’s registered stock package and assets"))
+                    .child(row("Save data", "Stored separately from ReCaver")
+                        .child(self.button("Open profile", Folder, false, cx)));
+            }
+            1 if swordfare => {
+                page = page.child(section("Mods", "Swordfare does not load ReCaver mods."));
+            }
+            2 if swordfare => {
+                page = page.child(row("Swordfare saves", "Kept apart from ReCaver backups.")
+                    .child(self.button("Open profile", Folder, false, cx)));
+            }
+            6 if self.engine_tab && swordfare => {
+                page = page.child(section(
+                    "Swordfare runtime",
+                    "Nightly and Light engines, ReCaver renderers and Java options do not apply to Swordfare.",
+                ));
+            }
             0 => {
                 page = page
                     .child(section(
@@ -1636,7 +1670,9 @@ impl Render for Home {
                                 )
                                 .child(caption(format!(
                                     "{}   {}   ·   Profile {:02}",
-                                    if profile.mods.is_empty() {
+                                    if profile.swordfare.is_some() {
+                                        "Swordfare · Original engine"
+                                    } else if profile.mods.is_empty() {
                                         "Original Swordigo"
                                     } else if profile.source.is_empty() {
                                         "Local"
@@ -1797,7 +1833,9 @@ impl Render for Home {
                             } else {
                                 format!("{active} mod{}", if active == 1 { "" } else { "s" })
                             },
-                            if resources {
+                            if swordfare {
+                                "Registered package"
+                            } else if resources {
                                 "Assets linked"
                             } else {
                                 "Import assets"
@@ -1831,11 +1869,13 @@ impl Render for Home {
                             .size(px(48.))
                             .rounded(px(10.)),
                     )
-                    .child(
-                        self.button("", Duplicate, false, cx)
-                            .size(px(48.))
-                            .rounded(px(10.)),
-                    ),
+                    .when(!swordfare, |d| {
+                        d.child(
+                            self.button("", Duplicate, false, cx)
+                                .size(px(48.))
+                                .rounded(px(10.)),
+                        )
+                    }),
             );
         if let Some(t) = self.elapsed {
             let secs = t.elapsed().as_secs();
