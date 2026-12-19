@@ -1,5 +1,7 @@
 #include "OpenALHost.h"
 #include "ImportInventory.h"
+#include <AL/alc.h>
+#include <AL/alext.h>
 #include <cstring>
 #include <dlfcn.h>
 
@@ -73,6 +75,26 @@ bool OpenALHost::SuspendPlaybackContext(bool suspended) noexcept {
     return true;
 }
 
+bool OpenALHost::SetDevicePaused(bool paused) noexcept {
+    // Before opening and after closing a device there is no playback to change.
+    if (!device_ || paused == device_paused_) return true;
+    const auto has = symbol<decltype(&alcIsExtensionPresent)>(library_, "alcIsExtensionPresent");
+    const auto proc = symbol<decltype(&alcGetProcAddress)>(library_, "alcGetProcAddress");
+    const auto get_error = symbol<decltype(&alcGetError)>(library_, "alcGetError");
+    auto *device = static_cast<ALCdevice *>(device_);
+    if (!has || !proc || !get_error || !has(device, "ALC_SOFT_pause_device")) return false;
+    const auto pause = reinterpret_cast<LPALCDEVICEPAUSESOFT>(proc(device, "alcDevicePauseSOFT"));
+    const auto resume = reinterpret_cast<LPALCDEVICERESUMESOFT>(proc(device, "alcDeviceResumeSOFT"));
+    // Do not pause unless there is also a supported way to resume.
+    if (!pause || !resume) return false;
+    (void)get_error(device); // Ignore earlier host errors on this exclusively owned device.
+    if (paused) pause(device);
+    else resume(device);
+    if (get_error(device) != ALC_NO_ERROR) return false;
+    device_paused_ = paused;
+    return true;
+}
+
 bool OpenALHost::Start(std::string &error) {
     error.clear();
     if (Ready()) {
@@ -101,6 +123,7 @@ void OpenALHost::Stop() noexcept {
     if (device_) {
         symbol<Close>(library_, "alcCloseDevice")(static_cast<Device *>(device_));
         device_ = nullptr;
+        device_paused_ = false;
     }
     dlclose(library_);
     library_ = nullptr;

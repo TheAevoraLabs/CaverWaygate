@@ -58,6 +58,7 @@ bool copy_attributes(const GuestMachine &g, std::uint64_t address,
 
 bool GuestOpenAL::Supports(std::string_view name) noexcept {
     for (const char *core : kCoreOpenALImports) if (name == core) return true;
+    for (const char *mobile : kAndroidOnlyOpenALImports) if (name == mobile) return true;
     return false;
 }
 
@@ -68,6 +69,9 @@ bool GuestOpenAL::Dispatch(std::string_view name, cpu::GuestMachine &g) {
     const auto ret = [&](std::uint64_t value) { return g.write_register(0, value); };
     const auto handle = [&]() { return kHandlePrefix | generation_++; };
 
+    // Android stock uses parameterless void device-global interruption hooks.
+    if (name == "alcResume" || name == "alcSuspend")
+        return host_.SetDevicePaused(name == "alcSuspend");
     if (name == "alcOpenDevice") {
         // The pinned binary opens the default device. Do not treat guest
         // arbitrary strings as native device selectors.

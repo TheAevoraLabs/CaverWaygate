@@ -21,6 +21,8 @@ public:
     bool HasDevice() const noexcept { return device_ != nullptr; }
     void DestroyPlaybackContext() noexcept;
     bool SuspendPlaybackContext(bool suspended) noexcept;
+    // The stock mobile callbacks act on the whole playback device, not on a context.
+    bool SetDevicePaused(bool paused) noexcept;
     void Stop() noexcept;
     bool Ready() const noexcept;
     // Host-call targets only; not raw guest addresses.
@@ -30,5 +32,6 @@ private:
     void *library_ = nullptr;
     void *device_ = nullptr;
     void *context_ = nullptr;
+    bool device_paused_ = false;
 };
 } // namespace swordfare::audio

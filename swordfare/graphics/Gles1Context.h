@@ -15,6 +15,9 @@ public:
     // Native host function only. Never return it to an emulated CPU.
     SDL_FunctionPointer GetProcAddress(const char* name) const;
     bool Swap(std::string& error) const;
+    SDL_WindowID WindowId() const;
+    bool DrawableSize(int& width, int& height) const;
+    bool ToDrawable(float& x, float& y) const;
     const std::string& Version() const { return version_; }
     const std::string& Renderer() const { return renderer_; }
 private:

@@ -18,8 +18,8 @@ or initializes this module. The null driver is test-only.
 The exact imported names are in `swordfare/audio/ImportInventory.h`.
 The 27 standard AL/ALC functions resolve on the host test system. The
 remaining stock imports, `alcResume` and `alcSuspend`, are Android-specific
-and stay unresolved; Linux does not export them. Neo's adapter resumes or
-ignores suspension in its own path; that behavior isn't inherited.
+and translate to the playback-device `ALC_SOFT_pause_device` extension.
+Neo's independent implementation isn't inherited.
 
 - AL buffer upload needs a bounded guest PCM range, validated format, byte
   size and rate. Object generation/deletion and `alListenerfv` marshal
@@ -58,7 +58,7 @@ not guest dispatch, JNI audio, audible playback, or game boot.
 
 ## Typed guest adapter
 
-`audio::GuestOpenAL::Supports(name)` identifies the 27 bound imports;
+`audio::GuestOpenAL::Supports(name)` identifies all 29 stock AL/ALC names;
 `audio.Dispatch(name, guest)` handles one typed call on a runner-owned
 instance. Compile `GuestOpenAL.cpp` and `OpenALHost.cpp` and link the normal
 guest-machine dependencies plus `-ldl`. No raw host data, stack pointer,
@@ -72,9 +72,14 @@ AAPCS64 FP registers, not from integer-register bits by coincidence.
 The original IDA AudioSystem::CreateDevice confirms the default device,
 null attributes, context bind and AL_NONE distance model. The Android-wide
 `alcSuspend` and `alcResume` imports are called by the stock audio
-interruption methods, not by CreateDevice. They remain explicitly unbound
-until the runner has matching device-interruption semantics. Core
-`alcSuspendContext` and `alcProcessContext` are already supported. Failed
+interruption methods, not by CreateDevice. The guest bridge handles them as
+parameterless void calls and pauses/resumes the owned playback device.
+Duplicate transitions and calls without playback are satisfied without
+opening a device. Real transitions fail if the extension or its procedures
+are unavailable, or if the host reports an ALC error. This is distinct from
+core `alcSuspendContext` and `alcProcessContext`. The Dynarmic null-driver
+smoke verifies a short source stays queued during device suspension and is
+consumed after resume. Failed
 guest marshaling is an import failure, not a fabricated OpenAL result.
 This adapter targets the stock game's single playback device/context;
 arbitrary named devices, multiple concurrent devices and capture are outside
@@ -86,3 +91,30 @@ instructions and exercises device/context tokens, guest PCM copy and source
 attachment, scalar gain FP register marshalling, source controls, invalid
 pointer and stale object rejection, and resource teardown. It does not run
 the stock binary's audio setup or the Java music player.
+
+## Managed music service
+
+`audio::MusicPlayer` provides a separate playback path for the six stock Java
+methods. Construct it with the private music directory. The stock guest
+supplies a bare suffix, e.g. `1-hero2` from the original Java trace;
+`LoadFile("1-hero2")` tries the stock raw resource spelling
+`music_1_hero2.mp3` and then the extracted Waygate spelling `1_hero2.mp3`.
+Explicit MP3 paths must stay under the supplied root; child directories and
+tracks may not be symlinks. Reads are bounded to 32 MiB compressed and
+128 MiB decoded and require a regular file.
+
+The current implementation prepares synchronously before returning success.
+A failed replacement keeps the already loaded track instead of reporting
+pretend preparation. MP3 PCM is decoded to signed 16-bit samples and fed by
+an SDL audio-stream callback. Play, pause, stop, looping and gain are owned
+by the runner instance; no caller uses the host OpenAL device for music, and
+no fallback synthesizes a missing track. SDL initialization is limited to
+that instance and is refcounted by SDL.
+
+Compile `MusicPlayer.cpp` and link using `pkg-config --libs sdl3 libmpg123`.
+Run `bash swordfare/audio/test-music-local.sh` for Debug and Release using
+`SDL_AUDIODRIVER=dummy` and a generated MP3. It confirms real decoded PCM
+consumption, repeated looping, no PCM production while paused, resume from
+stop, valid gain, and rejection of missing/corrupt/traversal/symlink targets.
+This does not establish audible or in-game playback, or exact Android
+MediaPlayer callback scheduling.

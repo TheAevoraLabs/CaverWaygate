@@ -4,7 +4,9 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <fcntl.h>
+#include <dirent.h>
 #include <limits>
 #include <map>
 #include <string>
@@ -35,12 +37,26 @@ public:
 };
 
 constexpr size_t path_limit = 4096;
+// Guest runner's Bionic ARM64 stdio object layout. No host FILE* is exported.
+constexpr Word stdin_cookie = 0x29001020;
+constexpr Word stdout_cookie = stdin_cookie + 152;
+constexpr Word stderr_cookie = stdout_cookie + 152;
 constexpr size_t transfer_limit = 1024 * 1024;
+constexpr size_t stream_transfer_limit = 16 * transfer_limit;
+constexpr std::string_view stdio_names[] = {
+    "fopen", "fopen64", "freopen", "fclose", "fflush", "fread", "fwrite",
+    "feof", "ferror", "clearerr", "fseek", "fseeko", "fseeko64", "ftell",
+    "ftello", "ftello64", "rewind", "fputs", "fputc", "putc", "getc", "fgetc", "ungetc",
+};
+
+bool is_stdio(std::string_view name) {
+    return std::find(std::begin(stdio_names), std::end(stdio_names), name) != std::end(stdio_names);
+}
 constexpr int dir_flags = O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
 
 // Android Bionic ARM64 struct stat. Encode explicitly, never copy host stat.
-template <typename T>
-void put(std::array<uint8_t, 128>& b, size_t off, T value) {
+template <typename T, size_t N>
+void put(std::array<uint8_t, N>& b, size_t off, T value) {
     auto v = static_cast<uint64_t>(value);
     for (size_t i = 0; i < sizeof(T); ++i) b[off + i] = static_cast<uint8_t>(v >> (8 * i));
 }
@@ -120,14 +136,29 @@ struct GuestFiles::State {
     std::map<Word, Gzip> gzip;
     // Opaque guest cookies, never addresses of host zlib objects.
     Word next_gzip = 0x00007fff00000000;
+    struct File { std::FILE* stream; int fd; };
+    std::map<Word, File> streams;
+    Word next_file = 0x00007fff01000000;
+
+    static constexpr Word directory_scratch = 0x29A00000;
+    static constexpr size_t directory_limit = 128, directory_stride = 512, record_size = 280;
+    using Directory = std::unique_ptr<DIR, int(*)(DIR*)>;
+    struct DirectoryStream { Directory stream; size_t scratch; };
+    std::map<Word, DirectoryStream> directories;
+    std::array<bool, directory_limit> directory_slot{};
+    Word next_directory = 0x00007fff02000000;
+    bool directory_memory_ready;
 
     State(Guest& g, Word e, std::filesystem::path s, std::filesystem::path r)
         : guest(&g), errno_cell(e), state_path(pinned_path(s)), resource_path(pinned_path(r)),
           state_fd(state_path.empty() ? -1 : ::open(state_path.c_str(), dir_flags)),
-          resource_fd(resource_path.empty() ? -1 : ::open(resource_path.c_str(), dir_flags)) {}
+          resource_fd(resource_path.empty() ? -1 : ::open(resource_path.c_str(), dir_flags)),
+          directory_memory_ready(g.map_region(directory_scratch, directory_limit * directory_stride,
+                                               {true, true, false})) {}
 
     ~State() {
         for (const auto& entry : gzip) ::gzclose(entry.second.stream);
+        for (const auto& entry : streams) std::fclose(entry.second.stream);
     }
 
     bool fail(int error, int64_t value = -1) {
@@ -136,19 +167,22 @@ struct GuestFiles::State {
     }
     bool result(int64_t value) { return guest->write_register(0, static_cast<Word>(value)); }
 
-    int read_path(Word addr, std::filesystem::path& path) {
-        std::string str;
-        for (size_t i = 0; i < path_limit; ++i) {
+    int read_string(Word addr, std::string& str, size_t limit) {
+        for (size_t i = 0; i < limit; ++i) {
             char c;
             if (addr > std::numeric_limits<Word>::max() - i || !guest->read(addr + i, &c, 1)) return EFAULT;
-            if (!c) {
-                if (str.empty()) return ENOENT;
-                path = str;
-                return 0;
-            }
+            if (!c) return 0;
             str += c;
         }
         return ENAMETOOLONG;
+    }
+
+    int read_path(Word addr, std::filesystem::path& path) {
+        std::string str;
+        if (const auto e = read_string(addr, str, path_limit)) return e;
+        if (str.empty()) return ENOENT;
+        path = str;
+        return 0;
     }
 
     int locate(const std::filesystem::path& path, Location& loc) {
@@ -210,6 +244,156 @@ struct GuestFiles::State {
         return 0;
     }
 
+    int open_stream(Word a, Word b, File& out) {
+        std::filesystem::path path;
+        if (const int e = read_path(a, path)) return e;
+        Location loc{};
+        if (const int e = locate(path, loc)) return e;
+        std::string mode;
+        if (const int e = read_string(b, mode, 8)) return e;
+        if (mode.empty() || std::string_view("rwa").find(mode.front()) == std::string_view::npos)
+            return EINVAL;
+        bool exclusive = false, update = false, binary = false, cloexec = false;
+        for (size_t i = 1; i < mode.size(); ++i) {
+            bool* flag = nullptr;
+            switch (mode[i]) {
+                case '+': flag = &update; break;
+                case 'b': flag = &binary; break;
+                case 'e': flag = &cloexec; break;
+                case 'x': flag = &exclusive; break;
+                default: return EINVAL;
+            }
+            if (*flag) return EINVAL;
+            *flag = true;
+        }
+        if (exclusive && mode.front() != 'w') return EINVAL;
+        const bool read = mode.front() == 'r';
+        int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+        flags |= update ? O_RDWR : (read ? O_RDONLY : O_WRONLY);
+        if (!read) flags |= O_CREAT | (mode.front() == 'w' ? O_TRUNC : O_APPEND);
+        if (exclusive) flags |= O_EXCL;
+        int fd;
+        if (const int e = open_file(loc, flags, 0600, fd)) return e;
+        auto& owned = descriptors.at(fd);
+        struct stat st{};
+        if (::fstat(owned.get(), &st) < 0 || !S_ISREG(st.st_mode)) {
+            const int e = S_ISDIR(st.st_mode) ? EISDIR : (st.st_mode ? EINVAL : errno);
+            descriptors.erase(fd);
+            return e;
+        }
+        const char host_mode[3] = {mode.front(), update ? '+' : '\0', '\0'};
+        auto stream = ::fdopen(owned.get(), host_mode);
+        if (!stream) {
+            const int e = errno;
+            descriptors.erase(fd);
+            return e;
+        }
+        owned.release();
+        out = {stream, fd};
+        return 0;
+    }
+
+    int close_stream(std::map<Word, File>::iterator i) {
+        const int status = std::fclose(i->second.stream);
+        const int e = status == EOF ? errno : 0;
+        descriptors.erase(i->second.fd);
+        streams.erase(i);
+        return e;
+    }
+
+    bool stdio_call(std::string_view name, Word a, Word b, Word c, Word d) {
+        if (name == "fopen" || name == "fopen64" || name == "freopen") {
+            const bool reopen = name == "freopen";
+            if (reopen) {
+                const auto prev = streams.find(c);
+                if (prev == streams.end()) return fail(EBADF, 0);
+                close_stream(prev);
+            } else if (next_file >= 0x00007fff02000000) return fail(EMFILE, 0);
+            const Word cookie = reopen ? c : next_file;
+            const auto fresh = streams.emplace(cookie, File{nullptr, -1}).first;
+            try {
+                if (const int e = open_stream(a, b, fresh->second)) {
+                    streams.erase(fresh);
+                    return fail(e, 0);
+                }
+            } catch (...) {
+                streams.erase(fresh);
+                throw;
+            }
+            if (!reopen) next_file += 16;
+            return result(static_cast<int64_t>(cookie));
+        }
+
+        if (name == "fflush" && !a) {
+            int error = 0;
+            for (const auto& i : streams) if (std::fflush(i.second.stream) == EOF && !error) error = errno;
+            for (auto* console : {stdout, stderr}) if (std::fflush(console) == EOF && !error) error = errno;
+            return error ? fail(error) : result(0);
+        }
+        const bool read = name == "fread", write = name == "fwrite";
+        const Word cookie = read || write ? d :
+            (name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc") ? b : a;
+        const auto i = streams.find(cookie);
+        std::FILE* stream = nullptr;
+        if (i != streams.end()) {
+            stream = i->second.stream;
+        } else if (cookie == stdout_cookie || cookie == stderr_cookie) {
+            if (!write && name != "fputs" && name != "fputc" && name != "putc" && name != "fflush")
+                return fail(EBADF, read ? 0 : -1);
+            stream = cookie == stdout_cookie ? stdout : stderr;
+        } else if (cookie == stdin_cookie) {
+            // The runner has no guest input channel. Never block on host stdin.
+            return fail(ENOTSUP, read || write ? 0 : -1);
+        } else {
+            return fail(EBADF, read || write ? 0 : -1);
+        }
+        if (name == "fclose") {
+            const int status = close_stream(i);
+            return status ? fail(status) : result(0);
+        }
+        if (name == "fflush") return std::fflush(stream) == EOF ? fail(errno) : result(0);
+        if (name == "feof") return result(std::feof(stream));
+        if (name == "ferror") return result(std::ferror(stream));
+        if (name == "clearerr") { std::clearerr(stream); return result(0); }
+        if (name == "rewind") { std::rewind(stream); return result(0); }
+        if (name == "fseek" || name == "fseeko" || name == "fseeko64") {
+            if (static_cast<uint32_t>(c) > SEEK_END) return fail(EINVAL);
+            return ::fseeko(stream, static_cast<off_t>(b), static_cast<int>(c)) ? fail(errno) : result(0);
+        }
+        if (name == "ftell" || name == "ftello" || name == "ftello64") {
+            const auto pos = ::ftello(stream);
+            return pos < 0 ? fail(errno) : result(pos);
+        }
+        if (name == "ungetc") return result(std::ungetc(static_cast<int>(a), stream));
+        if (name == "getc" || name == "fgetc") {
+            const int value = std::fgetc(stream);
+            return value == EOF && std::ferror(stream) ? fail(errno) : result(value);
+        }
+        if (name == "fputc" || name == "putc") {
+            const int value = std::fputc(static_cast<int>(a), stream);
+            return value == EOF ? fail(errno) : result(value);
+        }
+        if (name == "fputs") {
+            std::string str;
+            if (const int e = read_string(a, str, stream_transfer_limit)) return fail(e);
+            const int value = std::fputs(str.c_str(), stream);
+            return value == EOF ? fail(errno) : result(value);
+        }
+        if (!b || !c) return result(0);
+        if (c > stream_transfer_limit / b) return fail(EINVAL, 0);
+        const auto count = static_cast<size_t>(b * c);
+        std::vector<uint8_t> bytes(count);
+        if (write) {
+            if (!guest->read(a, bytes.data(), count)) return fail(EFAULT, 0);
+            const auto put = std::fwrite(bytes.data(), 1, count, stream);
+            return put != count && std::ferror(stream) ? fail(errno, put / b) : result(put / b);
+        }
+        if (!guest->can_write(a, count)) return fail(EFAULT, 0);
+        const auto got = std::fread(bytes.data(), 1, count, stream);
+        if (got && !guest->write(a, bytes.data(), got)) return fail(EFAULT, 0);
+        return got != count && std::ferror(stream) ? fail(errno, got / b) : result(got / b);
+    }
+
     bool gzip_call(std::string_view name, Word a, Word b, Word c) {
         if (name == "gzdopen") {
             const auto fd = descriptors.find(static_cast<int>(a));
@@ -268,11 +452,63 @@ struct GuestFiles::State {
         return result(count);
     }
 
+    bool directory_call(std::string_view name, Word a) {
+        if (name == "opendir") {
+            if (!directory_memory_ready) return fail(ENOMEM, 0);
+            std::filesystem::path path;
+            if (const int e = read_path(a, path)) return fail(e, 0);
+            Location loc{};
+            if (const int e = locate(path, loc)) return fail(e, 0);
+            Leaf leaf;
+            if (const int e = parent(loc, leaf)) return fail(e, 0);
+            const auto free = std::find(directory_slot.begin(), directory_slot.end(), false);
+            if (free == directory_slot.end()) return fail(EMFILE, 0);
+            Fd fd(::openat(leaf.parent.get(), leaf.name.c_str(), dir_flags));
+            if (!fd) return fail(errno, 0);
+            Directory dir(::fdopendir(fd.get()), &::closedir);
+            if (!dir) return fail(errno, 0);
+            fd.release();
+            const auto slot = static_cast<size_t>(free - directory_slot.begin());
+            const auto token = next_directory;
+            directories.emplace(token, DirectoryStream{std::move(dir), slot});
+            *free = true;
+            next_directory += 16;
+            return result(token);
+        }
+        const auto it = directories.find(a);
+        if (it == directories.end()) return fail(EBADF, name == "closedir" ? -1 : 0);
+        if (name == "closedir") {
+            auto* dir = it->second.stream.release();
+            directory_slot[it->second.scratch] = false;
+            directories.erase(it);
+            return ::closedir(dir) < 0 ? fail(errno) : result(0);
+        }
+
+        errno = 0;
+        const auto* item = ::readdir(it->second.stream.get());
+        if (!item) return errno ? fail(errno, 0) : result(0);
+        // Bionic AArch64 dirent/dirent64: ino64, off64, unsigned short,
+        // unsigned char, char[256], and tail padding to 8-byte alignment.
+        std::array<uint8_t, record_size> record{};
+        const auto count = std::char_traits<char>::length(item->d_name);
+        if (count >= 256) return fail(EOVERFLOW, 0);
+        put<uint64_t>(record, 0, item->d_ino);
+        put<int64_t>(record, 8, item->d_off);
+        put<uint16_t>(record, 16, static_cast<uint16_t>((19 + count + 1 + 7) & ~size_t{7}));
+        record[18] = item->d_type;
+        std::copy_n(item->d_name, count, record.begin() + 19);
+        const Word address = directory_scratch + it->second.scratch * directory_stride;
+        return guest->write(address, record.data(), record.size()) ? result(address) : fail(EFAULT, 0);
+    }
+
     bool execute(std::string_view name, Guest& g) {
         if (&g != guest) return false;
         const Word a = g.read_register(0), b = g.read_register(1), c = g.read_register(2);
+        if (name == "opendir" || name == "readdir" || name == "readdir64" || name == "closedir")
+            return directory_call(name, a);
         if (name == "gzdopen" || name == "gzclose" || name == "gzread" || name == "gzwrite")
             return gzip_call(name, a, b, c);
+        if (is_stdio(name)) return stdio_call(name, a, b, c, g.read_register(3));
         if (name == "read" || name == "write" || name == "close" || name == "lseek" ||
             name == "lseek64" || name == "fstat" || name == "fstat64") {
             const auto fd = descriptors.find(static_cast<int>(a));
@@ -317,6 +553,36 @@ struct GuestFiles::State {
         }
         Leaf leaf;
         if (const int e = parent(loc, leaf)) return fail(e);
+        if (name == "rename" || name == "remove") {
+            if (loc.resource) return fail(EROFS);
+            if (loc.parts.empty()) return fail(EBUSY);
+            struct stat source{};
+            if (::fstatat(leaf.parent.get(), leaf.name.c_str(), &source, AT_SYMLINK_NOFOLLOW) < 0)
+                return fail(errno);
+            if (!S_ISREG(source.st_mode) && !S_ISDIR(source.st_mode)) return fail(EACCES);
+            if (name == "remove") {
+                // Like Bionic remove(): unlink files or remove an empty directory.
+                // Neither mode follows the final component.
+                const int flags = S_ISDIR(source.st_mode) ? AT_REMOVEDIR : 0;
+                return ::unlinkat(leaf.parent.get(), leaf.name.c_str(), flags) < 0 ? fail(errno) : result(0);
+            }
+            std::filesystem::path destination;
+            if (const int e = read_path(b, destination)) return fail(e);
+            Location dest{};
+            if (const int e = locate(destination, dest)) return fail(e);
+            if (dest.resource) return fail(EROFS);
+            if (dest.parts.empty()) return fail(EBUSY);
+            Leaf dest_leaf;
+            if (const int e = parent(dest, dest_leaf)) return fail(e);
+            struct stat existing{};
+            if (::fstatat(dest_leaf.parent.get(), dest_leaf.name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (!S_ISREG(existing.st_mode) && !S_ISDIR(existing.st_mode)) return fail(EACCES);
+            } else if (errno != ENOENT) return fail(errno);
+            // Kernel atomic replacement within the pinned state directory. Open
+            // guest streams retain their original inode until explicitly closed.
+            return ::renameat(leaf.parent.get(), leaf.name.c_str(), dest_leaf.parent.get(), dest_leaf.name.c_str()) < 0
+                ? fail(errno) : result(0);
+        }
         if (name == "mkdir") {
             if (loc.resource) return fail(EROFS);
             return ::mkdirat(leaf.parent.get(), leaf.name.c_str(), static_cast<unsigned>(b) & 0700) < 0
@@ -335,10 +601,12 @@ GuestFiles::GuestFiles(Guest& guest, Word errno_cell, std::filesystem::path stat
     : state_(std::make_shared<State>(guest, errno_cell, std::move(state), std::move(resource_root))) {}
 
 std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
-    constexpr std::string_view names[] = {"stat", "stat64", "mkdir", "open", "open64", "__open_2",
+    constexpr std::string_view names[] = {"stat", "stat64", "mkdir", "rename", "remove", "open", "open64", "__open_2",
                                           "close", "read", "write", "lseek", "lseek64", "fstat", "fstat64",
-                                          "gzdopen", "gzclose", "gzread", "gzwrite"};
-    if (std::find(std::begin(names), std::end(names), name) == std::end(names)) return std::nullopt;
+                                          "gzdopen", "gzclose", "gzread", "gzwrite",
+                                          "opendir", "readdir", "readdir64", "closedir"};
+    if (std::find(std::begin(names), std::end(names), name) == std::end(names) && !is_stdio(name))
+        return std::nullopt;
     return Guest::Import([s = state_, name = std::string(name)](Guest& g) { return s->execute(name, g); });
 }
 

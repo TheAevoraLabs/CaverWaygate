@@ -378,7 +378,8 @@ std::vector<ImportTransition> GuestMachine::recent_imports() const {
 }
 
 CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
-                               std::uint64_t tick_budget) {
+                               std::uint64_t tick_budget,
+                               std::array<std::uint64_t, 8> scalar_fp_bits) {
     auto& m = *impl_;
     if (m.running) return {CallStatus::busy, 0, entry};
     m.import_trace_next = m.import_trace_size = 0;
@@ -405,6 +406,8 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
     m.jit->SetPC(entry);
     m.jit->SetSP(m.stack_top);
     for (std::size_t i = 0; i < args.size(); ++i) m.jit->SetRegister(i, args[i]);
+    for (std::size_t i = 0; i < scalar_fp_bits.size(); ++i)
+        m.jit->SetVector(i, {scalar_fp_bits[i], 0});
     m.jit->SetRegister(30, return_address);
 
     while (m.ticks) {

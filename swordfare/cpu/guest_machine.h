@@ -71,7 +71,8 @@ public:
     // Successful/failed calls share guest mappings and TLS. Every top-level
     // call starts with reset integer/FP state and the configured SP.
     CallResult call(Address entry, std::array<std::uint64_t, 8> args = {},
-                    std::uint64_t tick_budget = 10'000'000);
+                    std::uint64_t tick_budget = 10'000'000,
+                    std::array<std::uint64_t, 8> scalar_fp_bits = {});
 
 private:
     struct Impl;

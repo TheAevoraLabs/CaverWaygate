@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../android/runtime.h"
 #include "../audio/GuestOpenAL.h"
+#include "../audio/MusicPlayer.h"
 #include "../graphics/Gles1Context.h"
 #include "../graphics/GuestGles1.h"
 #include "../platform/guest_files.h"
+#include "../platform/guest_format.h"
 #include "../cpu/guest_machine.h"
 #include "../loader/plan.h"
 #include "../platform/bionic.h"
+#include "../platform/guest_locale.h"
 #include "../platform/guest_math.h"
+#include "../platform/guest_numeric.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cerrno>
 #include <cstring>
 #include <chrono>
@@ -20,6 +26,8 @@
 #include <iostream>
 #include <map>
 #include <random>
+#include <fstream>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -85,13 +93,22 @@ public:
         const Word guard = ((static_cast<Word>(random()) << 32) | random()) & ~Word{0xff};
         if (!store_word(guest, tls_base + 40, guard))
             return false;
+        formatter = std::make_unique<swordfare::platform::GuestFormat>(guest,heap_base,
+            [](Word stream, std::string_view bytes) {
+                if (stream != 0 && stream != file_slots + file_stride &&
+                    stream != file_slots + 2 * file_stride) return false;
+                std::FILE* out = stream == file_slots + 2 * file_stride ? stderr : stdout;
+                return std::fwrite(bytes.data(),1,bytes.size(),out) == bytes.size();
+            });
+        if (::initstate_r(1,rng_state.data(),rng_state.size(),&rng) != 0) return false;
+        locale = std::make_unique<swordfare::platform::GuestLocale>(guest,heap_base);
         for (Word i = 0; i < 3; ++i)
             if (!store_word(guest, io_base + 8 * i, file_slots + i * file_stride))
                 return false;
         return true;
     }
 
-    bool prepare_android(const std::filesystem::path& assets, const std::filesystem::path& state) {
+    bool prepare_android(const std::filesystem::path& assets, const std::filesystem::path& state, bool visible) {
         constexpr Word env = jni_base, jni_table = jni_base + 0x20;
         constexpr Word vm = jni_base + 8, vm_table = jni_base + 0x800;
         constexpr std::size_t heap_len = 2u << 20;
@@ -107,7 +124,7 @@ public:
         files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets);
         android->set_asset_fd_opener([this](const auto& path) { return files->open_asset_fd(path); });
         std::string graphics_error;
-        context = swordfare::Gles1Context::Create(960,540,false,graphics_error);
+        context = swordfare::Gles1Context::Create(960,540,visible,graphics_error);
         if (!context) throw std::runtime_error("SDL3/GLES context: " + graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
         if (!graphics->Initialize(guest)) return false;
@@ -136,15 +153,104 @@ public:
                 "isGoogleGameServicesAvailable", "()Z", true,
                 [](auto, const auto&) -> swordfare::android::Result { return 0; }))
             return false; // The desktop profile has no Google Play Services.
+        if (!android->register_method(native_class, "loadSnapshot", "(Ljava/lang/String;D)V", true,
+                [this](auto, const auto& args) -> swordfare::android::Result {
+                    if (args.size() != 2 || !android->string_value(args[0])) return std::nullopt;
+                    // No authenticated cloud provider on the desktop runner.
+                    // No snapshot is reported as downloaded; local saves are separate.
+                    if (!offline_snapshot_reported) {
+                        std::cerr << "Google Play cloud snapshots unavailable in offline profile\n";
+                        offline_snapshot_reported = true;
+                    }
+                    return 0;
+                }))
+            return false;
+        preference_file = state / "desktop-platform.txt";
+        {
+            std::ifstream in(preference_file);
+            if (!(in >> entered_age >> privacy_consent >> explicit_consent) || entered_age > 130) {
+                entered_age = 0;
+                privacy_consent = explicit_consent = false;
+            }
+        }
+        using Outcome = swordfare::android::Result;
+        if (!android->register_method(native_class,"isAgeKnown","()Z",true,
+                [this](auto,const auto&) -> Outcome { return entered_age != 0; }) ||
+            !android->register_method(native_class,"knownAge","()I",true,
+                [this](auto,const auto&) -> Outcome { return entered_age; }) ||
+            !android->register_method(native_class,"isAgeOfConsent","()Z",true,
+                [this](auto,const auto&) -> Outcome { return entered_age >= 16; }) ||
+            !android->register_method(native_class,"enteredAge","(I)V",true,
+                [this](auto,const auto& args) -> Outcome {
+                    if (args.size() != 1 || args[0] > 130) return std::nullopt;
+                    entered_age = static_cast<unsigned>(args[0]);
+                    return save_preferences() ? Outcome{0} : std::nullopt;
+                }) ||
+            !android->register_method(native_class,"hasPrivacyConsent","()Z",true,
+                [this](auto,const auto&) -> Outcome { return privacy_consent; }) ||
+            !android->register_method(native_class,"isExplicitPrivacyConsent","()Z",true,
+                [this](auto,const auto&) -> Outcome { return explicit_consent; }) ||
+            !android->register_method(native_class,"receivedPrivacyConsent","(Z)V",true,
+                [this](auto,const auto& args) -> Outcome {
+                    if (args.size() != 1) return std::nullopt;
+                    privacy_consent = true;
+                    explicit_consent = explicit_consent || args[0] != 0;
+                    return save_preferences() ? Outcome{0} : std::nullopt;
+                }) ||
+            !android->register_method(native_class,"withdrawPrivacyConsent","()V",true,
+                [this](auto,const auto&) -> Outcome {
+                    privacy_consent = false; explicit_consent = true;
+                    return save_preferences() ? Outcome{0} : std::nullopt;
+                }) ||
+            !android->register_method(native_class,"getPlatformConsentState","()I",true,
+                [](auto,const auto&) -> Outcome { return 1; }) || // No platform ad SDK on desktop.
+            !android->register_method(native_class,"startAdsAndAnalytics","()V",true,
+                [](auto,const auto&) -> Outcome { return 0; })) // Desktop runner performs no tracking.
+            return false;
+        music = std::make_unique<swordfare::audio::MusicPlayer>(assets / "music");
+        const Word mc = android->register_class("com/touchfoo/swordigo/MusicPlayer");
+        music_object = android->register_object(mc);
+        auto method = [&](const char* name, const char* descriptor, auto handler) {
+            return android->register_method(mc,name,descriptor,false,
+                [this,handler](auto, const auto& args) -> swordfare::android::Result {
+                    if (handler(args)) return 0;
+                    failure = "MusicPlayer: " + music->LastError();
+                    return std::nullopt;
+                });
+        };
+        if (!music_object ||
+            !android->register_method(mc,"loadFile","(Ljava/lang/String;)Z",false,
+                [this](auto, const auto& args) -> swordfare::android::Result {
+                    if (args.size() != 1) return std::nullopt;
+                    const auto name = android->string_value(args[0]);
+                    if (!name) return std::nullopt;
+                    return music->LoadFile(*name) ? 1 : 0;
+                }) ||
+            !method("play","()V",[this](const auto&) { return music->Play(); }) ||
+            !method("pause","()V",[this](const auto&) { return music->Pause(); }) ||
+            !method("stop","()V",[this](const auto&) { return music->Stop(); }) ||
+            !method("setLooping","(Z)V",[this](const auto& a) {
+                return a.size() == 1 && music->SetLooping(a[0] != 0);
+            }) ||
+            !method("setVolume","(F)V",[this](const auto& a) {
+                if (a.size() != 1) return false;
+                const auto bits = static_cast<std::uint32_t>(a[0]);
+                float volume;
+                std::memcpy(&volume,&bits,4);
+                return music->SetVolume(volume);
+            }))
+            return false;
         return bind_table(jni_table, jni_gates, 4, 233, false) &&
                bind_table(vm_table, vm_gates, 3, 8, true);
     }
 
     // The producer accepts only the fingerprinted build-49 ELF. These offsets
     // are that exact build's dynamic JNI exports, independently checked in IDA.
-    bool try_android_start(Word base, const std::filesystem::path& state) {
-        const Word files = android->make_string((state / "files").string());
-        const Word cache = android->make_string((state / "cache").string());
+    bool try_android_start(Word base) {
+        // Guest cwd is its confined state root. Relative paths let the
+        // original recursive mkdir walk without probing host parent directories.
+        const Word files = android->make_string("files");
+        const Word cache = android->make_string("cache");
         const auto env = jni_base;
         if (!files || !cache) return false;
         return call("Native.setFilesDir", 0, base + 0x507ad0, {env,native_class,files}) &&
@@ -152,26 +258,107 @@ public:
                call("Native.setAssetManager", 0, base + 0x507d18,
                     {env,native_class,android->asset_manager()}) &&
                call("Native.handleApplicationLaunch", 0, base + 0x508604, {env,native_class}) &&
+               call("MusicPlayer.initMusicPlayer", 0, base + 0x50b580, {env,music_object}) &&
                call("Native.setupNativeInterface", 0, base + 0x507a7c, {env,native_class}) &&
                call("Native.setupApplication", 0, base + 0x507df4, {env,native_class});
     }
 
-    bool view_and_frame(Word base) {
-        constexpr Word env = jni_base;
-        for (const Word offset : {0x6516f0ull,0x651700ull}) {
-            Word object = 0, vtable = 0, value = 0;
-            const bool ok = guest.read(base+offset, &object, 8) && guest.read(object, &vtable, 8)
-                && guest.read(vtable+80, &value, 8);
-            std::cerr << "view diagnostic: offset=0x" << std::hex << offset
-                      << " object=0x" << object << " vtable=0x" << vtable
-                      << " slot80=0x" << value << std::dec << " mapped=" << ok << '\n';
+    bool save_preferences() {
+        const auto pending = preference_file.string() + ".tmp";
+        {
+            std::ofstream out(pending,std::ios::trunc);
+            if (!(out << entered_age << ' ' << privacy_consent << ' ' << explicit_consent << '\n'))
+                return false;
+            out.close();
+            if (!out) return false;
         }
-        if (!call("Native.setApplicationViewSize", 0, base + 0x508764,
-                  {env,native_class,960,540,0,0,0}) ||
-            !call("Native.applicationDidBecomeActive", 0, base + 0x508c54, {env,native_class}) ||
-            !call("Native.updateApplication", 0, base + 0x508a4c, {env,native_class}) ||
-            !call("Native.drawApplication", 0, base + 0x508a68, {env,native_class}))
+        std::error_code error;
+        std::filesystem::rename(pending,preference_file,error);
+        return !error;
+    }
+
+    bool view_and_frame(Word base, bool interactive, std::size_t frames) {
+        constexpr Word env = jni_base;
+        if (!resize(base) ||
+            // An offline desktop has zero restored entitlements. Publish the
+            // original lifecycle completion without reporting any purchases
+            // or changing the game's entitlement decisions.
+            !call("Native.startedRestoringPurchases",0,base+0x509ca8,{env,native_class}) ||
+            !call("Native.finishedRestoringPurchases",0,base+0x509cbc,{env,native_class}) ||
+            !call("Native.applicationDidBecomeActive", 0, base + 0x508c54, {env,native_class}))
             return false;
+        if (interactive && !input_and_draw_loop(base)) return false;
+        if (!interactive) {
+            if (const auto wanted = std::getenv("SWORDF_SMOKE_FRAMES")) {
+                char* end = nullptr;
+                const auto value = std::strtoul(wanted,&end,10);
+                if (*wanted == '\0' || *end != '\0' || value < 1 || value > 2400) return false;
+                frames = value;
+            }
+            struct TouchStep { std::size_t frame; Word phase; float x, y; };
+            std::vector<TouchStep> touches;
+            if (const auto source = std::getenv("SWORDF_SMOKE_TOUCHES")) {
+                std::ifstream in(source);
+                TouchStep event;
+                bool pressed = false;
+                while (in >> event.frame >> event.phase >> event.x >> event.y) {
+                    if (touches.size() >= 128 || event.frame >= frames || !std::isfinite(event.x) ||
+                        !std::isfinite(event.y) || event.x < 0 || event.x > 960 || event.y < 0 || event.y > 540 ||
+                        (event.phase != 1 && event.phase != 2 && event.phase != 4) ||
+                        (event.phase == 1) == pressed ||
+                        (!touches.empty() && event.frame <= touches.back().frame))
+                        return false;
+                    if (event.phase != 4) pressed = event.phase == 1;
+                    touches.push_back(event);
+                }
+                if (!in.eof() || pressed || touches.empty()) return false;
+            }
+            std::size_t next = 0;
+            float last_x = 0, last_y = 0;
+            for (std::size_t frame = 0; frame < frames; ++frame) {
+                if (next < touches.size() && touches[next].frame == frame) {
+                    const auto tap = touches[next++];
+                    if (!send_touch(base,tap.phase,tap.x,tap.y,
+                                    tap.phase==1 ? tap.x : last_x,tap.phase==1 ? tap.y : last_y))
+                        return false;
+                    last_x = tap.x; last_y = tap.y;
+                }
+                if (!can_draw_frame(base)) return false;
+                if (frame + 1 < frames) {
+                    std::string error;
+                    if (!context->Swap(error)) { std::cerr << "display swap: " << error << '\n'; return false; }
+                    SDL_Delay(8);
+                }
+            }
+            std::cout << "stock_frames_returned=" << frames << '\n';
+        }
+        // Read the host framebuffer before swap: reaching draw() alone
+        // does not establish that the guest produced anything visible.
+        using ReadPixels = void (*)(int,int,int,int,unsigned,unsigned,void*);
+        auto read = reinterpret_cast<ReadPixels>(context->GetProcAddress("glReadPixels"));
+        if (!read) return false;
+        std::array<std::uint32_t,64 * 64> pixels{};
+        read(448,238,64,64,0x1908,0x1401,pixels.data());
+        std::size_t different = 0;
+        for (const auto pixel : pixels) different += pixel != pixels.front();
+        std::cout << "frame_center_nonuniform_pixels=" << different << " of " << pixels.size() << '\n';
+        if (const auto capture = std::getenv("SWORDF_SMOKE_FRAME")) {
+            int width = 0, height = 0;
+            if (!context->DrawableSize(width,height) || width > 4096 || height > 4096)
+                return false;
+            std::vector<std::uint32_t> frame(static_cast<std::size_t>(width)*height);
+            read(0,0,width,height,0x1908,0x1401,frame.data());
+            for (int y=0; y<height/2; ++y)
+                std::swap_ranges(frame.begin()+y*width,frame.begin()+(y+1)*width,
+                                 frame.begin()+(height-y-1)*width);
+            std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
+                SDL_CreateSurfaceFrom(width,height,SDL_PIXELFORMAT_RGBA32,frame.data(),width*4),
+                SDL_DestroySurface);
+            if (!surface || !SDL_SaveBMP(surface.get(),capture)) {
+                std::cerr << "frame capture: " << SDL_GetError() << '\n';
+                return false;
+            }
+        }
         std::string error;
         if (!context->Swap(error)) { std::cerr << "display swap: " << error << '\n'; return false; }
         if (!call("Native.handleApplicationQuit", 0, base + 0x508614, {env,native_class}))
@@ -203,6 +390,11 @@ public:
     bool dispatch(const std::string& name, GuestMachine& m) {
         if (trace.size() == 20) trace.erase(trace.begin());
         trace.push_back({name, m.read_register(30)});
+        if (swordfare::platform::GuestLocale::has_import(name)) {
+            if (locale->dispatch(name)) return true;
+            failure = "guest locale call failed: " + name;
+            return false;
+        }
         if (files) {
             if (const auto handler = files->dispatch(name)) return (*handler)(m);
         }
@@ -223,6 +415,8 @@ public:
             failure = "guest OpenAL call rejected: " + name;
             return false;
         }
+        if (swordfare::platform::has_guest_numeric_import(name))
+            return swordfare::platform::dispatch_guest_numeric(name,m,heap_base);
         if (swordfare::platform::has_guest_math_import(name))
             return swordfare::platform::dispatch_guest_math(name, m);
         if (android && name.compare(0, 6, "AAsset") == 0) {
@@ -236,6 +430,17 @@ public:
         if (name == "pthread_mutex_init" || name == "pthread_mutex_lock" ||
             name == "pthread_mutex_unlock" || name == "pthread_mutex_destroy") {
             return mutex(name, m);
+        }
+        if (name == "pthread_cond_broadcast") {
+            // Bionic LP64 returns immediately if the waiter count is zero.
+            // A blocking wait is not admitted by this single-thread probe.
+            const auto address = m.read_register(0);
+            std::array<std::uint32_t,2> condition{};
+            if (!address || address % 4 || !m.read(address,condition.data(),sizeof condition))
+                return m.write_register(0,EINVAL);
+            if (condition[0] == 0xdeadc04d) return m.write_register(0,EINVAL);
+            if (condition[1] != 0) { failure = "condition has unsupported guest waiters"; return false; }
+            return m.write_register(0,0);
         }
         if (name == "pthread_once") {
             const Word control = m.read_register(0);
@@ -269,6 +474,19 @@ public:
             const auto length = std::strlen(value);
             return m.write(m.read_register(1), value, length + 1) &&
                    m.write_register(0, length);
+        }
+        if (name == "perror") {
+            std::string label;
+            std::uint32_t code;
+            if ((m.read_register(0) && !get_string(m,m.read_register(0),label,4096)) ||
+                !m.read(heap_base,&code,sizeof code)) return false;
+            if (!label.empty()) std::cerr << label << ": ";
+            std::cerr << "guest errno " << code << '\n';
+            return true;
+        }
+        if (name == "rand") {
+            std::int32_t value = 0;
+            return ::random_r(&rng,&value) == 0 && m.write_register(0,static_cast<Word>(value));
         }
         if (name == "getpid") return m.write_register(0, static_cast<Word>(::getpid()));
         if (name == "syscall") {
@@ -325,33 +543,10 @@ public:
                             store_word(m,tv+8,static_cast<Word>(us%1'000'000)))) &&
                    (!tz || store_word(m,tz,0)) && m.write_register(0,0);
         }
-        if (name == "printf") {
-            std::string fmt;
-            if (!get_string(m, m.read_register(0), fmt, 4096)) return false;
-            std::string message;
-            unsigned next = 1;
-            for (std::size_t i = 0; i < fmt.size(); ++i) {
-                if (fmt[i] != '%') { message.push_back(fmt[i]); continue; }
-                if (++i == fmt.size()) return false;
-                if (fmt[i] == '%') { message.push_back('%'); continue; }
-                if (next >= 8) { failure = "guest printf ran out of register arguments"; return false; }
-                const auto value = m.read_register(next++);
-                switch (fmt[i]) {
-                    case 's':
-                        if (!value) message += "(null)";
-                        else if (!get_string(m, value, message, 4096)) return false;
-                        break;
-                    case 'd': case 'i': message += std::to_string(static_cast<std::int32_t>(value)); break;
-                    case 'u': message += std::to_string(static_cast<std::uint32_t>(value)); break;
-                    case 'c': message.push_back(static_cast<char>(value)); break;
-                    default:
-                        failure = "unsupported guest printf conversion: %" + fmt.substr(i,1);
-                        return false;
-                }
-                if (message.size() > 16384) return false;
-            }
-            const auto written = std::fwrite(message.data(), 1, message.size(), stdout);
-            return m.write_register(0, written == message.size() ? written : Word(-1));
+        if (const auto handler = formatter->dispatch(name)) {
+            if ((*handler)(m)) return true;
+            failure = "guest formatting call rejected: " + name;
+            return false;
         }
         if (name == "getauxval") {
             // AT_PAGESZ for the guest's Android userspace.
@@ -415,10 +610,96 @@ public:
         return m.write_register(0, 0);
     }
 
-    bool call(const char* phase, std::size_t index, Word address, std::array<Word, 8> args = {}) {
+    bool resize(Word base) {
+        int width = 0, height = 0;
+        if (!context->DrawableSize(width,height)) return false;
+        return call("Native.setApplicationViewSize", 0, base + 0x508764,
+                    {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),0,0,0});
+    }
+
+    bool can_draw_frame(Word base, float delta = 1.0f / 60.0f) {
+        std::uint32_t bits;
+        std::memcpy(&bits, &delta, sizeof bits);
+        return call("Native.updateApplication", 0, base + 0x508a4c, {jni_base,native_class}, {bits}, 400'000'000) &&
+               call("Native.drawApplication", 0, base + 0x508a68, {jni_base,native_class});
+    }
+
+    bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y) {
+        int width = 0, height = 0;
+        if (!context->DrawableSize(width,height)) return false;
+        y = static_cast<float>(height) - y;
+        previous_y = static_cast<float>(height) - previous_y;
+        auto bits = [](auto value) {
+            Word result = 0;
+            std::memcpy(&result, &value, sizeof value);
+            return result;
+        };
+        const double time = static_cast<double>(SDL_GetTicksNS()) / 1e9;
+        return call("Native.handleTouchEvent", 0, base + 0x508d08,
+                    {jni_base,native_class,phase,1,phase==1 ? 1u:0u},
+                    {bits(time),bits(x),bits(y),bits(previous_x),bits(previous_y)});
+    }
+
+    bool input_and_draw_loop(Word base) {
+        const auto window = context->WindowId();
+        bool quit = false, down = false;
+        float last_x = 0, last_y = 0;
+        auto last = SDL_GetTicksNS();
+        while (!quit) {
+            SDL_Event event{};
+            while (SDL_PollEvent(&event)) {
+                if (event.type == SDL_EVENT_QUIT ||
+                    (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == window)) {
+                    quit = true;
+                    break;
+                }
+                if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && event.window.windowID == window) {
+                    if (event.window.data1 > 0 && event.window.data2 > 0 && !resize(base)) return false;
+                } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == window && down) {
+                    if (!send_touch(base,3,last_x,last_y,last_x,last_y)) return false;
+                    down = false;
+                } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.windowID == window &&
+                           !event.key.repeat && event.key.key == SDLK_ESCAPE) {
+                    if (!call("Native.handleBackButtonPress",0,base+0x508df0,{jni_base,native_class}))
+                        return false;
+                } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                            event.type == SDL_EVENT_MOUSE_BUTTON_UP) && event.button.windowID == window &&
+                           event.button.button == SDL_BUTTON_LEFT) {
+                    const bool pressed = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    if (pressed != down) {
+                        float x = event.button.x, y = event.button.y;
+                        if (!context->ToDrawable(x,y)) return false;
+                        if (!send_touch(base,pressed?1:2,x,y,pressed?x:last_x,pressed?y:last_y))
+                            return false;
+                        down = pressed;
+                        last_x = x; last_y = y;
+                    }
+                } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == window && down) {
+                    float x = event.motion.x, y = event.motion.y;
+                    if (!context->ToDrawable(x,y) || !send_touch(base,4,x,y,last_x,last_y))
+                        return false;
+                    last_x = x; last_y = y;
+                }
+            }
+            if (quit) break;
+            std::string error;
+            const auto now = SDL_GetTicksNS();
+            const float elapsed = std::min(0.1f, static_cast<float>(now - last) / 1e9f);
+            last = now;
+            if (!can_draw_frame(base,elapsed) || !context->Swap(error)) {
+                if (!error.empty()) std::cerr << "display swap: " << error << '\n';
+                return false;
+            }
+            SDL_Delay(1);
+        }
+        return true;
+    }
+
+    bool call(const char* phase, std::size_t index, Word address, std::array<Word, 8> args = {},
+              std::array<Word, 8> floating = {}, Word tick_budget = 40'000'000) {
         failure.clear();
         trace.clear();
-        const auto result = guest.call(address, args, 40'000'000);
+        const auto result = guest.call(address, args, tick_budget, floating);
         if (result.status == CallStatus::returned) return true;
         std::cerr << phase << '[' << index << "] failed status=" << static_cast<int>(result.status)
                   << " entry=0x" << std::hex << address << " pc=0x" << result.pc
@@ -434,12 +715,21 @@ public:
     std::map<std::string, Word> bound;
     std::vector<Cleanup> atexit_;
     std::map<Word, unsigned> locks;
+    alignas(std::int32_t) std::array<char,128> rng_state{};
+    ::random_data rng{};
     std::unique_ptr<swordfare::android::Runtime> android;
     std::unique_ptr<swordfare::platform::GuestFiles> files;
+    std::unique_ptr<swordfare::platform::GuestLocale> locale;
+    std::unique_ptr<swordfare::platform::GuestFormat> formatter;
     std::unique_ptr<swordfare::Gles1Context> context;
     std::unique_ptr<swordfare::graphics::GuestGles1> graphics;
     swordfare::audio::GuestOpenAL audio;
-    Word native_class = 0;
+    std::unique_ptr<swordfare::audio::MusicPlayer> music;
+    Word music_object = 0, native_class = 0;
+    bool offline_snapshot_reported = false;
+    unsigned entered_age = 0;
+    bool privacy_consent = false, explicit_consent = false;
+    std::filesystem::path preference_file;
     std::string failure;
     std::vector<std::pair<std::string,Word>> trace;
 };
@@ -448,14 +738,16 @@ public:
 
 int main(int argc, char** argv) {
     try {
-        const bool draw = argc == 4 && std::string(argv[1]) == "--first-frame";
+        const bool play = argc == 4 && std::string(argv[1]) == "--play";
+        const bool smoke = argc == 4 && std::string(argv[1]) == "--menu-smoke";
+        const bool draw = play || smoke || (argc == 4 && std::string(argv[1]) == "--first-frame");
         if (argc != 1 && (argc != 4 || (std::string(argv[1]) != "--through-jni" && !draw)))
-            throw std::runtime_error("expected --through-jni ASSETS FRESH_STATE or no arguments");
+            throw std::runtime_error("expected --through-jni, --first-frame, --menu-smoke or --play with ASSETS FRESH_STATE; or no arguments");
         const bool through_jni = argc == 4;
         auto image = swordfare::loader::read_plan(std::cin);
         Probe runtime;
         if (!runtime.initialize_memory()) throw std::runtime_error("could not map runner memory");
-        if (through_jni && !runtime.prepare_android(argv[2], argv[3]))
+        if (through_jni && !runtime.prepare_android(argv[2], argv[3], play))
             throw std::runtime_error("could not build Android JNI tables");
         const auto missing = swordfare::loader::relocate_imports(image, [&](const Import& import) {
             return runtime.resolve(import);
@@ -480,10 +772,10 @@ int main(int argc, char** argv) {
             if (!std::filesystem::is_directory(state / "files") ||
                 !std::filesystem::is_directory(state / "cache"))
                 throw std::runtime_error("JNI diagnostic needs precreated private files/cache directories");
-            if (!runtime.try_android_start(image.base, state)) return 1;
+            if (!runtime.try_android_start(image.base)) return 1;
             std::cout << "stock_jni_setup_application_returned=true\n";
             if (draw) {
-                if (!runtime.view_and_frame(image.base)) return 1;
+                if (!runtime.view_and_frame(image.base, play, smoke ? 120 : 1)) return 1;
                 std::cout << "stock_first_frame_and_quit_returned=true\n";
             }
         }

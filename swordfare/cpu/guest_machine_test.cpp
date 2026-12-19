@@ -22,7 +22,7 @@ bool check(bool pass, const char* label) {
 
 int main() {
     GuestMachine guest;
-    const std::array<std::uint32_t, 27> words{
+    const std::array<std::uint32_t, 31> words{
         0xaa1e03f3, // mov x19, x30
         0xd63f0020, // blr x1
         0xaa1303fe, // mov x30, x19
@@ -50,6 +50,10 @@ int main() {
         0xd503201f, // nop
         0xf9000001, // str x1, [x0]
         0xd65f03c0, // ret
+        0x9e660000, // fmov x0,d0
+        0xd65f03c0, // ret
+        0x91000800, // add x0,x0,#2 (callback)
+        0xd65f03c0, // ret to callback continuation gate
     };
     std::array<std::uint8_t, words.size() * 4> bytes{};
     for (std::size_t i = 0; i < words.size(); ++i)
@@ -104,6 +108,19 @@ int main() {
     const auto write_fault = guest.call(code + 96, {code, 0});
     if (!check(write_fault.status == CallStatus::memory_fault && write_fault.fault_address == code &&
                write_fault.pc == code + 100, "exact store fault PC after preceding instruction")) return 1;
+    constexpr std::uint64_t arg_bits = 0x4008000000000000ull;
+    const auto mixed = guest.call(code+108, {}, 32, {arg_bits});
+    if (!check(mixed.status == CallStatus::returned && mixed.value == arg_bits,
+               "mixed JNI call seeds AAPCS64 scalar argument lanes")) return 1;
+    constexpr auto callback_gate = import + 0x300;
+    if (!check(guest.bind_import(callback_gate, [](GuestMachine& m) {
+        return m.schedule_callback(code+116, {40}, [](GuestMachine& done) {
+            return done.write_register(0,done.read_register(0)+1);
+        });
+    }), "bind callback continuation import")) return 1;
+    const auto callback = guest.call(code,{0,callback_gate});
+    if (!check(callback.status == CallStatus::returned && callback.value == 43,
+               "guest callback return resumes original caller")) return 1;
     constexpr auto trace_start = import + 0x400;
     for (unsigned i = 0; i < 28; ++i) {
         if (!check(guest.bind_import(trace_start + 4 * i, [i](GuestMachine&) { return i < 27; }),

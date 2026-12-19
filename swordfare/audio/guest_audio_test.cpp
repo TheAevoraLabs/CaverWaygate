@@ -4,6 +4,8 @@
 
 #include <AL/al.h>
 #include <AL/alc.h>
+#include <chrono>
+#include <thread>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -33,15 +35,15 @@ int main() try {
     check(g.map_region(stack, 4096, {true,true,false}), "map stack");
     check(g.configure_thread(stack+4096), "configure thread");
     std::map<std::string_view,std::uint64_t> gates;
-    for (const auto *name : swordfare::audio::kCoreOpenALImports) {
+    const auto bind = [&](const char *name) {
         const auto gate=GuestMachine::import_begin+gates.size()*4;
         check(GuestOpenAL::Supports(name) &&
               g.bind_import(gate,[&,name](GuestMachine &cpu){ return audio.Dispatch(name,cpu); }),
               "bind audio gate");
         gates.emplace(name,gate);
-    }
-    for (const auto *name : swordfare::audio::kAndroidOnlyOpenALImports)
-        check(!GuestOpenAL::Supports(name), "Android lifecycle must stay unbound");
+    };
+    for (const auto *name : swordfare::audio::kCoreOpenALImports) bind(name);
+    for (const auto *name : swordfare::audio::kAndroidOnlyOpenALImports) bind(name);
     const auto call=[&](std::string_view n, std::array<std::uint64_t,8> parameters={},
                         bool fp=false) {
         parameters[7]=gates.at(n);
@@ -54,6 +56,7 @@ int main() try {
         return result.value;
     };
     check(require("alcGetCurrentContext")==0,"initial context");
+    require("alcResume"); // stock app becomes active before any audio is needed
     const auto device=require("alcOpenDevice");
     check(device!=0,"open playback device");
     check(call("alcCreateContext",{device,data+4094}).status==CallStatus::import_failed,
@@ -94,6 +97,24 @@ int main() try {
     check(call("alGetSourcef",{source,AL_GAIN,code}).status==CallStatus::import_failed,
           "reject nonwritable getter output");
 
+    require("alcResume"); // already active
+    require("alcSuspend");
+    require("alcSuspend"); // already suspended
+    require("alSourcePlay",{source});
+    const auto source_state = [&]() {
+        require("alGetSourcei",{source,AL_SOURCE_STATE,data+16});
+        ALint state = 0;
+        check(g.read(data+16,&state,sizeof(state)), "get source state");
+        return state;
+    };
+    std::this_thread::sleep_for(std::chrono::milliseconds(75));
+    check(source_state()==AL_PLAYING,"device suspension prevents mixer consuming the short source");
+    require("alcResume");
+    require("alcResume");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (source_state()==AL_PLAYING && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(source_state()==AL_STOPPED,"device resume consumes the short source");
     require("alSourcePlay",{source});
     require("alSourcePause",{source});
     require("alSourceRewind",{source});

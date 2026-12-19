@@ -43,8 +43,8 @@ int main(int argc, char** argv) {
     const auto mk = bind("mkdir"), st = bind("stat"), op = bind("open"),
                rd = bind("read"), wr = bind("write"), cl = bind("close"), ls = bind("lseek");
     const auto gzo = bind("gzdopen"), gzc = bind("gzclose"), gzr = bind("gzread"), gzw = bind("gzwrite");
-    auto call = [&](uint64_t addr, uint64_t a, uint64_t b = 0, uint64_t c = 0) {
-        const auto r = g.call(code, {a, b, c, 0, 0, 0, 0, addr});
+    auto call = [&](uint64_t addr, uint64_t a, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+        const auto r = g.call(code, {a, b, c, d, 0, 0, 0, addr});
         CHECK(r.status == CallStatus::returned);
         return static_cast<int64_t>(r.value);
     };
@@ -71,6 +71,46 @@ int main(int argc, char** argv) {
     CHECK(call(rd, file, data + 512, 5) == 5);
     char out[5]; CHECK(g.read(data + 512, out, 5) && std::memcmp(out, "state", 5) == 0);
     CHECK(call(cl, file) == 0 && call(cl, file) == -1 && err() == EBADF);
+    const auto od = bind("opendir"), dr = bind("readdir"), dr64 = bind("readdir64"), dc = bind("closedir");
+    CHECK(call(od, path("/etc"), 0) == 0 && err() == EACCES);
+    CHECK(call(od, path("../escape"), 0) == 0 && err() == EACCES);
+    CHECK(call(od, path("dirlink"), 0) == 0);
+    CHECK(call(od, path("dirlink/."), 0) == 0);
+    CHECK(call(od, path("files/save"), 0) == 0 && err() == ENOTDIR);
+    const auto save_dir = call(od, path("/data/user/0/com.touchfoo.swordigo/files"));
+    const auto asset_dir = call(od, path(assets.native()));
+    CHECK(save_dir > 0 && asset_dir > 0 && save_dir != asset_dir);
+    const auto first_record = call(dr, save_dir);
+    CHECK(first_record > 0);
+    std::array<uint8_t, 280> first_bytes{}, after_other{};
+    CHECK(g.read(first_record, first_bytes.data(), first_bytes.size()));
+    const auto asset_record = call(dr64, asset_dir);
+    CHECK(asset_record > 0 && asset_record != first_record);
+    CHECK(g.read(first_record, after_other.data(), after_other.size()) && first_bytes == after_other);
+    auto scan = [&](int64_t dir, int64_t entry, uint64_t fn, const char* target) {
+        bool found = false;
+        for (int j = 0; j < 4 && entry; ++j) {
+            std::array<uint8_t, 280> bytes{};
+            CHECK(g.read(entry, bytes.data(), bytes.size()));
+            CHECK(bytes[274] == 0);
+            const auto* filename = reinterpret_cast<const char*>(bytes.data() + 19);
+            const auto reclen = unsigned(bytes[16]) | (unsigned(bytes[17]) << 8);
+            CHECK(reclen >= 20 + std::strlen(filename) && reclen <= 280 && reclen % 8 == 0);
+            if (std::strcmp(filename, target) == 0) {
+                CHECK(bytes[18] == 8 || bytes[18] == 0); // DT_REG or unknown
+                found = true;
+            }
+            entry = call(fn, dir);
+        }
+        CHECK(found && entry == 0);
+    };
+    scan(save_dir, first_record, dr, "save");
+    scan(asset_dir, asset_record, dr64, "scene");
+    const auto before_eof = err();
+    CHECK(call(dr, save_dir) == 0 && err() == before_eof);
+    CHECK(call(dc, save_dir) == 0 && call(dr, save_dir) == 0 && err() == EBADF);
+    CHECK(call(dc, save_dir) == -1 && err() == EBADF);
+    CHECK(call(dc, asset_dir) == 0);
     const auto shared = files.open_asset_fd(assets / "scene"); CHECK(shared == 3);
     CHECK(!files.open_asset_fd(assets / "../state/filelink"));
     CHECK(call(rd, *shared, data + 512, 5) == 5);
@@ -94,6 +134,62 @@ int main(int argc, char** argv) {
     CHECK(g.read(data + 512, out, 5) && std::memcmp(out, "sword", 5) == 0);
     CHECK(call(gzr, reader, data + 512, 5) == 0);
     CHECK(call(gzc, reader) == 0);
-    CHECK(!files.dispatch("fopen"));
-    std::cout << "Guest stat/mkdir, file round-trip, sandbox path and shared asset FD checks passed\n";
+    const auto fo = bind("fopen"), fc = bind("fclose"), rd_file = bind("fread"), wr_file = bind("fwrite"),
+               reset = bind("freopen"), flush = bind("fflush"), tell = bind("ftello"), seek = bind("fseeko"),
+               eof = bind("feof"), ferr = bind("ferror"), putc = bind("fputc"), puts = bind("fputs"),
+               getc = bind("getc"), ungetc = bind("ungetc");
+    auto text = [&](uint64_t addr, const std::string& value) {
+        CHECK(g.write(addr, value.c_str(), value.size() + 1));
+        return addr;
+    };
+    constexpr uint64_t buf = data + 512;
+    const auto fs_handle = call(fo, path("files/stdio"), text(buf, "w+b")); CHECK(fs_handle > 0 && fs_handle != stream);
+    CHECK(g.write(buf, "four", 4));
+    CHECK(call(wr_file, buf, 2, 2, fs_handle) == 2);
+    CHECK(call(putc, '!', fs_handle) == '!');
+    CHECK(call(puts, text(buf, ""), fs_handle) >= 0);
+    CHECK(call(flush, 0) == 0);
+    CHECK(call(tell, fs_handle) == 5 && call(seek, fs_handle, 0, SEEK_SET) == 0);
+    CHECK(call(getc, fs_handle) == 'f' && call(ungetc, 'f', fs_handle) == 'f');
+    CHECK(call(rd_file, 1, 1, 5, fs_handle) == 0 && err() == EFAULT);
+    CHECK(call(rd_file, buf, 2, 3, fs_handle) == 2);
+    CHECK(g.read(buf, out, 5) && std::memcmp(out, "four!", 5) == 0);
+    CHECK(call(eof, fs_handle) != 0 && call(ferr, fs_handle) == 0);
+    CHECK(call(reset, path((assets / "scene").native()), text(buf, "rb"), fs_handle) == fs_handle);
+    CHECK(call(rd_file, buf, 1, 5, fs_handle) == 5);
+    CHECK(g.read(buf, out, 5) && std::memcmp(out, "hello", 5) == 0);
+    CHECK(call(fc, fs_handle) == 0 && call(fc, fs_handle) == -1 && err() == EBADF);
+    CHECK(call(fo, path("dirlink/scene"), text(buf, "wb")) == 0);
+    CHECK(call(fo, path((assets / "scene").native()), text(buf, "r+")) == 0 && err() == EROFS);
+    fs::create_hard_link(assets / "scene", state / "hardlink");
+    CHECK(call(fo, path("hardlink"), text(buf, "wb")) == 0 && err() == EACCES);
+    CHECK(fs::file_size(assets / "scene") == 5);
+    CHECK(call(puts, text(buf, ""), 0x29001020 + 152) >= 0);
+    CHECK(call(fc, 0x29001020 + 152) == -1 && err() == EBADF);
+    CHECK(call(rd_file, buf, 1, 5, 0x29001020) == 0 && err() == ENOTSUP);
+    const auto ren = bind("rename"), rem = bind("remove");
+    { std::ofstream f(state / "files/current"); f << "stale"; }
+    { std::ofstream f(state / "files/pending"); f << "fresh"; }
+    const auto stale = call(op, path("files/current"), 0);
+    CHECK(stale >= 3);
+    CHECK(call(ren, path("files/pending"), text(buf, "files/current")) == 0);
+    CHECK(call(st, path("files/pending"), buf) == -1 && err() == ENOENT);
+    CHECK(call(rd, stale, buf, 5) == 5);
+    CHECK(g.read(buf, out, 5) && std::memcmp(out, "stale", 5) == 0);
+    const auto latest = call(op, path("files/current"), 0);
+    CHECK(latest >= 3 && latest != stale);
+    CHECK(call(rem, path("files/current")) == 0);
+    CHECK(call(rd, latest, buf, 5) == 5);
+    CHECK(g.read(buf, out, 5) && std::memcmp(out, "fresh", 5) == 0);
+    CHECK(call(cl, latest) == 0 && call(cl, stale) == 0);
+    CHECK(call(rem, path("files/current")) == -1 && err() == ENOENT);
+    CHECK(call(rem, path((assets / "scene").native())) == -1 && err() == EROFS);
+    CHECK(call(rem, path("filelink")) == -1 && err() == EACCES);
+    CHECK(call(ren, path("files/save"), text(buf, "filelink")) == -1 && err() == EACCES);
+    CHECK(call(ren, path("files/save"), text(buf, "../escape")) == -1 && err() == EACCES);
+    CHECK(call(ren, path("files/save"), text(buf, (assets / "scene").native())) == -1 && err() == EROFS);
+    CHECK(call(rem, path(".")) == -1 && err() == EBUSY);
+    CHECK(call(mk, path("empty"), 0700) == 0 && call(rem, path("empty")) == 0);
+    CHECK(call(rem, path("files")) == -1 && err() == ENOTEMPTY);
+    std::cout << "Guest stat/mkdir/rename/remove, file/stdio/gzip round-trips, sandbox paths and shared FD/stdio lifetime checks passed\n";
 }

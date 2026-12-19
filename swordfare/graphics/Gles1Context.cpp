@@ -27,7 +27,7 @@ std::unique_ptr<Gles1Context> Gles1Context::Create(int width, int height, bool v
     }
 
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL;
-    if (!visible) flags |= SDL_WINDOW_HIDDEN;
+    flags |= visible ? SDL_WINDOW_RESIZABLE : SDL_WINDOW_HIDDEN;
     result->window_ = SDL_CreateWindow("Swordfare", width, height, flags);
     if (!result->window_) {
         error = SDL_GetError();
@@ -72,6 +72,24 @@ SDL_FunctionPointer Gles1Context::GetProcAddress(const char* name) const {
         std::strncmp(name, "gl", 2) != 0 || !name[2] || name[2] == 'X')
         return nullptr;
     return SDL_GL_GetProcAddress(name);
+}
+
+SDL_WindowID Gles1Context::WindowId() const {
+    return SDL_GetWindowID(window_);
+}
+
+bool Gles1Context::DrawableSize(int& width, int& height) const {
+    return SDL_GetWindowSizeInPixels(window_, &width, &height) && width > 0 && height > 0;
+}
+
+bool Gles1Context::ToDrawable(float& x, float& y) const {
+    int logical_w = 0, logical_h = 0, pixel_w = 0, pixel_h = 0;
+    if (!SDL_GetWindowSize(window_, &logical_w, &logical_h) ||
+        logical_w <= 0 || logical_h <= 0 || !DrawableSize(pixel_w, pixel_h))
+        return false;
+    x = x * pixel_w / logical_w;
+    y = y * pixel_h / logical_h;
+    return true;
 }
 
 bool Gles1Context::Swap(std::string& error) const {

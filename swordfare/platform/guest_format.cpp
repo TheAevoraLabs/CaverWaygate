@@ -1,0 +1,277 @@
+#include "swordfare/platform/guest_format.h"
+
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+
+namespace swordfare::platform {
+namespace {
+using Guest = cpu::GuestMachine;
+using Word = Guest::Address;
+
+constexpr unsigned output_limit = 65536;
+constexpr unsigned format_limit = 4096;
+constexpr unsigned field_limit = 4096;
+constexpr auto word_max = std::numeric_limits<Word>::max();
+
+template<unsigned N>
+bool get(const Guest& g, Word at, Word& result) {
+    std::array<uint8_t, N> bytes{};
+    if (at > word_max - (N - 1) || !g.read(at, bytes.data(), bytes.size())) return false;
+    result = 0;
+    for (unsigned i = 0; i < N; ++i) result |= Word(bytes[i]) << (8 * i);
+    return true;
+}
+
+int text(const Guest& g, Word at, unsigned limit, bool require_nul, std::string& out) {
+    for (unsigned i = 0; i < limit; ++i) {
+        char c;
+        if (at > word_max - i || !g.read(at + i, &c, 1)) return EFAULT;
+        if (!c) return 0;
+        out += c;
+    }
+    return require_nul ? EOVERFLOW : 0;
+}
+
+struct Args {
+    const Guest& g;
+    Word stack = 0, gr_top = 0, vr_top = 0;
+    int32_t gr_off = 0, vr_off = 0;
+    unsigned x = 0, v = 0;
+    bool list = false;
+
+    explicit Args(const Guest& guest) : g(guest), stack(guest.stack_pointer()) {}
+
+    bool va(Word addr) {
+        // AAPCS64 va_list: stack, GR save top, VR save top, two signed offsets.
+        if (!addr || addr > word_max - 31 || addr % 8) return false;
+        Word gr, vr;
+        if (!get<8>(g, addr, stack) || !get<8>(g, addr+8, gr_top) ||
+            !get<8>(g, addr+16, vr_top) || !get<4>(g, addr+24, gr) ||
+            !get<4>(g, addr+28, vr)) return false;
+        gr_off = static_cast<int32_t>(gr);
+        vr_off = static_cast<int32_t>(vr);
+        if (gr_off < -64 || vr_off < -128 || gr_off % 8 || vr_off % 16 ||
+            (gr_off < 0 && gr_top % 8) || (vr_off < 0 && vr_top % 16)) return false;
+        list = true;
+        return true;
+    }
+
+    bool next(bool fp, Word& value) {
+        if (!list) {
+            if (fp && v < 8) { value = g.read_double_bits(v++); return true; }
+            if (!fp && x < 8) { value = g.read_register(x++); return true; }
+        } else {
+            auto& off = fp ? vr_off : gr_off;
+            if (off < 0) {
+                const auto top = fp ? vr_top : gr_top;
+                const Word distance = static_cast<Word>(-off);
+                off += fp ? 16 : 8;
+                return top >= distance && get<8>(g, top - distance, value);
+            }
+        }
+        if (!stack || stack % 8 || stack > word_max - 8 || !get<8>(g, stack, value)) return false;
+        stack += 8;
+        return true;
+    }
+};
+
+enum class Size { normal, hh, h, l, ll, j, z, t, large_l };
+constexpr std::string_view int_conversions = "diuoxX";
+constexpr std::string_view fp_conversions = "aAeEfFgG";
+
+bool digit(char c) { return c >= '0' && c <= '9'; }
+bool contains(std::string_view chars, char c) { return chars.find(c) != std::string_view::npos; }
+
+// Host formats contain only parser-generated flags and validated numbers and
+// one known typed conversion, never literal bytes from the guest format string.
+template<typename T>
+int format_one(std::string& out, std::string fmt, T value) {
+    std::array<char, 2*field_limit+512> buf{};
+    const int n = std::snprintf(buf.data(), buf.size(), fmt.c_str(), value);
+    if (n < 0) return EINVAL;
+    if (static_cast<size_t>(n) >= buf.size() || out.size() + n > output_limit) return EOVERFLOW;
+    out.append(buf.data(), static_cast<size_t>(n));
+    return 0;
+}
+
+unsigned bits(Size l) {
+    if (l == Size::hh) return 8;
+    if (l == Size::h) return 16;
+    if (l == Size::normal) return 32;
+    return 64;
+}
+
+long long signed_value(Word raw, unsigned n) {
+    if (n == 8) return static_cast<int8_t>(raw);
+    if (n == 16) return static_cast<int16_t>(raw);
+    if (n == 32) return static_cast<int32_t>(raw);
+    return static_cast<int64_t>(raw);
+}
+
+int number(std::string_view source, size_t& at, int& result) {
+    result = 0;
+    while (at < source.size() && digit(source[at])) {
+        result = result * 10 + (source[at++] - '0');
+        if (result > int(field_limit)) return EOVERFLOW;
+    }
+    return 0;
+}
+
+int render(std::string_view fmt, Args& args, std::string& out) {
+    for (size_t i = 0; i < fmt.size();) {
+        const char literal = fmt[i++];
+        if (literal != '%') {
+            if (out.size() >= output_limit) return EOVERFLOW;
+            out += literal;
+            continue;
+        }
+        if (i == fmt.size()) return EINVAL;
+        if (fmt[i] == '%') {
+            if (out.size() >= output_limit) return EOVERFLOW;
+            out += fmt[i++];
+            continue;
+        }
+
+        constexpr std::string_view supported_flags = "-+ #0";
+        std::string flags;
+        while (i < fmt.size() && contains(supported_flags, fmt[i])) {
+            if (!contains(flags, fmt[i])) flags += fmt[i];
+            ++i;
+        }
+        int width = 0, precision = -1;
+        Word raw;
+        if (i < fmt.size() && fmt[i] == '*') {
+            ++i;
+            if (!args.next(false, raw)) return EFAULT;
+            width = static_cast<int32_t>(raw);
+            if (width < -int(field_limit) || width > int(field_limit)) return EOVERFLOW;
+            if (width < 0) {
+                width = -width;
+                if (!contains(flags, '-')) flags += '-';
+            }
+        } else if (const int err = number(fmt, i, width)) return err;
+        if (i < fmt.size() && fmt[i] == '.') {
+            ++i;
+            if (i < fmt.size() && fmt[i] == '*') {
+                ++i;
+                if (!args.next(false, raw)) return EFAULT;
+                precision = static_cast<int32_t>(raw);
+                if (precision > int(field_limit)) return EOVERFLOW;
+            } else if (const int err = number(fmt, i, precision)) return err;
+        }
+        Size len = Size::normal;
+        if (i < fmt.size() && contains("hljztL", fmt[i])) {
+            const char c = fmt[i++];
+            if (c == 'h') { len = Size::h; if (i < fmt.size() && fmt[i] == 'h') { ++i; len = Size::hh; } }
+            if (c == 'l') { len = Size::l; if (i < fmt.size() && fmt[i] == 'l') { ++i; len = Size::ll; } }
+            if (c == 'j') len = Size::j;
+            if (c == 'z') len = Size::z;
+            if (c == 't') len = Size::t;
+            if (c == 'L') len = Size::large_l;
+        }
+        if (i == fmt.size()) return EINVAL;
+        const char c = fmt[i++];
+        const bool integer = contains(int_conversions, c);
+        const bool fp = contains(fp_conversions, c);
+        const bool simple = contains("scp", c);
+        if ((!integer && !fp && !simple) || (integer && len == Size::large_l) ||
+            (fp && len != Size::normal && len != Size::l) || (simple && len != Size::normal) ||
+            ((c == 'p' || c == 'c') && precision >= 0)) return EINVAL;
+        if (!args.next(fp, raw)) return EFAULT;
+
+        if (simple) {
+            // String/byte/pointer padding is explicit. Pointer output is a
+            // guest address, not a cast to a host pointer or host %p behavior.
+            if (flags.find_first_not_of(c == 'p' ? "-0" : "-") != std::string::npos)
+                return EINVAL;
+            std::string value;
+            if (c == 's') {
+                if (!raw) {
+                    value = "(null)";
+                    if (precision >= 0 && size_t(precision) < value.size()) value.resize(precision);
+                } else {
+                    const int e = text(args.g, raw, precision < 0 ? output_limit + 1 : unsigned(precision),
+                                       precision < 0, value);
+                    if (e) return e;
+                }
+            } else if (c == 'p') {
+                std::array<char, 19> p{};
+                std::snprintf(p.data(), p.size(), "0x%llx", static_cast<unsigned long long>(raw));
+                value = p.data();
+            } else value += static_cast<char>(raw);
+            const auto pad = size_t(width) > value.size() ? size_t(width) - value.size() : 0;
+            if (out.size() + value.size() + pad > output_limit) return EOVERFLOW;
+            if (contains(flags, '-')) { out += value; out.append(pad, ' '); }
+            else if (c == 'p' && contains(flags, '0')) {
+                out += "0x"; out.append(pad, '0'); out.append(value, 2, std::string::npos);
+            } else { out.append(pad, ' '); out += value; }
+            continue;
+        }
+
+        std::string control = "%" + flags;
+        if (width) control += std::to_string(width);
+        if (precision >= 0) control += "." + std::to_string(precision);
+        int error;
+        if (fp) {
+            double value;
+            static_assert(sizeof(value) == sizeof(raw));
+            std::memcpy(&value, &raw, sizeof(value));
+            error = format_one(out, control + c, value);
+        } else if (c == 'd' || c == 'i') {
+            if (contains(flags, '#')) return EINVAL;
+            error = format_one(out, control + "ll" + c, signed_value(raw, bits(len)));
+        } else {
+            if (contains(flags, '+') || contains(flags, ' ') || (c == 'u' && contains(flags, '#'))) return EINVAL;
+            const auto n = bits(len);
+            const auto value = static_cast<unsigned long long>(n == 64 ? raw : raw & ((Word{1} << n) - 1));
+            error = format_one(out, control + "ll" + c, value);
+        }
+        if (error) return error;
+    }
+    return 0;
+}
+} // namespace
+
+GuestFormat::GuestFormat(Guest& guest, Word errno_cell, Output output)
+    : guest_(&guest), errno_cell_(errno_cell), output_(std::move(output)) {}
+
+std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const {
+    const bool sized = name == "snprintf" || name == "vsnprintf";
+    const bool stream = name == "fprintf" || name == "vfprintf";
+    const bool list = name == "vsnprintf" || name == "vfprintf";
+    if (!sized && !stream && name != "printf") return std::nullopt;
+    return Guest::Import([owner=guest_, e=errno_cell_, sink=output_, sized, stream, list](Guest& g) {
+        if (&g != owner) return false;
+        auto fail = [&](int code) {
+            const std::array<uint8_t, 4> bytes{{static_cast<uint8_t>(code), static_cast<uint8_t>(code >> 8), 0, 0}};
+            return g.write(e, bytes.data(), bytes.size()) && g.write_register(0, Word(-1));
+        };
+        const unsigned fmt_lane = sized ? 2 : stream ? 1 : 0;
+        std::string format, rendered;
+        if (const int error = text(g, g.read_register(fmt_lane), format_limit, true, format)) return fail(error);
+        Args args(g);
+        args.x = fmt_lane + 1;
+        if (list && !args.va(g.read_register(args.x))) return fail(EFAULT);
+        if (const int error = render(format, args, rendered)) return fail(error);
+        const auto rendered_size = rendered.size();
+        if (sized) {
+            const auto capacity = g.read_register(1);
+            if (capacity) {
+                if (rendered.size() >= capacity) rendered.resize(static_cast<size_t>(capacity - 1));
+                // Return the intended length even if the destination truncates.
+                if (!g.write(g.read_register(0), rendered.c_str(), rendered.size() + 1)) return fail(EFAULT);
+            }
+        } else {
+            if (!sink || (stream && !g.read_register(0)) ||
+                !sink(stream ? g.read_register(0) : 0, rendered)) return fail(EBADF);
+        }
+        return g.write_register(0, rendered_size);
+    });
+}
+} // namespace swordfare::platform
