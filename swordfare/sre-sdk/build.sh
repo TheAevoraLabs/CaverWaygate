@@ -9,7 +9,7 @@ out=${1:?Usage: build.sh /path/to/output.so}
 echo "c2f567a34ec7bed9cf6b0af0ce88e9c925c11e5c2a2f2fbd8604461cf93aae7d  $stock" | sha256sum --check --status
 "$bin/aarch64-linux-android24-clang++" -std=c++17 -O2 -fPIC -shared -nostdlib \
     -fno-exceptions -fno-rtti -fvisibility=hidden -Wall -Wextra -Werror \
-    -Wl,-z,defs,-soname,libsre_starter.so -I"$sdk/include" "$here/mod.cpp" "$stock" -o "$out"
-test "$("$bin/llvm-nm" -D --undefined-only --just-symbol-name "$out")" = "_ZNK5Caver7Vector25AngleEv"
+    -Wl,-soname,libsre_starter.so -I"$sdk/include" "$here/mod.cpp" "$stock" -o "$out"
+test "$("$bin/llvm-nm" -D --undefined-only --just-symbol-name "$out" | sort)" =     "$(printf '%s\n' _ZNK5Caver7Vector25AngleEv swordfare_sre_subscribe_v1 | sort)"
 test "$("$bin/llvm-nm" -D --defined-only --just-symbol-name "$out")" = "mod_init"
 "$bin/llvm-readelf" -h -d -r "$out"

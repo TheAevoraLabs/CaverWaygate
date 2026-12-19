@@ -11,6 +11,7 @@
 #include "../cpu/guest_machine.h"
 #include "../loader/plan.h"
 #include "../loader/multi_link.h"
+#include "../sre/lifecycle.h"
 #include "../platform/bionic.h"
 #include "../platform/guest_locale.h"
 #include "../platform/guest_math.h"
@@ -51,6 +52,7 @@ constexpr Word jni_base = 0x29400000;
 constexpr Word jni_heap = 0x29500000;
 constexpr Word jni_gates = GuestMachine::import_begin + 0x4000;
 constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
+constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
 constexpr Word io_base = 0x29001000;
 // Bionic's NDK bits/struct_file.h: LP64 legacy FILE is 152 bytes.
 // These are guest stream identities, dispatched by the host, not host FILE*.
@@ -725,10 +727,21 @@ public:
                   <<" worst_update_ms="<<worst_update<<"\n";
     }
 
+    bool game_update_callbacks(std::uint32_t event, Word delta_bits) {
+        for (const auto& callback : sre_hooks) {
+            if (callback.event!=event) continue;
+            if (!call("SRE lifecycle callback",event,callback.address,{}, {delta_bits},1'000'000))
+                return false;
+            ++sre_callbacks_run;
+        }
+        return true;
+    }
+
     bool can_draw_frame(Word base, float delta = 1.0f / 60.0f,FrameTimes* profile=nullptr,std::size_t pc_frame=SIZE_MAX) {
         std::uint32_t bits;
         std::memcpy(&bits, &delta, sizeof bits);
         const auto start=profile?Clock::now():Clock::time_point{};
+        if (!game_update_callbacks(SWORDF_SRE_BEFORE_UPDATE_V1,bits)) return false;
         if (!call("Native.updateApplication", 0, base + 0x508a4c, {jni_base,native_class}, {bits}, 400'000'000))
             return false;
         const auto after_update=profile?Clock::now():Clock::time_point{};
@@ -748,6 +761,7 @@ public:
                 std::cout<<"  pc=0x"<<std::hex<<sample.pc<<std::dec<<" count="<<sample.count<<"\n";
             }
         }
+        if (!game_update_callbacks(SWORDF_SRE_AFTER_UPDATE_V1,bits)) return false;
         if (!call("Native.drawApplication", 0, base + 0x508a68, {jni_base,native_class}))
             return false;
         if (profile) {
@@ -880,6 +894,8 @@ public:
     }
 
     GuestMachine guest;
+    swordfare::sre::Lifecycle sre_hooks;
+    std::uint64_t sre_callbacks_run=0;
     swordfare::platform::Bionic libc;
     std::map<std::string, Word> bound;
     std::map<Word,std::string> bound_names;
@@ -938,7 +954,7 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
 bool load_guest_plugins(const char* directory,const char* single,Probe& runtime) {
     std::vector<std::filesystem::path> paths;
     if (directory) {
-        for (unsigned i=0;i<8;++i) {
+        for (unsigned i=0;i<swordfare::sre::Lifecycle::max_modules;++i) {
             auto entry=std::filesystem::path(directory)/(std::to_string(i)+".plan");
             if (!std::filesystem::is_regular_file(entry) || std::filesystem::is_symlink(entry)) break;
             paths.push_back(std::move(entry));
@@ -962,12 +978,17 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime)
         for (const auto& sym:plan.exports)
             modules.back().exports.push_back({sym.name,sym.address,sym.size,sym.type});
     }
+    if (!runtime.guest.bind_import(sre_subscribe_gate,[&runtime](GuestMachine& guest) {
+        return guest.write_register(0,runtime.sre_hooks.subscribe(
+            static_cast<std::uint32_t>(guest.read_register(0)), guest.read_register(1)));
+    })) return false;
     const auto order=swordfare::loader::link_modules(modules,
         [](std::string_view name) {
             return name=="libc.so" || name=="libm.so" || name=="libdl.so" || name=="libswordigo.so";
         },
         [&](const Import& imp)->std::optional<Word> {
             if(imp.type!=2) return std::nullopt;
+            if(imp.name=="swordfare_sre_subscribe_v1") return sre_subscribe_gate;
             // Exact API verified against stock ARM64 IDA and dynamic symbols.
             if(imp.name=="_ZNK5Caver7Vector25AngleEv") return runtime.image_base+0x539bb4;
             const auto& libc=swordfare::platform::Bionic::supported_imports();
@@ -986,9 +1007,11 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime)
     std::size_t callbacks=0;
     for (const auto i:order) {
         const auto& plugin=plans[i];
+        runtime.sre_hooks.begin_module(plugin);
         for (const auto pc:plugin.initializers) {
             if (!runtime.call("guest-plugin-init",callbacks++,pc,{}, {}, 10'000'000)) return false;
         }
+        runtime.sre_hooks.end_module();
     }
     if (const auto expected=std::getenv("SWORDF_TEST_MOD_INIT_RESULT")) {
         char* end=nullptr;
@@ -1167,6 +1190,9 @@ int main(int argc, char** argv) {
         // The diagnostic probe exits after initialization; it is not the game lifecycle.
         if (!run_registered_cleanup(runtime)) return 1;
         std::cout << "registered_destructors_finished=true\n";
+        if (runtime.sre_hooks.size())
+            std::cout << "sre_update_subscriptions="<<runtime.sre_hooks.size()
+                      <<" sre_update_callbacks="<<runtime.sre_callbacks_run<<'\n';
         if (runtime.android && runtime.android->asset_overlay_hits())
             std::cout << "kiwi_overlay_asset_reads=" << runtime.android->asset_overlay_hits() << '\n';
         return 0;

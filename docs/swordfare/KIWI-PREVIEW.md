@@ -48,8 +48,8 @@ Kiwi's `core/hook.c` wraps GlossHook around native `dlopen` and tracks
 installation handles to support teardown. Its `ml/assets_hooks.c` and
 `ml/saves_hooks.c` intercept services that Swordfare already owns. Do not
 copy the host patching, signal-based cleanup, flat cache clearing, or
-global symbol search into this guest loader. Prefer explicit runner-owned
-service overrides and typed guest callbacks, with per-module ownership
+global symbol search into this guest loader. Use explicit runner-owned service overrides and
+[typed guest update callbacks](SRE-SDK.md), with per-module ownership
 and process-exit cleanup. A general GlossHook/inline hook ABI and
 `mod_unload` are not implemented. Unresolved hook imports fail before
 any guest constructor executes; do not replace them with success stubs.
