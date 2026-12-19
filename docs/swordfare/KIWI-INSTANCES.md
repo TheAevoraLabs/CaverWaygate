@@ -28,6 +28,10 @@ For a controlled check with disposable saves:
 packages you trust. Without the flag, the diagnostic runs vanilla.
 The prototype CLI remains a separate test path with separate state.
 
+Selected Kiwi packages also have read-only package files and private,
+per-instance writable `data/` and `saves/`. Supported Android Kiwi path
+aliases resolve to those mounts; disabled packages are not mounted.
+
 Not full Kiwi parity: [scoped gameplay hooks](GAMEPLAY-HOOKS.md) are available,
 but arbitrary native hooks, APK Java code, and the Kiwi Lua
 Files/ExternalFiles layer and merged directory enumeration are not provided
@@ -45,5 +49,7 @@ Android ARM64 libraries and their lifecycle callbacks, resolved its
 cleanup. Disabling that ZIP in the same instance removed both libraries and
 the override on the next launch. The test used disposable saves. Offline
 Store import/update, layered resources, music precedence and playback, and
-guest file permissions were also tested. No community native ZIP was
-executed as part of these tests.
+guest file permissions were also tested. The unchanged community
+[RLSwordigo Kiwi ARM64 package](RLSWORDIGO-COMPAT.md) was separately
+qualified on Fedora for hook installation, carousel, map, Armory,
+Inventory and mod-data persistence on a disposable save.

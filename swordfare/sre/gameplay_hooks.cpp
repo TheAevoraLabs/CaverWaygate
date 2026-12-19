@@ -15,14 +15,20 @@ constexpr Word stock_handle=0x7ffffff10000;
 constexpr Word handle_start=0x7ffffff20000;
 constexpr char library_name[]="libswordigo.so";
 constexpr char support_text[]="Swordfare ARM64 gameplay hooks (scoped compatibility)";
-// Resolution comes from the stock ELF. Detours additionally require a
-// typed Caver function entry, never arbitrary bytes or an IDA-only name.
-bool gameplay_entry(std::string_view name) {
-    if (name.substr(0,3)!="_ZN") return false;
-    name.remove_prefix(3);
-    while (!name.empty() && std::string_view("KVRrO").find(name.front())!=std::string_view::npos)
-        name.remove_prefix(1);
-    return name.substr(0,6)=="5Caver";
+constexpr std::size_t callback_stride=4*sizeof(Word);
+constexpr std::size_t callback_bytes=callback_stride*cpu::GuestMachine::max_guest_detours;
+constexpr Word handle_stride=16;
+static_assert(handle_start+handle_stride*cpu::GuestMachine::max_guest_detours<=0x7ffffff30000);
+static_assert(callback_page+callback_bytes<=0x29b00000);
+
+bool verified_function(const loader::PlanExport& symbol,const loader::Plan& image) {
+    if (symbol.type!=2 || symbol.size<4 || symbol.address%4) return false;
+    for (const auto& region:image.regions) {
+        if ((region.flags&1) && symbol.address>=region.address &&
+            symbol.address-region.address<region.bytes.size() &&
+            symbol.size<=region.bytes.size()-(symbol.address-region.address)) return true;
+    }
+    return false;
 }
 bool word(cpu::GuestMachine& guest,Word pointer,Word value) {
     std::array<std::uint8_t,8> data{};
@@ -118,8 +124,10 @@ bool GameplayHooks::configure(const loader::Plan& stock,const std::vector<loader
         const auto [addr,first]=addresses_.emplace(symbol.address,&symbol);
         if (!first && (symbol.size>addr->second->size ||
             (symbol.size==addr->second->size && symbol.name<addr->second->name))) addr->second=&symbol;
-        if (symbol.type==2 && symbol.size>=4 && gameplay_entry(symbol.name))
-            hook_entries_.try_emplace(symbol.address,&symbol);
+        // libc/libdl imports, data and guessed offsets never enter the verified
+        // stock export table. A real stock JNI entry is a function just like a
+        // C++ export; its spelling is not a reason to reject it.
+        if (verified_function(symbol,stock)) hook_entries_.try_emplace(symbol.address,&symbol);
     }
     std::fprintf(stdout,"stock_symbol_index sha256=%s build_id=%s exports=%zu gameplay_entries=%zu\n",
                  stock.stock_sha256.c_str(),stock.stock_build_id.c_str(),stock.exports.size(),hook_entries_.size());
@@ -132,7 +140,7 @@ bool GameplayHooks::configure(const loader::Plan& stock,const std::vector<loader
     std::copy_n(library_name,sizeof library_name,data.begin());
     std::copy_n(support_text,sizeof support_text,data.begin()+32);
     if (!guest_.map_region(guest_text,0x1000,{true,false,false},data.data(),data.size()) ||
-        !guest_.map_region(callback_page,0x1000,{true,true,false})) return false;
+        !guest_.map_region(callback_page,callback_bytes,{true,true,false})) return false;
     for (std::size_t i=0;i<std::size(entries_);++i) {
         const auto op=entries_[i].op;
         if (!guest_.bind_import(gate_base+4*i,[this,op](auto& guest) {return dispatch(op,guest);})) return false;
@@ -150,18 +158,36 @@ std::size_t GameplayHooks::installed() const {
     return std::count_if(records_.begin(),records_.end(),[](const auto& record){return record.live;});
 }
 
+void GameplayHooks::rejected(std::string_view reason,std::string_view name) {
+    if (failures_reported_>=32) return;
+    ++failures_reported_;
+    std::string label(name.substr(0,256));
+    for (char& c:label)
+        if (static_cast<unsigned char>(c)<32 || c==127) c='?';
+    std::fprintf(stderr,"Swordfare: hook rejected (%.*s)%s%s\n",
+        static_cast<int>(reason.size()),reason.data(),label.empty()?"":": ",label.c_str());
+    if (failures_reported_==32) std::fprintf(stderr,"Swordfare: further hook failures omitted\n");
+}
+
 std::optional<Word> GameplayHooks::install(Word target,Word replacement,Word old,Word callback) {
     const auto caller=owner(guest_.read_register(30));
     const auto module=caller?caller:active_;
     const auto symbol=at(target,true);
-    if (!module || owner(replacement)!=module || (callback && owner(callback)!=module) ||
-        !symbol || used_==records_.size() || (old && !guest_.can_write(old,8))) return {};
+    if (!symbol) {rejected("not a verified stock executable function entry");return {};}
+    const auto fail=[&](std::string_view why)->std::optional<Word>{
+        rejected(why,symbol->name);return {};
+    };
+    if (!module || owner(replacement)!=module || (callback && owner(callback)!=module))
+        return fail("replacement or callback is outside its guest module");
+    if (used_==records_.size()) return fail("guest hook budget exhausted");
+    if (old && (old%alignof(Word) || !guest_.can_write(old,sizeof(Word))))
+        return fail("original-function output is not writable or aligned");
     const auto original=guest_.install_guest_detour(target,replacement);
-    if (!original) return {};
-    const Word handle=handle_start+used_*16, buffer=callback_page+used_*32;
+    if (!original) return fail("guest detour rejected (duplicate, invalid entry, or continuation budget)");
+    const Word handle=handle_start+used_*handle_stride, buffer=callback_page+used_*callback_stride;
     if (old && !word(guest_,old,*original)) {
         guest_.remove_guest_detour(*original);
-        return {};
+        return fail("could not write original-function output");
     }
     if (callback &&
         (!word(guest_,buffer,handle) || !word(guest_,buffer+8,guest_text) ||
@@ -169,7 +195,7 @@ std::optional<Word> GameplayHooks::install(Word target,Word replacement,Word old
          !guest_.schedule_callback(callback,{buffer},[handle](auto& g){return g.write_register(0,handle);}))) {
         guest_.remove_guest_detour(*original);
         if (old) word(guest_,old,0);
-        return {};
+        return fail("completion callback could not be scheduled");
     }
     records_[used_++]={*original,target,*module,true,true};
     if (log_) std::fprintf(stderr,"Swordfare: gameplay hook installed for %s\n",symbol->name.data());
@@ -188,8 +214,8 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
         return ret(sym && (!size || word(guest,size,sym->size)) ? sym->address : 0);
     };
     const auto record_for=[&](Word handle)->Record*{
-        if (handle<handle_start || (handle-handle_start)%16) return nullptr;
-        const auto idx=(handle-handle_start)/16;
+        if (handle<handle_start || (handle-handle_start)%handle_stride) return nullptr;
+        const auto idx=(handle-handle_start)/handle_stride;
         return idx<used_ && records_[idx].live ? &records_[idx] : nullptr;
     };
     switch (op) {
@@ -220,8 +246,13 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
         case Op::hook: return ret(install(a[0],a[1],a[2],0).value_or(0));
         case Op::hook_addr: return ret(a64(a[4]) ? install(a[0],a[1],a[2],0).value_or(0) : 0);
         case Op::hook_named: {
-            const auto symbol=lib(a[0])?named(string(guest,a[1])):nullptr;
-            return ret(symbol?install(symbol->address,a[2],a[3],a[4]).value_or(0):0);
+            const auto requested=string(guest,a[1]);
+            if (!lib(a[0])) {rejected("image is not the loaded stock game",requested);return ret(0);}
+            const auto symbol=named(requested);
+            if (!symbol || symbol->type!=2 || symbol->size<4 || !at(symbol->address,true)) {
+                rejected("name is not a verified stock executable function",requested);return ret(0);
+            }
+            return ret(install(symbol->address,a[2],a[3],a[4]).value_or(0));
         }
         case Op::hook_offset: return ret(lib(a[0]) && a64(a[5]) && a[1]<image_size_ ?
             install(base_+a[1],a[2],a[3],a[6]).value_or(0) : 0);
@@ -243,7 +274,7 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
             if (!a64(a[1])) return ret(0);
             Word latest=0,total=0;
             for (std::size_t i=0;i<used_;++i)
-                if (records_[i].live && records_[i].target==a[0]) { latest=handle_start+16*i; ++total; }
+                if (records_[i].live && records_[i].target==a[0]) { latest=handle_start+handle_stride*i; ++total; }
             return ret(op==Op::last?latest:total);
         }
         case Op::ordinal: case Op::previous: case Op::next: {
@@ -253,7 +284,7 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
             bool found=false;
             for (std::size_t i=0;i<used_;++i) {
                 if (!records_[i].live || records_[i].target!=record->target) continue;
-                const auto handle=handle_start+16*i;
+                const auto handle=handle_start+handle_stride*i;
                 if (handle==a[0]) {
                     if (op==Op::ordinal) return ret(ordinal+1);
                     if (op==Op::previous) return ret(previous);

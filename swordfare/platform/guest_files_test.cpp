@@ -285,5 +285,29 @@ int main(int argc, char** argv) {
     CHECK(saved>=3 && call(rd,saved,buf,5)==5);
     CHECK(g.read(buf,out,5) && std::memcmp(out,"kept!",5)==0);
     CHECK(call(cl,saved)==0);
+    const auto modpkg=base/"package", moddata=base/"instance-mod";
+    CHECK(fs::create_directory(modpkg) && fs::create_directories(moddata/"data") &&
+          fs::create_directory(moddata/"saves"));
+    { std::ofstream f(modpkg/"armory.toml"); f<<"test!"; }
+    CHECK(!files.mount_kiwi_mod("../bad",modpkg,moddata));
+    CHECK(!files.mount_kiwi_mod("example",modpkg,state));
+    CHECK(files.mount_kiwi_mod("example",modpkg,moddata));
+    CHECK(!files.allow_asset_overlay(moddata));
+    const std::string prefix="/sdcard/Android/data/net.kiwi.launcher/files/mods/";
+    CHECK(call(op,path(prefix+"unknown/armory.toml"),0)==-1 && err()==EACCES);
+    CHECK(call(op,path(prefix+"example/../armory.toml"),0)==-1 && err()==EACCES);
+    CHECK(call(op,path(prefix+"example/armory.toml"),0101,0600)==-1 && err()==EROFS);
+    const auto pkg=call(op,path(prefix+"example/armory.toml"),0);
+    CHECK(pkg>=3 && call(rd,pkg,buf,5)==5);
+    CHECK(g.read(buf,out,5) && std::memcmp(out,"test!",5)==0);
+    CHECK(call(cl,pkg)==0);
+    const std::string alias="/data/data/net.kiwi.launcher/files/mods/example/";
+    const auto datafile=call(op,path(alias+"data/pending"),0101,0600);
+    CHECK(datafile>=3 && call(wr,datafile,buf,5)==5 && call(cl,datafile)==0);
+    CHECK(call(ren,path(alias+"data/pending"),text(buf,alias+"saves/pending"))==-1 && err()==EXDEV);
+    CHECK(call(ren,path(alias+"data/pending"),text(buf,alias+"data/current"))==0);
+    CHECK(fs::file_size(moddata/"data"/"current")==5 && !fs::exists(modpkg/"data"));
+    fs::create_symlink(modpkg/"armory.toml",moddata/"data"/"escaped");
+    CHECK(call(op,path(alias+"data/escaped"),0)==-1 && err()==EACCES);
     std::cout << "Guest stat/mkdir/rename/remove, file/stdio/gzip round-trips, read-only asset overlays, sandbox paths and shared FD/stdio lifetime checks passed\n";
 }

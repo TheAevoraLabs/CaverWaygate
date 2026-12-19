@@ -323,6 +323,10 @@ fn legacy_instance_mods(profile: &Profile, instance: &Path) -> Result<crate::swo
         let manifest = checked_mod_manifest(&dir, &mut ids)?;
         // The root native entry belongs to ReCaver. Legacy validates only
         // the chosen Android ABI, which may be the only native build shipped.
+        let installed_id = dir.file_name().and_then(|name| name.to_str());
+        if installed_id.is_none() || installed_id != manifest.meta.id.as_deref().or(manifest.root.id.as_deref()) {
+            return Err(format!("Legacy mod directory does not match its declared ID: {}", dir.display()).into());
+        }
         result.add_installed(&dir, manifest.entry.native.is_some())?;
     }
     Ok(result)
@@ -1324,13 +1328,15 @@ if [ -f hang ]; then exec sleep 30; fi
         let path = root.0.join("mods/example");
         let arm = path.join("libraries/arm64-v8a");
         fs::create_dir_all(&arm)?;
-        fs::write(path.join("mod.toml"), "[mod]\nid='test'\n[entry]\nnative='desktop.so'\n")?;
+        fs::write(path.join("mod.toml"), "[mod]\nid='example'\n[entry]\nnative='desktop.so'\n")?;
         let mut ident = [0u8; 20];
         ident[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         ident[16..20].copy_from_slice(&[3,0,183,0]);
         fs::write(arm.join("libandroid.so"), ident)?;
         let profile = Profile { mods:vec![path.clone()], ..Default::default() };
         assert!(legacy_instance_mods(&profile,&root.0).is_ok());
+        fs::write(path.join("mod.toml"), "[mod]\nid='another-package'\n[entry]\nnative='desktop.so'\n")?;
+        assert!(legacy_instance_mods(&profile,&root.0).is_err());
         assert!(validate_mod(&path,&mut std::collections::HashSet::new(),true).is_err());
         Ok(())
     }
@@ -1408,10 +1414,12 @@ if [ -f hang ]; then exec sleep 30; fi
         let dir = lib.dir();
         let mods = legacy_instance_mods(lib.profile(), &dir)?;
         assert_eq!(mods.asset_roots(), lib.profile().mods);
+        assert_eq!(mods.package_roots(), lib.profile().mods);
         lib.profiles[0].disabled.push(0);
         lib.profiles[0].choose_engine(EngineProfile::Legacy);
         let mods = legacy_instance_mods(lib.profile(), &dir)?;
         assert_eq!(mods.asset_roots(), &lib.profile().mods[1..]);
+        assert_eq!(mods.package_roots(), &lib.profile().mods[1..]);
         fs::create_dir_all(dir.join("saves"))?;
         fs::write(dir.join("saves/slot.gplayer"), b"fixture")?;
         let mut update = item;

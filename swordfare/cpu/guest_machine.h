@@ -48,6 +48,9 @@ public:
     static constexpr Address return_address = 0x00007fffffff0000;
     static constexpr Address import_begin = return_address + 0x1000;
     static constexpr Address import_end = import_begin + 0x10000;
+    // Lifetime allocation limit: original/pristine tokens are never reissued,
+    // including after an installed detour is removed.
+    static constexpr std::size_t max_guest_detours = 1024;
 
     GuestMachine();
     // Optional Dynarmic table for immutable, fully mapped RW pages below

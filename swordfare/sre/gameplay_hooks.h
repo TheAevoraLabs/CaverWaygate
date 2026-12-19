@@ -42,7 +42,9 @@ private:
     bool log_=false;
     std::optional<std::size_t> active_;
     std::vector<std::vector<Span>> owners_;
-    std::array<Record,64> records_{};
+    std::array<Record,cpu::GuestMachine::max_guest_detours> records_{};
+    std::size_t failures_reported_=0;
+    void rejected(std::string_view reason, std::string_view name = {});
     std::size_t used_=0;
 };
 }

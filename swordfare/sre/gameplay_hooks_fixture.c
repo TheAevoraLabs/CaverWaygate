@@ -47,6 +47,24 @@ static unsigned run(void) {
     GlossHookDelete(handle);
     if (stock(&v)!=baseline || original(&v)!=baseline || calls!=2)
         return 0xBAD0007;
+    // Cross both historical limits: 64 records and 128 callback buffers.
+    // Retained original tokens must keep working after future installations.
+    Angle earliest=original;
+    for (unsigned i=0;i<160;++i) {
+        notified=0;
+        void* next=GlossHookByName(lib,symbol,detour,&original,notification);
+        if (!next || next!=notified || original==earliest ||
+            original(&v)!=baseline || earliest(&v)!=baseline || stock(&v)!=baseline+3.0f)
+            return 0xBAD0010;
+        GlossHookDelete(next);
+    }
+    // A stock JNI export is an ELF function even though its name is not
+    // C++ mangled. Install and delete without invoking it out of context.
+    const char jni[]="Java_com_touchfoo_swordigo_Native_drawApplication";
+    if (GlossHookByName(lib,jni+5,detour,&original,0)) return 0xBAD0011;
+    void* draw=GlossHookByName(lib,jni,detour,&original,0);
+    if (!draw || !original) return 0xBAD0012;
+    GlossHookDelete(draw);
     handle=GlossHookByName(lib,symbol,detour,&original,0);
     void* upper=GlossHookByName(lib,symbol,latest,&preceding,0);
     if (!handle || !upper || !preceding || GlossHookGetTotalCount(stock,3)!=2 ||

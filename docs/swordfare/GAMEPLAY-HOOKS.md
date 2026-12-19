@@ -10,8 +10,9 @@ unchanged.
 The implemented API covers stock-library discovery and selected symbols,
 entry detours by symbol/address/offset, the synchronous install callback, an
 original continuation, and enable/disable/delete. The [embedded stock index](STOCK-SYMBOL-INDEX.md)
-resolves actual exported symbols. Detours are eligible only at indexed,
-typed Caver function entries, not at arbitrary addresses. Each mod's
+resolves actual exported symbols. Detours are eligible only at verified,
+typed executable stock function entries, including stock JNI exports,
+not at arbitrary addresses. Each mod's
 replacement/callback must be executable code belonging to that mod. Hooks
 stack in registration order. An old-function pointer calls the nearest
 earlier enabled hook, and the pristine pointer bypasses the stack.
@@ -25,7 +26,9 @@ bytes or making any executable pages writable. Calling the original
 executes the first instruction at its original PC and resumes immediately
 after its real control transfer, preserving the guest's general and vector
 registers. Deleting a hook restores future dispatch while previously issued
-original-call tokens remain valid until session teardown.
+original-call tokens remain valid until session teardown. The runner and
+CPU share a 1,024-install lifetime budget; it counts chain members and
+previously issued continuations, not just distinct currently hooked addresses.
 
 This is intentionally not the full Android hook library: no foreign-process
 lookup, host or raw guest memory patching, instruction generators, internal
@@ -37,6 +40,8 @@ Test it with `bash swordfare/sre/test-gameplay-hooks-local.sh RUNNER PREFLIGHT
 STOCK_ELF RESOURCES_DIR` on Linux. The fixture uses Android ARM64 and checks
 GlossHook lookup, a ProHook alias, callbacks, the original call, disable,
 reenable, delete, and chaining against the stock Vector2 angle function.
+It also exercises 160 install/delete cycles with callbacks and verifies
+that a real stock JNI function is hookable while an unknown name is rejected.
 The same fixture passed through Waygate's Debug and Release ZIP-import and
 Legacy-launch paths on Fedora. It rendered 120 stock frames and shut down
 cleanly with disposable saves. The included

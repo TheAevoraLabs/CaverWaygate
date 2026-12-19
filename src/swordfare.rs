@@ -193,11 +193,13 @@ impl Handshake {
 
 const MAX_LEGACY_LIBRARIES: usize = 8;
 const MAX_LEGACY_ASSET_ROOTS: usize = 32;
+const MAX_LEGACY_PACKAGES: usize = 128;
 const MAX_LEGACY_PLAN_BYTES: u64 = 256 << 20;
 
 #[derive(Default)]
 pub(crate) struct InstanceMods {
     asset_roots: Vec<PathBuf>,
+    package_roots: Vec<PathBuf>,
     libraries: Vec<PathBuf>,
 }
 
@@ -209,6 +211,8 @@ impl Drop for InstancePlans {
 impl InstanceMods {
     #[cfg(test)]
     pub(crate) fn asset_roots(&self) -> &[PathBuf] { &self.asset_roots }
+    #[cfg(test)]
+    pub(crate) fn package_roots(&self) -> &[PathBuf] { &self.package_roots }
 
     pub(crate) fn add_installed(&mut self, directory: &Path, desktop_native: bool) -> Result<()> {
         let fail = |reason: &str| format!("Legacy mod {}: {reason}", directory.display());
@@ -263,6 +267,8 @@ impl InstanceMods {
         } else if native.is_empty() {
             return Err(fail("no Kiwi resources, music, or ARM64 libraries; use ReCaver or disable this mod").into());
         }
+        if self.package_roots.len() >= MAX_LEGACY_PACKAGES { return Err("Too many installed Legacy packages".into()); }
+        self.package_roots.push(directory.to_owned());
         self.libraries.extend(native);
         Ok(())
     }
@@ -366,7 +372,38 @@ pub(crate) fn launch_registered(
         .env_remove("SWORDF_RCSP_EVENTS").env_remove("SWORDF_DISPLAY_CONTROL");
     let instance_plans = mods.prepare(state, &preflight)?;
     if let Some(plans) = &instance_plans {
-        command.arg("--instance-mods").arg(&plans.0).args(&mods.asset_roots);
+        command.arg("--instance-mods").arg(&plans.0);
+        if mods.package_roots.is_empty() { command.args(&mods.asset_roots); }
+    }
+    if !mods.package_roots.is_empty() {
+        let instance = state.parent().ok_or("Missing instance directory")?.canonicalize()?;
+        let writable = instance.join("kiwi-data");
+        let create_private_dir = |path: &Path| -> Result<()> {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            if path.is_symlink() || !path.is_dir() || path.canonicalize()? != path {
+                return Err(format!("Invalid Legacy mod data directory: {}", path.display()).into());
+            }
+            Ok(())
+        };
+        create_private_dir(&writable)?;
+        for package in &mods.package_roots {
+            let id = package.file_name().ok_or("Missing Legacy mod ID")?;
+            let data = writable.join(id);
+            create_private_dir(&data)?;
+            create_private_dir(&data.join("data"))?;
+            create_private_dir(&data.join("saves"))?;
+        }
+        command.arg("--kiwi-mounts").arg(&writable).args(&mods.package_roots);
     }
     let mut log = None;
     if let Some(saves) = shared_saves {

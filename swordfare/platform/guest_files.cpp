@@ -108,7 +108,7 @@ std::filesystem::path pinned_path(const std::filesystem::path& path) {
     return canonical;
 }
 
-struct Location { bool resource; std::vector<std::string> parts; int overlay = -1; bool shared = false; };
+struct Location { bool resource; std::vector<std::string> parts; int overlay = -1; bool shared = false; int mod = -1; };
 struct Leaf { Fd parent; std::string name; };
 
 int translate_open(Word a, int& out) {
@@ -134,6 +134,8 @@ struct GuestFiles::State {
     Fd state_fd, resource_fd;
     struct AssetOverlay { std::filesystem::path path; Fd root; bool merge_resources; };
     std::vector<AssetOverlay> overlays;
+    struct ModMount { std::string id; std::filesystem::path package_path, writable_path; Fd package, writable; };
+    std::vector<ModMount> mods;
     std::map<int, Fd> descriptors;
     struct Gzip { gzFile stream; int fd; };
     std::map<Word, Gzip> gzip;
@@ -189,6 +191,25 @@ struct GuestFiles::State {
     }
 
     int locate(const std::filesystem::path& path, Location& loc) {
+        constexpr const char* kiwi_roots[] = {
+            "/sdcard/Android/data/net.kiwi.launcher/files",
+            "/storage/emulated/0/Android/data/net.kiwi.launcher/files",
+            "/data/user/0/net.kiwi.launcher/files",
+            "/data/data/net.kiwi.launcher/files",
+        };
+        for (const auto* prefix : kiwi_roots) {
+            const auto stripped = strip_prefix(path, prefix);
+            if (!stripped) continue;
+            if (!split(*stripped, loc.parts) || loc.parts.size()<2 || loc.parts[0]!="mods")
+                return EACCES;
+            const auto mod = std::find_if(mods.begin(),mods.end(),
+                [&](const auto& mount){return mount.id==loc.parts[1];});
+            if (mod==mods.end()) return EACCES;
+            loc.mod=static_cast<int>(mod-mods.begin());
+            loc.parts.erase(loc.parts.begin(),loc.parts.begin()+2);
+            loc.resource=loc.parts.empty() || (loc.parts[0]!="data" && loc.parts[0]!="saves");
+            return 0;
+        }
         if (!path.is_absolute()) {
             loc.resource = false;
             if (!split(path, loc.parts)) return EACCES;
@@ -214,7 +235,9 @@ struct GuestFiles::State {
     }
 
     int parent_at(const Location& loc, Leaf& leaf) {
-        const auto root = loc.overlay >= 0 ? overlays[static_cast<size_t>(loc.overlay)].root.get() :
+        const auto root = loc.mod>=0 ? (loc.resource ? mods[static_cast<size_t>(loc.mod)].package.get() :
+                                                       mods[static_cast<size_t>(loc.mod)].writable.get()) :
+                          loc.overlay >= 0 ? overlays[static_cast<size_t>(loc.overlay)].root.get() :
                           loc.resource ? resource_fd.get() : loc.shared ? shared_fd.get() : state_fd.get();
         if (root < 0) return ENOENT;
         Fd fd(::fcntl(root, F_DUPFD_CLOEXEC, 0));
@@ -230,7 +253,7 @@ struct GuestFiles::State {
     }
 
     int parent(const Location& loc, Leaf& leaf) {
-        if (loc.resource && loc.overlay<0 && !loc.parts.empty()) {
+        if (loc.mod<0 && loc.resource && loc.overlay<0 && !loc.parts.empty()) {
             for (size_t i=0;i<overlays.size();++i) {
                 if (!overlays[i].merge_resources) continue;
                 Location layered=loc;
@@ -262,7 +285,7 @@ struct GuestFiles::State {
             if (::fstat(inode.get(), &st) < 0) return errno;
             if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return EACCES;
             if (S_ISREG(st.st_mode) && st.st_nlink != 1 &&
-                (loc.shared || (flags & (O_ACCMODE | O_TRUNC | O_APPEND)))) return EACCES;
+                (loc.shared || loc.mod>=0 || (flags & (O_ACCMODE | O_TRUNC | O_APPEND)))) return EACCES;
             const auto pinned = "/proc/self/fd/" + std::to_string(inode.get());
             fd = Fd(::open(pinned.c_str(), flags & ~(O_NOFOLLOW | O_CREAT | O_EXCL)));
         } else {
@@ -607,7 +630,7 @@ struct GuestFiles::State {
         if (name=="access" || name=="chmod") {
             if (name=="access" && (b & ~Word{R_OK|W_OK|X_OK})) return fail(EINVAL);
             if (loc.resource && (name=="chmod" || (b&W_OK))) return fail(EROFS);
-            if (name=="chmod" && loc.parts.empty()) return fail(EBUSY);
+            if (name=="chmod" && (loc.parts.empty() || (loc.mod>=0 && loc.parts.size()==1))) return fail(EBUSY);
             Fd inode(::openat(leaf.parent.get(),leaf.name.c_str(),O_PATH|O_NOFOLLOW|O_CLOEXEC));
             if (!inode) return fail(errno);
             struct stat st{};
@@ -622,7 +645,7 @@ struct GuestFiles::State {
         }
         if (name == "rename" || name == "remove") {
             if (loc.resource) return fail(EROFS);
-            if (loc.parts.empty() || (shared_fd && !loc.shared && loc.parts.size() == 1 && loc.parts[0] == "files")) return fail(EBUSY);
+            if (loc.parts.empty() || (loc.mod>=0 && loc.parts.size()==1) || (shared_fd && !loc.shared && loc.parts.size() == 1 && loc.parts[0] == "files")) return fail(EBUSY);
             struct stat source{};
             if (::fstatat(leaf.parent.get(), leaf.name.c_str(), &source, AT_SYMLINK_NOFOLLOW) < 0)
                 return fail(errno);
@@ -638,7 +661,8 @@ struct GuestFiles::State {
             Location dest{};
             if (const int e = locate(destination, dest)) return fail(e);
             if (dest.resource) return fail(EROFS);
-            if (dest.parts.empty() || (shared_fd && !dest.shared && dest.parts.size() == 1 && dest.parts[0] == "files")) return fail(EBUSY);
+            if (dest.parts.empty() || (dest.mod>=0 && dest.parts.size()==1) || (shared_fd && !dest.shared && dest.parts.size() == 1 && dest.parts[0] == "files")) return fail(EBUSY);
+            if (loc.mod != dest.mod || (loc.mod>=0 && loc.parts.front()!=dest.parts.front())) return fail(EXDEV);
             if (loc.shared != dest.shared) {
                 // Stock SaveByteBufferToFile stages save/options files in
                 // private cache, then renames the identical basename into
@@ -689,6 +713,43 @@ std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
     return Guest::Import([s = state_, name = std::string(name)](Guest& g) { return s->execute(name, g); });
 }
 
+bool GuestFiles::mount_kiwi_mod(std::string_view id, const std::filesystem::path& package,
+                                 const std::filesystem::path& writable) {
+    if (id.empty() || id.size()>128 || id=="." || id==".." || state_->mods.size()>=max_kiwi_mods ||
+        id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+            !=std::string_view::npos) return false;
+    const auto overlap=[](const auto& a,const auto& b) {
+        return strip_prefix(a,b) || strip_prefix(b,a);
+    };
+    auto pp=pinned_path(package), wp=pinned_path(writable);
+    const auto distinct=[&](const auto& root) {
+        if (root.empty() || overlap(root,state_->state_path) || overlap(root,state_->resource_path) ||
+            overlap(root,state_->shared_path)) return false;
+
+        for (const auto& m : state_->mods)
+            if (m.id==id || overlap(root,m.package_path) || overlap(root,m.writable_path)) return false;
+        return true;
+    };
+    if (!distinct(pp) || !distinct(wp) || overlap(pp,wp)) return false;
+    for (const auto& o : state_->overlays) if (overlap(wp,o.path)) return false;
+    auto pin=[](const auto& input,const auto& canonical) {
+        std::error_code ec;
+        const auto p=std::filesystem::absolute(input,ec).lexically_normal();
+        if (ec || p!=canonical) return Fd{};
+        Fd root(::open("/",dir_flags));
+        for (const auto& part : p.relative_path()) {
+            if (!root) break;
+            Fd next(::openat(root.get(),part.c_str(),dir_flags));
+            root=std::move(next);
+        }
+        return root;
+    };
+    auto pr=pin(package,pp), wr=pin(writable,wp);
+    if (!pr || !wr) return false;
+    state_->mods.push_back({std::string(id),std::move(pp),std::move(wp),std::move(pr),std::move(wr)});
+    return true;
+}
+
 bool GuestFiles::use_shared_documents(const std::filesystem::path& path) {
     const auto pinned = pinned_path(path);
     std::error_code ec;
@@ -699,6 +760,7 @@ bool GuestFiles::use_shared_documents(const std::filesystem::path& path) {
     if (ec || pinned.empty() || absolute != pinned || overlaps(state_->state_path) ||
         overlaps(state_->resource_path)) return false;
     for (const auto& overlay : state_->overlays) if (overlaps(overlay.path)) return false;
+    for (const auto& m : state_->mods) if (overlaps(m.package_path) || overlaps(m.writable_path)) return false;
     if (state_->shared_fd) return pinned == state_->shared_path;
     Fd root(::open("/", dir_flags));
     if (!root) return false;
@@ -718,6 +780,8 @@ bool GuestFiles::allow_asset_overlay(const std::filesystem::path& path, std::siz
         strip_prefix(state_->state_path, pinned) ||
         strip_prefix(pinned, state_->shared_path) ||
         (!state_->shared_path.empty() && strip_prefix(state_->shared_path, pinned))) return false;
+    for (const auto& m : state_->mods)
+        if (strip_prefix(pinned,m.writable_path) || strip_prefix(m.writable_path,pinned)) return false;
     if (pinned == state_->resource_path) return bool(state_->resource_fd);
     for (auto& overlay : state_->overlays) {
         if (pinned == overlay.path) {

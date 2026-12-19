@@ -139,6 +139,8 @@ public:
     }
 
     std::vector<std::filesystem::path> instance_asset_roots;
+    struct KiwiMount { std::string id;std::filesystem::path package,writable; };
+    std::vector<KiwiMount> instance_kiwi_mounts;
     bool prepare_android(const std::filesystem::path& assets, const std::filesystem::path& state, bool visible) {
         constexpr Word env = jni_base, jni_table = jni_base + 0x20;
         constexpr Word vm = jni_base + 8, vm_table = jni_base + 0x800;
@@ -172,6 +174,9 @@ public:
         for (const auto& root : overlays.instance_roots)
             if (!files->allow_asset_overlay(root/"resources",swordfare::android::AssetOverlays::max_instance_roots,true))
                 throw std::runtime_error("Invalid Waygate instance asset overlay root");
+        for (const auto& mount:instance_kiwi_mounts)
+            if (!files->mount_kiwi_mod(mount.id,mount.package,mount.writable))
+                throw std::runtime_error("Cannot mount selected Kiwi package: "+mount.id);
         android->set_asset_fd_opener([this](const auto& path) { return files->open_asset_fd(path); });
         std::string graphics_error;
         using DisplayMode = swordfare::Gles1Context::DisplayMode;
@@ -1721,6 +1726,7 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
     }
     std::cout << "kiwi_guest_modules=" << plans.size()
               << " kiwi_guest_lifecycle_callbacks=" << callbacks << '\n';
+    std::cout << "kiwi_guest_live_hooks=" << runtime.gameplay_hooks.installed() << '\n';
     return true;
 }
 
@@ -1874,12 +1880,17 @@ int main(int argc, char** argv) {
         if (argc != 1 && !instance && (argc != 4 || (mode != "--through-jni" && !draw && !abi)))
             throw std::runtime_error("expected a Swordfare launch mode with ASSETS STATE [--instance-mods PLAN_DIRECTORY ROOT...]");
         const bool through_jni = argc == 4 || instance;
-        std::filesystem::path instance_plans;
+        std::filesystem::path instance_plans,kiwi_writable_parent;
+        const bool kiwi_mounts=instance && argc>6 && std::string_view(argv[6])=="--kiwi-mounts";
+        const int first_mod=kiwi_mounts?8:6;
         if (instance) {
             if (!std::getenv("SWORDF_SHARED_DOCUMENTS") || !std::getenv("SWORDF_SHARED_RESOURCES") ||
                 std::getenv("SWORDF_DEV_PLUGIN_DIR") || std::getenv("SWORDF_DEV_PLUGIN_PLAN") ||
                 std::getenv("SWORDF_DEV_GLOBAL_ASSETS") || std::getenv("SWORDF_DEV_SELECTED_ASSETS") ||
-                static_cast<std::size_t>(argc-6)>swordfare::android::AssetOverlays::max_instance_roots)
+                argc<first_mod || (kiwi_mounts && argc==first_mod) ||
+                static_cast<std::size_t>(argc-first_mod)>(kiwi_mounts
+                    ? swordfare::platform::GuestFiles::max_kiwi_mods
+                    : swordfare::android::AssetOverlays::max_instance_roots))
                 throw std::runtime_error("Invalid Waygate instance mod configuration");
             instance_plans=std::filesystem::canonical(argv[5]);
             const auto state=std::filesystem::canonical(argv[3]);
@@ -1887,6 +1898,14 @@ int main(int argc, char** argv) {
                 instance_plans.filename().string().compare(0,15,".instance-mods-") != 0 ||
                 !std::filesystem::is_directory(instance_plans))
                 throw std::runtime_error("Invalid Waygate instance mod plan directory");
+            if (kiwi_mounts) {
+                const auto expected=state.parent_path()/"kiwi-data";
+                kiwi_writable_parent=std::filesystem::canonical(argv[7]);
+                if (kiwi_writable_parent!=expected ||
+                    std::filesystem::absolute(argv[7]).lexically_normal()!=expected ||
+                    !std::filesystem::is_directory(kiwi_writable_parent))
+                    throw std::runtime_error("Invalid Waygate Kiwi instance data directory");
+            }
         }
         auto image = swordfare::loader::read_plan(std::cin);
         const bool rcsp = std::getenv("SWORDF_RCSP_EVENTS") != nullptr;
@@ -1898,8 +1917,21 @@ int main(int argc, char** argv) {
         }
         if (abi) return run_abi_smoke(std::move(image),argv[2],argv[3]);
         Probe runtime;
-        if (instance)
-            for(int i=6;i<argc;++i) runtime.instance_asset_roots.emplace_back(argv[i]);
+        if (instance) {
+            for (int i=first_mod;i<argc;++i) {
+                if (!kiwi_mounts) {
+                    runtime.instance_asset_roots.emplace_back(argv[i]);
+                    continue;
+                }
+                const auto package=std::filesystem::canonical(argv[i]);
+                const auto id=package.filename().string();
+                if (std::filesystem::absolute(argv[i]).lexically_normal()!=package ||
+                    !std::filesystem::is_directory(package))
+                    throw std::runtime_error("Invalid selected Kiwi mod package path");
+                runtime.instance_asset_roots.push_back(package);
+                runtime.instance_kiwi_mounts.push_back({id,package,kiwi_writable_parent/id});
+            }
+        }
         if (!prepare_and_initialize(image,runtime,through_jni,through_jni?argv[2]:"",
                                     through_jni?argv[3]:"",play)) return 1;
         if (through_jni) {

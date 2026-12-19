@@ -19,11 +19,63 @@ bool check(bool pass, const char* label) {
     if (!pass) std::fprintf(stderr, "GuestMachine failed: %s\n", label);
     return pass;
 }
+
+bool detour_capacity(bool accelerated) {
+    static_assert(GuestMachine::max_guest_detours >= 1024);
+    GuestMachine guest(accelerated);
+    constexpr auto max = GuestMachine::max_guest_detours;
+    std::array<std::uint32_t, (max + 2) * 2> entries{};
+    auto address = [](std::size_t i) { return code + i * 8; };
+    for (std::size_t i = 0; i < max + 2; ++i) {
+        entries[2*i] = 0xd2800000u | (static_cast<std::uint32_t>(i) << 5); // mov x0, #i
+        entries[2*i+1] = 0xd65f03c0; // ret
+    }
+    if (!check(guest.map_region(code, sizeof(entries), {true,false,true},
+                                reinterpret_cast<const std::uint8_t*>(entries.data()), sizeof(entries)) &&
+               guest.map_region(stack,4096,{true,true,false}) && guest.configure_thread(stack+4096),
+               "detour capacity test mappings")) return false;
+    auto result = [&](GuestMachine::Address pc, std::size_t expected) {
+        const auto run = guest.call(pc);
+        return run.status == CallStatus::returned && run.value == expected;
+    };
+    if (!check(result(address(0),0) &&
+               !guest.install_guest_detour(address(0)+1,address(1)) &&
+               !guest.install_guest_detour(address(0),stack) &&
+               !guest.install_guest_detour(address(0),address(0)),
+               "detour capacity rejects invalid entries before allocating")) return false;
+
+    std::array<GuestMachine::Address,max> old{};
+    for (std::size_t i = 0; i < max; ++i) {
+        auto token = guest.install_guest_detour(address(0),address(i+1));
+        if (!check(token && (!i || *token > old[i-1]), "detour capacity allocates distinct tokens"))
+            return false;
+        old[i] = *token;
+        if (i == 0 && !check(!guest.install_guest_detour(address(0),address(1)),
+                              "detour capacity duplicate rejected without using slot")) return false;
+    }
+    const auto final_pristine = guest.pristine_guest_entry(old[max-1]);
+    if (!check(final_pristine && *final_pristine > old[max-1] &&
+               !guest.bind_import(*final_pristine, [](auto&){ return true; }) &&
+               !guest.bind_import(old[max-1], [](auto&){ return true; }),
+               "original and pristine tokens cannot be bound as imports")) return false;
+    if (!check(result(address(0),max) && result(old[max-1],max-1) &&
+               result(old[129],129) && result(*final_pristine,0),
+               "long detour chain preserves previous and pristine entry semantics")) return false;
+    if (!check(guest.set_guest_detour_enabled(old[max-2],false) &&
+               result(old[max-1],max-2) &&
+               guest.remove_guest_detour(old[max-1]) &&
+               result(address(0),max-2) && result(old[max-1],max-2),
+               "disabled entries skipped and deleted continuation retains behavior")) return false;
+    return check(!guest.install_guest_detour(address(0),address(max+1)) &&
+                 !guest.set_guest_detour_enabled(old[max-1],true),
+                 "lifetime exhaustion does not recycle a deleted continuation token");
+}
 }
 
 int main(int argc, char** argv) {
     const bool accelerated = argc == 2 && std::string_view(argv[1]) == "--rw-page-table";
     if (argc > 1 && !accelerated) return 2;
+    if (!detour_capacity(accelerated)) return 1;
     GuestMachine guest(accelerated);
     const std::array<std::uint32_t, 37> words{
         0xaa1e03f3, // mov x19, x30

@@ -21,6 +21,11 @@ public:
     // Instance resources may also shadow stock logical paths, read-only.
     // Writable guest state must not overlap either kind of overlay.
     // Opt-in, once before startup: map only guest files/Documents into a separately pinned folder.
+    // Exact selected Kiwi ID. Package is read-only; writable data/saves have a
+    // separate, existing instance directory. Both roots must be disjoint.
+    static constexpr std::size_t max_kiwi_mods=128;
+    bool mount_kiwi_mod(std::string_view id, const std::filesystem::path& package,
+                        const std::filesystem::path& writable);
     bool use_shared_documents(const std::filesystem::path&);
     bool allow_asset_overlay(const std::filesystem::path&, std::size_t limit = 2, bool merge_resources = false);
     std::optional<int> open_asset_fd(const std::filesystem::path&);

@@ -50,12 +50,34 @@ loaded the disposable Cairnwood Village save, sent eight touch events and
 rendered 560 frames through shutdown. It used the existing instance asset
 roots; the runner recorded 15 reads served by a mod overlay.
 
-**Remaining gap:** RLSwordigo's hardcoded Kiwi private mod path is not
-mapped to Waygate's instance mod files. The mod starts with inventory
-defaults, cannot open `armory.toml` through that path, and cannot persist its
-`.rd` inventory there. Feedback submission was not exercised. Do not read
-this as complete Kiwi feature or save compatibility; native Windows was
-not tested. No user save or installed mod was modified.
+## Verified hook coverage and Kiwi files
+
+The unchanged Kiwi ARM64 ELF registers 137 installers: 112 named
+`GlossHookByName` requests and 25 symbol lookups. The old runner tracked 64
+hooks; the new runner and the mod both reported **112 installed**. The guest
+CPU and hook dispatcher share one 1,024-install session budget. Original
+continuation tokens remain valid until the guest ends and are never
+recycled. Eligibility comes from typed executable entries in the verified
+stock ELF, regardless of whether the symbol is C++ mangled or a stock JNI
+export. Replacements, callbacks, memory and original tokens stay inside the
+guest. A repeatable ARM64 fixture exercises 160 registrations, chained
+original calls, stock JNI entries, callback storage beyond 128 records,
+enable/disable/delete and clean shutdown.
+
+Waygate mounts only selected Kiwi package IDs. Package files are read-only;
+`data/` and `saves/` resolve to instance-owned `kiwi-data/<mod-id>/`, separate
+from stock game saves and the installed package. Existing Android paths
+are understood without modifying the mod. There is no broad host filesystem
+mapping or migration of existing mods' data from other backends.
+
+On Fedora, the unchanged module displayed its profile carousel, loaded
+Cairnwood Village, opened the modded world map, Armory and Inventory, and
+shut down. It loaded seven weapons and three armor definitions from its
+existing `armory.toml`; after restarting the disposable profile it read the
+previously written `.rd`. Tests used an empty inventory, not a full
+equip/use progression. Android feedback requires an Activity and DEX
+class loader and was not exercised. Native Windows, arbitrary hook APIs,
+and full Kiwi Java behavior are not qualified.
 
 ## Desktop text input
 

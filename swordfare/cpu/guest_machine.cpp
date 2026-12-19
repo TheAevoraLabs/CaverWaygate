@@ -26,8 +26,11 @@ constexpr std::uint64_t guest_limit = 1ull << 48;
 constexpr VAddr callback_return = GuestMachine::return_address + 4;
 constexpr VAddr reserved_end = GuestMachine::import_end;
 constexpr VAddr detour_begin = GuestMachine::import_begin + 0x8000;
-constexpr VAddr pristine_begin = detour_begin + 64 * 4;
-constexpr VAddr detour_end = pristine_begin + 64 * 4;
+constexpr VAddr pristine_begin = detour_begin + GuestMachine::max_guest_detours * 4;
+constexpr VAddr detour_end = pristine_begin + GuestMachine::max_guest_detours * 4;
+static_assert(GuestMachine::import_begin <= detour_begin && detour_begin < pristine_begin &&
+              pristine_begin < detour_end && detour_end <= GuestMachine::import_end,
+              "guest detour tokens must occupy distinct slots inside the import arena");
 constexpr std::size_t import_trace_capacity = 24;
 constexpr std::size_t pc_sample_capacity = 512;
 constexpr std::size_t page_bits = 12;
@@ -526,7 +529,7 @@ bool GuestMachine::bind_import(Address address, Import fn) {
 std::optional<GuestMachine::Address> GuestMachine::install_guest_detour(Address target, Address replacement) {
     auto& m=*impl_;
     if ((m.running && !m.dispatching) || target%4 || replacement%4 || target==replacement ||
-        m.original_entries.size()>=(pristine_begin-detour_begin)/4 ||
+        m.original_entries.size()>=max_guest_detours ||
         !m.allowed(target,4,Access::execute) || !m.allowed(replacement,4,Access::execute))
         return {};
     auto& chain=m.detours[target];
