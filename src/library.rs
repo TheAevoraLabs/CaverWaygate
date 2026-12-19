@@ -260,8 +260,39 @@ fn validate_mod(
 ) -> Result<()> {
     let m = checked_mod_manifest(dir, ids)?;
     if let Some(relative) = m.entry.native {
-        let path = dir.join(relative).canonicalize()?;
-        if !path.starts_with(dir.canonicalize()?) {
+        let root = dir.canonicalize()?;
+        let relative = Path::new(&relative);
+        if !relative.components().any(|part| matches!(part, std::path::Component::Normal(_)))
+            || relative.components().any(|part| matches!(part,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir |
+                std::path::Component::ParentDir))
+        {
+            return Err("Native entry outside mod directory".into());
+        }
+        let requested = root.join(relative);
+        let path = match requested.canonicalize() {
+            Ok(path) => path,
+            Err(error) if engine_validates_native && error.kind() == io::ErrorKind::NotFound => {
+                // The newer engine owns missing-vs-foreign classification and
+                // the user decision. Still reject a dangling/escaping symlink
+                // in the path before delegating to it.
+                for ancestor in requested.ancestors() {
+                    match fs::symlink_metadata(ancestor) {
+                        Ok(_) => {
+                            if !ancestor.canonicalize()?.starts_with(&root) {
+                                return Err("Native entry outside mod directory".into());
+                            }
+                            break;
+                        }
+                        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                        Err(other) => return Err(other.into()),
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !path.starts_with(&root) {
             return Err("Native entry outside mod directory".into());
         }
         if engine_validates_native {
@@ -1183,6 +1214,28 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn missing_desktop_entries_reach_preflight_but_must_stay_inside_mod() -> Result<()> {
+        let root = env::temp_dir().join(format!("waygate-missing-native-{}", stamp()));
+        let _stage = Stage(root.clone());
+        let pkg = root.join("mod");
+        fs::create_dir_all(&pkg)?;
+        let write = |entry: &str| fs::write(pkg.join("mod.toml"), format!("[entry]\nnative='{entry}'\n"));
+        write("libsample.so")?;
+        assert!(validate_mod(&pkg, &mut Default::default(), true).is_ok());
+        assert!(validate_mod(&pkg, &mut Default::default(), false).is_err());
+        write("../absent.so")?;
+        assert!(validate_mod(&pkg, &mut Default::default(), true).is_err());
+        std::os::unix::fs::symlink(&root, pkg.join("escape"))?;
+        write("escape/missing.so")?;
+        assert!(validate_mod(&pkg, &mut Default::default(), true).is_err());
+        std::os::unix::fs::symlink(root.join("not-present"), pkg.join("broken"))?;
+        write("broken/missing.so")?;
+        assert!(validate_mod(&pkg, &mut Default::default(), true).is_err());
+        Ok(())
+    }
+
     #[test]
     fn classifies_only_old_native_cache_messages_as_launchable() {
         let mut p = Profile {
@@ -1224,7 +1277,7 @@ if [ "$1" = "--capabilities-json" ]; then
     exit 0
 fi
 case " $* " in
-    *" --rcsp-native-mod-preflight-v1 "*) ;;
+    *" --rcsp-native-mod-preflight-v1 "*" --mod-path "*"mods/fixture"*) ;;
     *) exit 2;;
 esac
 printf '%s\n' 'RCSP/1 hello' 'RCSP/1 native-mod-warning {"host":"Linux x86-64","mods":[{"id":"fixture","name":"Fixture","targets":["Android ARM64"],"continue":"skip-mod"}]}'
@@ -1242,11 +1295,18 @@ if [ -f hang ]; then exec sleep 30; fi
 "#,
         )?;
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        let pkg=root.join("profile-0/mods/fixture");
+        fs::create_dir_all(pkg.join("libraries/arm64-v8a"))?;
+        fs::write(pkg.join("mod.toml"),"[mod]\nid='fixture'\n[entry]\nnative='libfixture.so'\n")?;
+        let mut android=[0u8;20];
+        android[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        android[16..20].copy_from_slice(&[3,0,183,0]);
+        fs::write(pkg.join("libraries/arm64-v8a/libfixture.so"),android)?;
         let lib = Library {
             root: root.clone(),
             assets: root.join("assets"),
             engines: [exe, PathBuf::new()],
-            profiles: vec![Profile::default()],
+            profiles: vec![Profile { mods:vec![pkg], ..Profile::default() }],
             ..Default::default()
         };
         let marker = lib.dir().join("initialized");
@@ -1337,7 +1397,8 @@ if [ -f hang ]; then exec sleep 30; fi
         assert!(legacy_instance_mods(&profile,&root.0).is_ok());
         fs::write(path.join("mod.toml"), "[mod]\nid='another-package'\n[entry]\nnative='desktop.so'\n")?;
         assert!(legacy_instance_mods(&profile,&root.0).is_err());
-        assert!(validate_mod(&path,&mut std::collections::HashSet::new(),true).is_err());
+        assert!(validate_mod(&path,&mut std::collections::HashSet::new(),true).is_ok());
+        assert!(validate_mod(&path,&mut std::collections::HashSet::new(),false).is_err());
         Ok(())
     }
 
