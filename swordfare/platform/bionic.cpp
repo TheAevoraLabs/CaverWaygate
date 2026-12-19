@@ -6,6 +6,7 @@
 #include <limits>
 #include <iterator>
 #include <map>
+#include <set>
 #include <string>
 
 namespace swordfare::platform {
@@ -67,6 +68,34 @@ bool string_size(Machine& m, Word start, Word limit, Word& len) {
 struct Bionic::State {
     Word base, current, end;
     std::map<Word, Word> blocks, free_ranges;
+    // Addresses give logarithmic coalescing. The second index stores usable
+    // bytes after natural alignment so tiny padding holes are never scanned
+    // on an ordinary malloc. Explicit over-/under-alignment is infrequent.
+    std::set<std::pair<Word, Word>> natural_fit;
+    static constexpr Word natural_alignment = 16;
+    static Word usable(Word address, Word bytes) {
+        const Word gap=(Word{0}-address)&(natural_alignment-1);
+        return gap < bytes ? bytes-gap : 0;
+    }
+    void insert_free(Word address, Word bytes) {
+        free_ranges.emplace(address,bytes);
+        if (const Word size=usable(address,bytes)) natural_fit.emplace(size,address);
+    }
+    void erase_free(std::map<Word, Word>::iterator it) {
+        if (const Word size=usable(it->first,it->second)) natural_fit.erase({size,it->first});
+        free_ranges.erase(it);
+    }
+    Word take_free(std::map<Word, Word>::iterator it, Word bytes, Word alignment) {
+        const Word start=it->first, size=it->second;
+        const Word gap=(Word{0}-start)&(alignment-1);
+        if (gap>size || bytes>size-gap) return 0;
+        const Word aligned=start+gap;
+        erase_free(it);
+        if (gap) insert_free(start,gap);
+        if (size-gap>bytes) insert_free(aligned+bytes,size-gap-bytes);
+        blocks.emplace(aligned,bytes);
+        return aligned;
+    }
 
     State(Word address, std::size_t length)
         : base(address), current(address), end(address) {
@@ -80,22 +109,20 @@ struct Bionic::State {
     Word allocate(Word bytes, Word alignment = 16) {
         if (!initialized() || !power_of_two(alignment)) return 0;
         bytes = std::max<Word>(1, bytes);
-        for (auto it = free_ranges.begin(); it != free_ranges.end(); ++it) {
-            const Word start = it->first, size = it->second;
-            if (start > kMax - (alignment - 1)) continue;
-            const Word aligned = (start + alignment - 1) & ~(alignment - 1);
-            const Word gap = aligned - start;
-            if (gap > size || bytes > size - gap) continue;
-            free_ranges.erase(it);
-            if (gap) free_ranges.emplace(start, gap);
-            if (size - gap > bytes) free_ranges.emplace(aligned + bytes, size - gap - bytes);
-            blocks.emplace(aligned, bytes);
-            return aligned;
+        if (alignment==natural_alignment) {
+            const auto fit=natural_fit.lower_bound({bytes,0});
+            if (fit!=natural_fit.end()) return take_free(free_ranges.find(fit->second),bytes,alignment);
+        } else {
+            // These calls are exceptional; retain exact POSIX alignment
+            // semantics without introducing a size-index per alignment.
+            for (auto it=free_ranges.begin(); it!=free_ranges.end(); ++it) {
+                if (const Word address=take_free(it,bytes,alignment)) return address;
+            }
         }
         if (current > kMax - (alignment - 1)) return 0;
         const Word next = (current + alignment - 1) & ~(alignment - 1);
         if (next > end || bytes > end - next) return 0;
-        if (next != current) free_ranges.emplace(current, next - current);
+        if (next != current) insert_free(current, next - current);
         current = next + bytes;
         blocks.emplace(next, bytes);
         return next;
@@ -112,14 +139,16 @@ struct Bionic::State {
             if (prev->first + prev->second == start) {
                 start = prev->first;
                 bytes += prev->second;
-                free_ranges.erase(prev);
+                erase_free(prev);
             }
         }
         if (next != free_ranges.end() && start + bytes == next->first) {
             bytes += next->second;
-            free_ranges.erase(next);
+            erase_free(next);
         }
-        free_ranges.emplace(start, bytes);
+        // Reclaim the free suffix together with the never-allocated tail.
+        if (start+bytes==current) current=start;
+        else insert_free(start, bytes);
         blocks.erase(block);
         return true;
     }

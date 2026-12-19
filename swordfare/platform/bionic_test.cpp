@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 int main() {
     using namespace swordfare;
@@ -72,5 +73,26 @@ int main() {
     assert((error == std::array<std::uint8_t, 4>{12,0,0,0}));
     assert(!bionic.bind("stdin", cpu::GuestMachine::import_end - 4));
     assert(try_call("memset", arena - 16, 0, 4).status == cpu::CallStatus::import_failed);
-    std::cout << "Bionic ownership, guest memory, string and fortify tests passed\n";
+    call("free", aligned);
+    call("free", again);
+    // Narrow odd-sized holes leave misaligned padding; alternating live
+    // neighbors prevent coalescing until we deliberately release them.
+    std::vector<Word> narrow, anchors;
+    for (unsigned i=0;i<64;++i) {
+        narrow.push_back(call("malloc",3));
+        anchors.push_back(call("malloc",17));
+        assert(narrow.back() && anchors.back());
+    }
+    for (const auto address:narrow) call("free",address);
+    const Word large=call("malloc",512);
+    assert(large && !(large&15));
+    call("free",large);
+    for (const auto address:anchors) call("free",address);
+    const Word full=call("malloc",bytes-16);
+    assert(full==arena+16);
+    assert(call("malloc",1)==0);
+    call("free",full);
+    const Word zero=call("calloc",32,1);
+    assert(zero==arena+16 && call("strlen",zero)==0);
+    std::cout << "Bionic ownership, fragmentation, alignment and fortify tests passed\n";
 }
