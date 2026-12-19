@@ -10,6 +10,15 @@ public:
     // A dedicated main-thread host context. This does not create guest EGL handles.
     static std::unique_ptr<Gles1Context> Create(int width, int height, bool visible,
                                                std::string& error);
+    enum class DisplayMode { Auto, WindowedNative, WindowedPreset, Fullscreen };
+    // Hints are logical dimensions. Fullscreen is desktop/borderless, not exclusive.
+    static std::unique_ptr<Gles1Context> Create(DisplayMode mode, int width, int height,
+                                               bool visible, std::string& error, unsigned samples = 0);
+    // Actual default-framebuffer GL_SAMPLES at creation, including fallback.
+    int Samples() const { return samples_; }
+    bool SetFullscreen(bool enabled, std::string& error);
+    bool IsFullscreen() const;
+    bool SetDisplayMode(DisplayMode mode, int width, int height, std::string& error);
     ~Gles1Context();
     Gles1Context(const Gles1Context&) = delete;
     Gles1Context& operator=(const Gles1Context&) = delete;
@@ -23,8 +32,11 @@ public:
     const std::string& Renderer() const { return renderer_; }
 private:
     Gles1Context() = default;
+    static std::unique_ptr<Gles1Context> CreateImpl(int width, int height, bool visible,
+                                                   const DisplayMode* mode, std::string& error, unsigned samples);
     SDL_Window* window_ = nullptr;
     SDL_GLContext context_ = nullptr;
+    int samples_ = 0;
     bool initialized_ = false;
     mutable std::map<std::string, SDL_FunctionPointer, std::less<>> procs_;
     std::string version_, renderer_;

@@ -139,13 +139,41 @@ public:
                 throw std::runtime_error("Invalid Kiwi asset overlay root");
         android->set_asset_fd_opener([this](const auto& path) { return files->open_asset_fd(path); });
         std::string graphics_error;
+        using DisplayMode = swordfare::Gles1Context::DisplayMode;
         int width=960,height=540;
+        auto display_mode=DisplayMode::Auto;
         if (const auto size=std::getenv("SWORDF_WINDOW_SIZE")) {
-            if (std::strcmp(size,"640x360")==0) {width=640;height=360;}
-            else if (std::strcmp(size,"1280x720")==0) {width=1280;height=720;}
-            else if (std::strcmp(size,"960x540")!=0) throw std::runtime_error("Invalid Swordfare window-size preset");
+            if (std::strcmp(size,"auto")!=0) {
+                display_mode=DisplayMode::WindowedPreset;
+                if (std::strcmp(size,"640x360")==0) {width=640;height=360;}
+                else if (std::strcmp(size,"1280x720")==0) {width=1280;height=720;}
+                else if (std::strcmp(size,"960x540")!=0) throw std::runtime_error("Invalid Legacy window size");
+                display_resolution = width==640 ? "compact" : width==1280 ? "sharp" : "default";
+            }
         }
-        context = swordfare::Gles1Context::Create(width,height,visible,graphics_error);
+        if (const auto mode=std::getenv("SWORDF_WINDOW_MODE")) {
+            if (std::strcmp(mode,"fullscreen")==0) {
+                if (visible) display_mode=DisplayMode::Fullscreen;
+            } else if (std::strcmp(mode,"windowed")!=0) {
+                throw std::runtime_error("Invalid Legacy display mode");
+            }
+        }
+        if (visible && display_mode==DisplayMode::Auto) {
+            width=1920;height=1080; // fit 16:9 within the selected usable display
+        }
+        unsigned samples=0;
+        if (const auto value=std::getenv("SWORDF_EDGE_SAMPLES")) {
+            if (std::strcmp(value,"4")==0) samples=4;
+            else if (std::strcmp(value,"0")!=0) throw std::runtime_error("Invalid Legacy edge sample request");
+        }
+        context = swordfare::Gles1Context::Create(display_mode,width,height,visible,graphics_error,samples);
+        if (context) {
+            int px=0,py=0;
+            context->DrawableSize(px,py);
+            std::cout<<"legacy_renderer="<<context->Version()<<" device="<<context->Renderer()
+                     <<" drawable="<<px<<'x'<<py<<" fullscreen="<<context->IsFullscreen()
+                     <<" samples="<<context->Samples()<<std::endl;
+        }
         if (!context) throw std::runtime_error("SDL3/GLES context: " + graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
         if (!graphics->Initialize(guest)) return false;
@@ -800,9 +828,10 @@ public:
         return true;
     }
 
-    bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y, Word id = 1) {
-        int width = 0, height = 0;
-        if (!context->DrawableSize(width,height)) return false;
+    bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y,
+                    Word id = 1,int height_override = 0) {
+        int width = 0, height = height_override;
+        if (!height && !context->DrawableSize(width,height)) return false;
         y = static_cast<float>(height) - y;
         previous_y = static_cast<float>(height) - previous_y;
         auto bits = [](auto value) {
@@ -818,7 +847,7 @@ public:
 
     bool input_and_draw_loop(Word base) {
         const auto window = context->WindowId();
-        bool quit = false, down = false;
+        bool quit = false, down = false, minimized = false;
         struct KeyTouch { SDL_Keycode primary, alternate; float x, y; bool first=false, second=false; };
         // Stock HUD defaults; pointer/touch remains usable with relocated
         // Android controls. Separate touch IDs permit moving while jumping.
@@ -827,18 +856,74 @@ public:
             {SDLK_RIGHT,SDLK_D,0.235f,0.90f},
             {SDLK_SPACE,SDLK_UP,0.904f,0.867f},
         }};
+        int last_width=0,last_height=0;
+        if (!context->DrawableSize(last_width,last_height)) return false;
         auto key_touch=[&](std::size_t index,Word action) {
-            int width=0,height=0;
-            if (!context->DrawableSize(width,height)) return false;
+            int width=last_width,height=last_height;
+            // Cancellation uses the last presented viewport even if SDL
+            // already resized/minimized the surface that received the press.
+            if (action!=3 && !context->DrawableSize(width,height)) return false;
             const float x=width*keyboard[index].x,y=height*keyboard[index].y;
-            return send_touch(base,action,x,y,x,y,index+2);
+            return send_touch(base,action,x,y,x,y,index+2,height);
         };
         float last_x = 0, last_y = 0;
         auto last = SDL_GetTicksNS();
+        const auto cancel_input=[&]() {
+            if (down && !send_touch(base,3,last_x,last_y,last_x,last_y,1,last_height)) return false;
+            down=false;
+            for (std::size_t i=0;i<keyboard.size();++i) {
+                if ((keyboard[i].first || keyboard[i].second) && !key_touch(i,3)) return false;
+                keyboard[i].first=keyboard[i].second=false;
+            }
+            return true;
+        };
         const char* stop_file=std::getenv("SWORDF_SESSION_STOP_FILE");
+        const char* display_control=std::getenv("SWORDF_DISPLAY_CONTROL");
+        const auto apply_display_command=[&]() {
+            if (!display_control) return;
+            const std::filesystem::path incoming(display_control);
+            auto claimed=incoming;
+            claimed.replace_extension("display-active");
+            std::error_code ec;
+            std::filesystem::rename(incoming,claimed,ec);
+            if (ec) return; // No new command, or the session is closing.
+            std::array<char,65> buffer{};
+            std::ifstream in(claimed,std::ios::binary);
+            in.read(buffer.data(),buffer.size()-1);
+            const auto count=in.gcount();
+            in.close();
+            std::filesystem::remove(claimed,ec);
+            if (count<=0 || count>=static_cast<std::streamsize>(buffer.size()-1)) return;
+            const std::string_view cmd(buffer.data(),static_cast<std::size_t>(count));
+            const auto space=cmd.find(' ');
+            if (cmd.back()!='\n' || space==std::string_view::npos || space>=cmd.size()-1) return;
+            const auto mode=cmd.substr(0,space), size=cmd.substr(space+1,cmd.size()-space-2);
+            if (mode!="windowed" && mode!="fullscreen") return;
+            using Mode=swordfare::Gles1Context::DisplayMode;
+            auto display=Mode::WindowedPreset;
+            int width=960,height=540;
+            const char* name="default";
+            if (size=="640x360") { width=640;height=360;name="compact"; }
+            else if (size=="1280x720") { width=1280;height=720;name="sharp"; }
+            else if (size=="auto") { display=Mode::Auto;width=1920;height=1080;name="auto"; }
+            else if (size!="960x540") return;
+            if (mode=="fullscreen") display=Mode::Fullscreen;
+            std::string error;
+            if (!cancel_input() || !context->SetDisplayMode(display,width,height,error)) {
+                std::cerr<<"Legacy display settings: "<<error<<'\n';
+                std::cout<<"RCSP/1 display-error"<<std::endl;
+                return;
+            }
+            display_resolution=name;
+            int w=0,h=0;
+            context->DrawableSize(w,h);
+            std::cout<<"legacy_display_applied fullscreen="<<context->IsFullscreen()
+                     <<" drawable="<<w<<'x'<<h<<" preset="<<display_resolution<<std::endl;
+        };
         while (!quit) {
             std::error_code stop_error;
             if (stop_file && std::filesystem::exists(stop_file,stop_error)) break;
+            if (!minimized) apply_display_command();
             SDL_Event event{};
             while (SDL_PollEvent(&event)) {
                 if (event.type == SDL_EVENT_QUIT ||
@@ -846,18 +931,35 @@ public:
                     quit = true;
                     break;
                 }
-                if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && event.window.windowID == window) {
-                    if (event.window.data1 > 0 && event.window.data2 > 0 && !resize(base)) return false;
+                if (event.type == SDL_EVENT_WINDOW_MINIMIZED && event.window.windowID == window) {
+                    if (!cancel_input()) return false;
+                    minimized=true;
+                } else if ((event.type == SDL_EVENT_WINDOW_RESTORED ||
+                            event.type == SDL_EVENT_WINDOW_MAXIMIZED) && event.window.windowID == window) {
+                    minimized=false;
                 } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == window) {
-                    if (down && !send_touch(base,3,last_x,last_y,last_x,last_y)) return false;
-                    down = false;
-                    for (std::size_t i=0;i<keyboard.size();++i) {
-                        if ((keyboard[i].first || keyboard[i].second) && !key_touch(i,3)) return false;
-                        keyboard[i].first=keyboard[i].second=false;
-                    }
+                    if (!minimized && !cancel_input()) return false;
                 } else if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
-                           event.key.windowID == window && !event.key.repeat) {
+                           event.key.windowID == window && !event.key.repeat && !minimized) {
                     const bool pressed=event.type==SDL_EVENT_KEY_DOWN;
+                    if (pressed && event.key.key==SDLK_F11) {
+                        if (!cancel_input()) return false;
+                        std::string error;
+                        if (!context->SetFullscreen(!context->IsFullscreen(),error))
+                            std::cerr<<"Legacy fullscreen: "<<error<<'\n';
+                        continue;
+                    }
+                    if (pressed && event.key.key==SDLK_F4 && display_control) {
+                        if (!cancel_input()) return false;
+                        int w=0,h=0;
+                        if (context->DrawableSize(w,h)) {
+                            std::cout<<"RCSP/1 display-settings {\"fullscreen\":"
+                                     <<(context->IsFullscreen() ? "true" : "false")
+                                     <<",\"resolution\":\""<<display_resolution
+                                     <<"\",\"pixelWidth\":"<<w<<",\"pixelHeight\":"<<h<<'}'<<std::endl;
+                        }
+                        continue;
+                    }
                     if (pressed && event.key.key==SDLK_ESCAPE &&
                         !call("Native.handleBackButtonPress",0,base+0x508df0,{jni_base,native_class}))
                         return false;
@@ -881,7 +983,7 @@ public:
                         down = pressed;
                         last_x = x; last_y = y;
                     }
-                } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == window && down) {
+                } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == window && down && !minimized) {
                     float x = event.motion.x, y = event.motion.y;
                     if (!context->ToDrawable(x,y) || !send_touch(base,4,x,y,last_x,last_y))
                         return false;
@@ -893,7 +995,17 @@ public:
             const auto now = SDL_GetTicksNS();
             const float elapsed = std::min(0.1f, static_cast<float>(now - last) / 1e9f);
             last = now;
-            if (!can_draw_frame(base,elapsed) || !context->Swap(error)) {
+            int pixel_w=0,pixel_h=0;
+            if (minimized || !context->DrawableSize(pixel_w,pixel_h)) {
+                SDL_Delay(16);
+                continue;
+            }
+            if (pixel_w!=last_width || pixel_h!=last_height) {
+                if (!cancel_input() || !resize(base)) return false;
+                last_width=pixel_w; last_height=pixel_h;
+            }
+            if (!can_draw_frame(base,elapsed)) return false;
+            if (!context->Swap(error)) {
                 if (!error.empty()) std::cerr << "display swap: " << error << '\n';
                 return false;
             }
@@ -950,6 +1062,7 @@ public:
     bool privacy_consent = false, explicit_consent = false;
     std::filesystem::path preference_file;
     std::string failure;
+    std::string display_resolution = "auto";
 };
 
 using swordfare::loader::Plan;

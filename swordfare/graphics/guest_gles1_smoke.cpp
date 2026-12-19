@@ -124,5 +124,34 @@ int main() {
     if(!guest.write(top,&bad,8) ||
        !checked(run("glTexImage2D",{GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE}).status
            ==CallStatus::import_failed,"reject unmapped ninth argument pointer")) return 10;
+    const auto invalidString=run("glGetString",{0xffff});
+    if(!checked(invalidString.status==CallStatus::returned && !invalidString.value &&
+                run("glGetError").value==GL_INVALID_ENUM && run("glGetError").value==GL_NO_ERROR,
+                "invalid string query sets and consumes GL_INVALID_ENUM")) return 11;
+
+    const std::array<GLfloat,4> half{{.5f,.5f,.5f,.5f}};
+    if(!guest.write(arena+360,half.data(),sizeof(half))) return 11;
+    fp={1.f,0.f,0.f,1.f};
+    if(!call("glColor4f") || !call("glVertexPointer",{2,GL_FLOAT,0,arena}) ||
+       !call("glClear",{GL_COLOR_BUFFER_BIT}) || !call("glActiveTexture",{GL_TEXTURE1}) ||
+       !call("glBindTexture",{GL_TEXTURE_2D,texture}) || !call("glEnable",{GL_TEXTURE_2D}) ||
+       !call("glTexParameteri",{GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST}) ||
+       !call("glTexParameteri",{GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST})) return 11;
+    const std::array<std::array<GLenum,2>,7> combine{{
+        {GL_TEXTURE_ENV_MODE,GL_COMBINE},
+        {GL_COMBINE_RGB,GL_MODULATE},
+        {GL_SRC0_RGB,GL_PREVIOUS}, {GL_SRC1_RGB,GL_CONSTANT},
+        {GL_COMBINE_ALPHA,GL_MODULATE},
+        {GL_SRC0_ALPHA,GL_PREVIOUS}, {GL_SRC1_ALPHA,GL_CONSTANT},
+    }};
+    for(const auto& kv:combine)
+        if(!call("glTexEnvi",{GL_TEXTURE_ENV,kv[0],kv[1]})) return 11;
+    if(!call("glTexEnvfv",{GL_TEXTURE_ENV,GL_TEXTURE_ENV_COLOR,arena+360}) ||
+       !call("glActiveTexture",{GL_TEXTURE0}) || !call("glDrawArrays",{GL_TRIANGLES,1,3})) return 11;
+    std::array<GLubyte,4> combined{};
+    readPixels(32,32,1,1,GL_RGBA,GL_UNSIGNED_BYTE,combined.data());
+    if(!checked(combined[0]>=126 && combined[0]<=129 && combined[1]==0 && combined[2]==0 &&
+                getError()==GL_NO_ERROR,"legacy second-unit texture combine modulates primary RGB"))
+        return 11;
     std::printf("A64 guest GLES passed: %s; immutable guest strings, float registers, client & GPU arrays, indexed draws, texture stack argument and invalid-memory guards.\n",ctx->Renderer().c_str());
 }

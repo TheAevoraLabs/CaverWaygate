@@ -2,9 +2,10 @@
 #include <array>
 #include <cstdio>
 
-int main() {
+int main(int argc, char**) {
+    const unsigned requested = argc > 1 ? 4 : 0;
     std::string error;
-    auto ctx = swordfare::Gles1Context::Create(64, 64, false, error);
+    auto ctx = swordfare::Gles1Context::Create(swordfare::Gles1Context::DisplayMode::WindowedPreset, 64, 64, false, error, requested);
     if (!ctx) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
@@ -59,6 +60,18 @@ int main() {
     std::array<unsigned char,4> inner{}, outer{};
     glReadPixels(32,32,1,1,0x1908,0x1401,inner.data()); // GL_RGBA, GL_UNSIGNED_BYTE
     glReadPixels(2,2,1,1,0x1908,0x1401,outer.data());
+    int actual = -1;
+    glGetIntegerv(0x80A9, &actual); // GL_SAMPLES
+    if (actual != ctx->Samples() || (!requested && actual != 0)) return 9;
+    std::array<unsigned char, 64*64*4> pixels{};
+    glReadPixels(0,0,64,64,0x1908,0x1401,pixels.data());
+    unsigned blended = 0;
+    for (std::size_t i = 0; i < pixels.size(); i += 4)
+        if (pixels[i] > 20 && pixels[i] < 235 && pixels[i+1] > 20 && pixels[i+1] < 235)
+            ++blended;
+    std::printf("Default surface: requested %u, actual %d samples; blended edge pixels %u\n",
+                requested, actual, blended);
+    if ((actual == 0 && blended != 0) || (actual > 1 && blended == 0)) return 10;
     if (const auto e = glGetError()) {
         std::fprintf(stderr,"GL error 0x%x\n",e);
         return 4;

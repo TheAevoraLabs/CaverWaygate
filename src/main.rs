@@ -7,6 +7,7 @@ mod engine_settings;
 mod engines;
 mod horizon;
 mod library;
+mod legacy_display;
 mod scenery;
 mod store;
 mod swordfare;

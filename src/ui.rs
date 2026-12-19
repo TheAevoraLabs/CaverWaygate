@@ -8,7 +8,7 @@ use crate::library::{
     EngineProfile, ForeignModAction, LaunchOutcome, LaunchStatus, Library, NativeModWarning, SessionCommand,
 };
 use crate::scenery::Dusk;
-use crate::swordfare::Resolution;
+use crate::swordfare::{Presentation, Resolution};
 use gpui::{prelude::*, *};
 use horizon_launcher_scenery::glass;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -36,6 +36,8 @@ enum CommandUi {
     LegacyBackup,
     Native(Change),
     SwordfareResolution(Resolution),
+    LegacyPresentation(Presentation),
+    LegacyEdgeSmoothing(bool),
     Budget(u16),
     GpuTrace(bool),
     DebugTools(bool),
@@ -85,6 +87,7 @@ struct Home {
     message: String,
     stop: Option<Sender<SessionCommand>>,
     native_warning: Option<NativeModWarning>,
+    legacy_display_window: Option<AnyWindowHandle>,
     legacy_warning: bool,
     legacy_approved: bool,
     events: Receiver<UiSessionEvent>,
@@ -377,6 +380,20 @@ impl Home {
                 };
                 return;
             }
+            LegacyPresentation(mode) => {
+                self.message = match self.lib.set_legacy_presentation(mode) {
+                    Ok(()) => "Legacy display mode saved".into(),
+                    Err(err) => format!("Could not save display mode: {err}"),
+                };
+                return;
+            }
+            LegacyEdgeSmoothing(enabled) => {
+                self.message = match self.lib.set_legacy_edge_smoothing(enabled) {
+                    Ok(()) => "Legacy edge smoothing saved for the next launch".into(),
+                    Err(err) => format!("Could not save edge smoothing: {err}"),
+                };
+                return;
+            }
             Budget(fps) => self.lib.profiles[self.lib.selected].launch_options.budget = fps,
             DebugTools(enabled) => {
                 self.lib.profiles[self.lib.selected]
@@ -526,6 +543,9 @@ impl Home {
                             match e {
                                 UiSessionEvent::Ended(message) => {
                                     s.stop = None;
+                                    if let Some(window) = s.legacy_display_window.take() {
+                                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                                    }
                                     s.native_warning = None;
                                     s.elapsed = None;
                                     s.message = message;
@@ -533,6 +553,22 @@ impl Home {
                                 UiSessionEvent::Status(LaunchStatus::NativeWarning(warning)) => {
                                     s.message = "Waiting for native compatibility decision".into();
                                     s.native_warning = Some(warning);
+                                }
+                                UiSessionEvent::Status(LaunchStatus::LegacyDisplay(request)) => {
+                                    if let Some(send) = s.stop.clone() {
+                                        let old = s.legacy_display_window.take();
+                                        if let Some(window) = old
+                                            && window.update(cx, |_, window, _| window.activate_window()).is_ok()
+                                        {
+                                            s.legacy_display_window = Some(window);
+                                        } else {
+                                            match crate::legacy_display::open(cx, send, request.fullscreen,
+                                                request.resolution, request.pixel_width, request.pixel_height) {
+                                                Ok(handle) => s.legacy_display_window = Some(handle.into()),
+                                                Err(error) => s.message = format!("Could not open Legacy display settings: {error}"),
+                                            }
+                                        }
+                                    }
                                 }
                                 UiSessionEvent::Status(LaunchStatus::Message(message)) => {
                                     s.message = if message == "pong" {
@@ -789,7 +825,7 @@ impl Home {
         let disabled = self.stop.is_some()
             && matches!(
                 op,
-                Native(_) | SwordfareResolution(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Engine(_) | RegisterLegacy
+                Native(_) | SwordfareResolution(_) | LegacyPresentation(_) | LegacyEdgeSmoothing(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Engine(_) | RegisterLegacy
             );
         let base = div()
             .id(id)
@@ -1096,20 +1132,30 @@ impl Render for Home {
             }
             6 if self.engine_tab && swordfare => {
                 let resolution = p.legacy_resolution();
+                let presentation = p.legacy_presentation();
                 page = page
                     .child(section("Engine", "Choose the runtime for this instance."))
                     .child(self.engine_choices(choice, cx))
                     .child(row("Runtime", "Swordigo 1.4.13 · Android AArch64 · Dynarmic JIT"))
-                    .child(row("Graphics", "Original OpenGL ES compatibility"))
+                    .child(row("Graphics", "Original fixed-function OpenGL ES 1.1"))
+                    .child(row("Display mode", "F11 switches mode; F4 opens a Waygate settings window.")
+                        .child(self.button("Windowed", LegacyPresentation(Presentation::Windowed),
+                            presentation == Presentation::Windowed, cx))
+                        .child(self.button("Fullscreen", LegacyPresentation(Presentation::Fullscreen),
+                            presentation == Presentation::Fullscreen, cx)))
+                    .child(row("Edge smoothing", "Optional native framebuffer MSAA. Stock lighting is unchanged.")
+                        .child(self.button("Stock", LegacyEdgeSmoothing(false), !p.legacy_edge_smoothing, cx))
+                        .child(self.button("4× MSAA", LegacyEdgeSmoothing(true), p.legacy_edge_smoothing, cx)))
                     .child(row("Game assets", "Uses Waygate’s shared resources. No second import."))
                     .child(row("Original ARM64 engine", if l.legacy_engine().is_some() {
                         "Ready"
                     } else { "Not configured" }).child(
                         self.button(if l.legacy_engine().is_some() { "Change" } else { "Add engine library" },
                             RegisterLegacy, false, cx)))
-                    .child(section("Window size", "Applies on launch. This is not internal render resolution."))
+                    .child(section("Window size", "Auto fits the display. Fullscreen uses the display’s current resolution."))
                     .child(div().flex().flex_wrap().gap_2().children(
                         [
+                            ("Auto", Resolution::Auto),
                             ("Compact · 640 × 360", Resolution::Compact),
                             ("Default · 960 × 540", Resolution::Default),
                             ("Sharp · 1280 × 720", Resolution::Sharp),
@@ -2197,6 +2243,7 @@ pub fn run(lib: Library) {
                             sender,
                             stop: None,
                             native_warning: None,
+                            legacy_display_window: None,
                             legacy_warning: false,
                             legacy_approved: false,
                             message: "Drop an APK, ZIP or trusted mod folder to import".into(),

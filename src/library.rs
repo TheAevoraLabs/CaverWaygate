@@ -32,11 +32,13 @@ pub(crate) enum ForeignModAction {
 pub(crate) enum LaunchStatus {
     Message(String),
     NativeWarning(NativeModWarning),
+    LegacyDisplay(crate::swordfare::DisplayRequest),
 }
 pub(crate) enum SessionCommand {
     Stop,
     Continue,
     LegacySaveRiskAccepted,
+    LegacyDisplay { fullscreen: bool, resolution: crate::swordfare::Resolution },
 }
 #[derive(Debug, PartialEq)]
 pub(crate) enum LaunchOutcome {
@@ -104,6 +106,10 @@ pub struct Profile {
     pub(crate) engine_profile: Option<EngineProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) legacy_resolution: Option<crate::swordfare::Resolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_presentation: Option<crate::swordfare::Presentation>,
+    #[serde(default)]
+    pub(crate) legacy_edge_smoothing: bool,
 }
 impl Profile {
     pub(crate) fn engine_profile(&self) -> EngineProfile {
@@ -115,6 +121,10 @@ impl Profile {
     }
     pub(crate) fn legacy_resolution(&self) -> crate::swordfare::Resolution {
         self.legacy_resolution.or_else(|| self.swordfare.as_ref().map(|p| p.resolution))
+            .unwrap_or_default()
+    }
+    pub(crate) fn legacy_presentation(&self) -> crate::swordfare::Presentation {
+        self.legacy_presentation.or_else(|| self.swordfare.as_ref().map(|p| p.presentation))
             .unwrap_or_default()
     }
     pub(crate) fn choose_engine(&mut self, engine: EngineProfile) {
@@ -465,6 +475,30 @@ impl Library {
         }
         Ok(())
     }
+    pub(crate) fn set_legacy_presentation(&mut self, mode: crate::swordfare::Presentation) -> Result<()> {
+        let index = self.selected;
+        if self.profile().engine_profile() != EngineProfile::Legacy {
+            return Err("This display mode only applies to Legacy".into());
+        }
+        let previous = self.profiles[index].legacy_presentation.replace(mode);
+        if let Err(error) = self.save() {
+            self.profiles[index].legacy_presentation = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(crate) fn set_legacy_edge_smoothing(&mut self, enabled: bool) -> Result<()> {
+        let index = self.selected;
+        if self.profile().engine_profile() != EngineProfile::Legacy {
+            return Err("This edge smoothing setting only applies to Legacy".into());
+        }
+        let previous = std::mem::replace(&mut self.profiles[index].legacy_edge_smoothing, enabled);
+        if let Err(error) = self.save() {
+            self.profiles[index].legacy_edge_smoothing = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn save(&self) -> Result<()> {
         let tmp = self.root.join(format!("library-{}.tmp", stamp()));
         let mut output = fs::File::create_new(&tmp)?;
@@ -781,6 +815,8 @@ impl Library {
                 package: self.legacy_engine().ok_or("Add the stock ARM64 engine library in Settings → Engine")?,
                 assets: self.assets.clone(),
                 resolution: profile.legacy_resolution(),
+                presentation: profile.legacy_presentation(),
+                edge_smoothing: profile.legacy_edge_smoothing,
             };
             if smoke {
                 let stage = Stage(std::env::temp_dir().join(format!(
@@ -1254,12 +1290,14 @@ if [ -f hang ]; then exec sleep 30; fi
         let same_instance = lib.dir();
         lib.register_swordfare(crate::swordfare::Profile {
             package: "test.apkm".into(), assets: "assets".into(),
-            resolution: Default::default(),
+            resolution: Default::default(), presentation: Default::default(), edge_smoothing: false,
         })?;
         assert_eq!(lib.profiles.len(), 1);
         assert_eq!(lib.profile().engine_profile(), EngineProfile::Nightly);
         lib.profiles[0].choose_engine(EngineProfile::Legacy);
         lib.set_swordfare_resolution(crate::swordfare::Resolution::Sharp)?;
+        lib.set_legacy_presentation(crate::swordfare::Presentation::Fullscreen)?;
+        lib.set_legacy_edge_smoothing(true)?;
         let (_, controls) = std::sync::mpsc::channel();
         let denied = lib.launch(false, |_| {}, controls).unwrap_err();
         assert!(denied.to_string().contains("save warning"));
@@ -1274,6 +1312,8 @@ if [ -f hang ]; then exec sleep 30; fi
             let saved: Library = serde_json::from_slice(&fs::read(root.0.join("library.json"))?)?;
             assert_eq!(saved.profile().engine_profile(), engine);
             assert_eq!(saved.profile().legacy_resolution(), crate::swordfare::Resolution::Sharp);
+            assert_eq!(saved.profile().legacy_presentation(), crate::swordfare::Presentation::Fullscreen);
+            assert!(saved.profile().legacy_edge_smoothing);
         }
         assert_eq!(fs::read(shared.join("slot.gplayer"))?, b"existing slot");
         Ok(())

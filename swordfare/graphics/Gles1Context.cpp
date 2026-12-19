@@ -1,9 +1,52 @@
 #include "Gles1Context.h"
+#include <algorithm>
 #include <cstring>
 
 namespace swordfare {
+namespace {
+bool FitWindowSize(Gles1Context::DisplayMode mode, SDL_DisplayID display,
+                   int& width, int& height, std::string& error) {
+    using Mode = Gles1Context::DisplayMode;
+    SDL_Rect usable{};
+    if (!display || !SDL_GetDisplayUsableBounds(display, &usable) ||
+        usable.w <= 0 || usable.h <= 0) {
+        error = SDL_GetError();
+        if (error.empty()) error = "No usable SDL display";
+        return false;
+    }
+    if (mode == Mode::WindowedNative) {
+        width = usable.w;
+        height = usable.h;
+    } else {
+        const double fraction = mode == Mode::Auto ? 0.8 : 1.0;
+        const double fit = std::min({1.0, fraction * usable.w / width,
+                                    fraction * usable.h / height});
+        width = std::max(1, static_cast<int>(width * fit));
+        height = std::max(1, static_cast<int>(height * fit));
+    }
+    return true;
+}
+} // namespace
+
 std::unique_ptr<Gles1Context> Gles1Context::Create(int width, int height, bool visible,
                                                    std::string& error) {
+    return CreateImpl(width, height, visible, nullptr, error, 0);
+}
+
+std::unique_ptr<Gles1Context> Gles1Context::Create(DisplayMode mode, int width, int height,
+                                                   bool visible, std::string& error, unsigned samples) {
+    if (samples != 0 && samples != 4) {
+        error = "Only 0 or 4 GLES surface samples may be requested";
+        return {};
+    }
+    auto result = CreateImpl(width, height, visible, &mode, error, samples);
+    if (!result && samples == 4)
+        return CreateImpl(width, height, visible, &mode, error, 0);
+    return result;
+}
+
+std::unique_ptr<Gles1Context> Gles1Context::CreateImpl(int width, int height, bool visible,
+                                                       const DisplayMode* mode, std::string& error, unsigned samples) {
     error.clear();
     if (width <= 0 || height <= 0) {
         error = "Invalid GLES surface size";
@@ -16,18 +59,29 @@ std::unique_ptr<Gles1Context> Gles1Context::Create(int width, int height, bool v
     }
     result->initialized_ = true;
 
+    if (mode && *mode == DisplayMode::Fullscreen && !visible) {
+        error = "Fullscreen requires a visible window";
+        return {};
+    }
+    if (mode && visible &&
+        !FitWindowSize(*mode, SDL_GetPrimaryDisplay(), width, height, error))
+        return {};
+
     // SDL's defaults may select a desktop GL profile instead of native GLES.
     if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES) ||
         !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 1) ||
         !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1) ||
         !SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16) ||
-        !SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8)) {
+        !SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8) ||
+        !SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, samples ? 1 : 0) ||
+        !SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, static_cast<int>(samples))) {
         error = SDL_GetError();
         return {};
     }
 
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL;
     flags |= visible ? SDL_WINDOW_RESIZABLE : SDL_WINDOW_HIDDEN;
+    if (mode && visible) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
     result->window_ = SDL_CreateWindow("Swordfare", width, height, flags);
     if (!result->window_) {
         error = SDL_GetError();
@@ -58,7 +112,64 @@ std::unique_ptr<Gles1Context> Gles1Context::Create(int width, int height, bool v
     }
     const auto* renderer = get_string(0x1f01); // GL_RENDERER
     if (renderer) result->renderer_ = reinterpret_cast<const char*>(renderer);
+    if (mode && *mode == DisplayMode::Fullscreen && !result->SetFullscreen(true, error))
+        return {};
+    using GetInteger = void (*)(unsigned, int*);
+    using GetError = unsigned (*)();
+    auto get_integer = reinterpret_cast<GetInteger>(result->GetProcAddress("glGetIntegerv"));
+    auto get_error = reinterpret_cast<GetError>(result->GetProcAddress("glGetError"));
+    int samples_actual = -1;
+    if (get_integer) get_integer(0x80A9, &samples_actual); // GL_SAMPLES, default framebuffer
+    if (!get_error || get_error() || samples_actual < 0) {
+        error = "Could not query default framebuffer GL_SAMPLES";
+        return {};
+    }
+    result->samples_ = samples_actual;
     return result;
+}
+
+bool Gles1Context::SetFullscreen(bool enabled, std::string& error) {
+    error.clear();
+    if (enabled && (SDL_GetWindowFlags(window_) & SDL_WINDOW_HIDDEN)) {
+        error = "Fullscreen requires a visible window";
+        return false;
+    }
+    if (!SDL_SetWindowFullscreenMode(window_, nullptr) ||
+        !SDL_SetWindowFullscreen(window_, enabled) ||
+        !SDL_SyncWindow(window_)) {
+        error = SDL_GetError();
+        return false;
+    }
+    if (IsFullscreen() != enabled) {
+        error = "Display server did not apply the requested fullscreen state";
+        return false;
+    }
+    return true;
+}
+
+bool Gles1Context::SetDisplayMode(DisplayMode mode, int width, int height,
+                                  std::string& error) {
+    error.clear();
+    if (width <= 0 || height <= 0) {
+        error = "Invalid GLES surface size";
+        return false;
+    }
+    if (mode == DisplayMode::Fullscreen) return SetFullscreen(true, error);
+    if (!FitWindowSize(mode, SDL_GetDisplayForWindow(window_), width, height, error))
+        return false;
+    if (IsFullscreen() && !SetFullscreen(false, error)) return false;
+    if (!SDL_RestoreWindow(window_) || !SDL_SyncWindow(window_) ||
+        !SDL_SetWindowSize(window_, width, height) || !SDL_SyncWindow(window_)) {
+        error = SDL_GetError();
+        return false;
+    }
+    // An SDL success acknowledges the request, not the compositor's exact size.
+    // Always query DrawableSize for the game viewport.
+    return true;
+}
+
+bool Gles1Context::IsFullscreen() const {
+    return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
 }
 
 Gles1Context::~Gles1Context() {

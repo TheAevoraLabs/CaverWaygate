@@ -89,3 +89,13 @@ launcher error from exit status and the details stay in the log.
 The ELF plan occupies stdin; graceful stop uses the per-session marker
 file, not an RCSP stdin command. No input, telemetry, or mod commands
 are advertised by this transport.
+
+Legacy also emits the bounded, typed
+`RCSP/1 display-settings {"fullscreen":false,"resolution":"auto","pixelWidth":960,"pixelHeight":540}`
+event on F4 in a Waygate session. The launcher opens its own GPUI window;
+no graphics handles or pointers cross the process boundary. Apply writes
+an atomic, per-session display mailbox containing only one mode and one
+preset in a short line. The SDL thread consumes it and applies the mode;
+the change does not rewrite persistent Waygate settings. Runtime refusal
+is reported with `RCSP/1 display-error` and a diagnostic log line. Neither
+the ELF stdin nor guest SRE ABI is repurposed.

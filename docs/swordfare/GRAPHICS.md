@@ -69,3 +69,35 @@ does not touch user settings, renderers, or CaverEngine.
 The next integration gate is a guest ARM64 graphics import reaching a
 typed host bridge and displaying pixels. This proof exercises host GLES
 routing and real pixels, not guest graphics, production boot, or gameplay.
+
+## Legacy presentation and Plains portal check
+
+Legacy remains a stock fixed-function renderer: the Android ARM64 binary
+submits its original OpenGL ES 1.1 draws to a native EGL context. ReCaver
+Light uses the same fixed-function style on desktop OpenGL compatibility,
+not the same renderer implementation or game build. GLES 2 is not a
+drop-in replacement for GLES 1.1 matrices, lighting and texture combiners.
+No SwordfareNeo shader, ReCaver GL3 code, or Vulkan post-processing is
+loaded on the Legacy path.
+
+The reported portal was reproduced in `plains_part3` with the original
+87-gem save copied into disposable state. At 960×540, stock rendering before
+and after the change was pixel-identical for the captured frame. Optional
+4× MSAA softened rasterized geometry edges without changing stock lighting;
+the Yoga driver actually returned four samples and the legacy frame rendered
+550 frames in all three runs. MSAA affects the default framebuffer, not
+arbitrary guest FBOs, and falls back to a single sample path if unavailable.
+Light was also captured in `plains_part3` on its compatibility backend;
+its camera position and HUD differed, so it was not a pixel-equivalence
+reference.
+
+Waygate's Legacy settings save the window mode, size preset and optional
+MSAA per instance. Auto fits the logical window to the display; SDL
+uses actual drawable pixels for the guest viewport and pointer input.
+Fullscreen occupies the current monitor mode, rather than switching
+exclusive display mode. F11 toggles fullscreen. F4 requests a separate
+GPUI Fast settings window in the Waygate process. Its Apply sends a
+session-only display update to SDL; this is not an in-game compositor or
+a GPU context-sharing implementation. Confirmed on Fedora GNOME Wayland:
+3000×1876 fullscreen, 1280×720 drawable at the 640×360 windowed preset on
+the HiDPI display, and a return to fullscreen in the same running session.

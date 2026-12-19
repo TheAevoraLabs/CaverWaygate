@@ -293,8 +293,13 @@ struct GuestGles1::Impl {
         }
         if(n=="glGetString") {
             const auto key=U(0);
-            if(key!=GL_VENDOR && key!=GL_RENDERER && key!=GL_EXTENSIONS && key!=GL_VERSION)
+            if(key!=GL_VENDOR && key!=GL_RENDERER && key!=GL_EXTENSIONS && key!=GL_VERSION) {
+                // Let GLES record GL_INVALID_ENUM, without exporting any native pointer.
+                const auto getString=proc<decltype(&glGetString)>(name);
+                if(!getString) return false;
+                getString(key);
                 return g.write_register(0,0);
+            }
             const auto found=strings.find(key);
             if(!str || found==strings.end()) return false;
             return g.write_register(0,found->second);

@@ -42,8 +42,9 @@ pub(crate) fn install_stock_engine(input: &Path, destination: &Path) -> Result<(
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Resolution {
-    Compact,
     #[default]
+    Auto,
+    Compact,
     Default,
     Sharp,
 }
@@ -51,6 +52,7 @@ pub(crate) enum Resolution {
 impl Resolution {
     fn window_size(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Compact => "640x360",
             Self::Default => "960x540",
             Self::Sharp => "1280x720",
@@ -58,19 +60,35 @@ impl Resolution {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Presentation {
+    #[default]
+    Windowed,
+    Fullscreen,
+}
+impl Presentation {
+    fn token(self) -> &'static str {
+        match self { Self::Windowed => "windowed", Self::Fullscreen => "fullscreen" }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) package: PathBuf,
     pub(crate) assets: PathBuf,
     #[serde(default)]
     pub(crate) resolution: Resolution,
+    #[serde(default)]
+    pub(crate) presentation: Presentation,
+    #[serde(default)]
+    pub(crate) edge_smoothing: bool,
 }
 
 pub(crate) fn validated_profile(package: PathBuf, assets: PathBuf) -> Result<Profile> {
     if !package.is_file() || !assets.join("resources/menu.scene").is_file() {
         return Err("Select a stock Android package and an APK-style staged asset directory".into());
     }
-    Ok(Profile { package: package.canonicalize()?, assets: assets.canonicalize()?, resolution: Resolution::default() })
+    Ok(Profile { package: package.canonicalize()?, assets: assets.canonicalize()?, resolution: Resolution::default(), presentation: Presentation::default(), edge_smoothing: false })
 }
 
 pub(crate) fn launch(switch: &str, mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -98,7 +116,17 @@ struct LegacyCapabilities {
     shared_saves: bool,
     mods: bool,
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DisplayRequest {
+    pub(crate) fullscreen: bool,
+    pub(crate) resolution: Resolution,
+    pub(crate) pixel_width: u32,
+    pub(crate) pixel_height: u32,
+}
 enum LegacyEvent {
+    Display(DisplayRequest),
+    DisplayError,
     Hello,
     Capabilities(LegacyCapabilities),
     Ready,
@@ -111,8 +139,18 @@ impl LegacyEvent {
             "hello" => Some(Self::Hello),
             "ready" => Some(Self::Ready),
             "closed" => Some(Self::Closed),
-            other if other.len() <= 2048 => serde_json::from_str(other.strip_prefix("capabilities ")?)
-                .ok().map(Self::Capabilities),
+            "display-error" => Some(Self::DisplayError),
+            other if other.len() <= 2048 => {
+                if let Some(payload) = other.strip_prefix("display-settings ") {
+                    let request: DisplayRequest = serde_json::from_str(payload).ok()?;
+                    if request.pixel_width == 0 || request.pixel_height == 0
+                        || request.pixel_width > 32768 || request.pixel_height > 32768 { return None; }
+                    Some(Self::Display(request))
+                } else {
+                    serde_json::from_str(other.strip_prefix("capabilities ")?)
+                        .ok().map(Self::Capabilities)
+                }
+            },
             _ => None,
         }
     }
@@ -125,7 +163,7 @@ struct Handshake {
     closed: bool,
 }
 impl Handshake {
-    fn observe(&mut self, event: LegacyEvent) -> Result<Option<String>> {
+    fn observe(&mut self, event: LegacyEvent) -> Result<Option<LaunchStatus>> {
         match event {
             LegacyEvent::Hello if !self.hello => self.hello = true,
             LegacyEvent::Capabilities(c) if self.hello && !self.accepted => {
@@ -137,7 +175,13 @@ impl Handshake {
             }
             LegacyEvent::Ready if self.accepted && !self.ready => {
                 self.ready = true;
-                return Ok(Some("Legacy ready · Swordigo 1.4.13 · OpenGL ES".into()));
+                return Ok(Some(LaunchStatus::Message("Legacy ready · Swordigo 1.4.13 · OpenGL ES".into())));
+            }
+            LegacyEvent::Display(request) if self.ready && !self.closed => {
+                return Ok(Some(LaunchStatus::LegacyDisplay(request)));
+            }
+            LegacyEvent::DisplayError if self.ready && !self.closed => {
+                return Ok(Some(LaunchStatus::Message("Legacy could not apply that display mode; see the Log tab".into())));
             }
             LegacyEvent::Closed if self.ready && !self.closed => self.closed = true,
             _ => return Err("Legacy runner reported an invalid RCSP/1 lifecycle sequence".into()),
@@ -192,15 +236,20 @@ pub(crate) fn launch_registered(
         fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
     }
     let stop_file = StopFile(stop_file);
+    let display_file = StopFile(stop_file.0.with_extension("display"));
+    let display_pending = StopFile(stop_file.0.with_extension("display-next"));
+    let _display_claimed = StopFile(stop_file.0.with_extension("display-active"));
     let mode = if smoke && shared_saves.is_some() { "--menu-smoke" }
         else if smoke { "--abi-smoke" } else { "--play" };
     let mut command = Command::new(runner);
     command.arg(mode).arg(assets).arg(state)
         .env("SWORDF_SESSION_STOP_FILE", &stop_file.0)
         .env("SWORDF_WINDOW_SIZE", profile.resolution.window_size())
+        .env("SWORDF_WINDOW_MODE", profile.presentation.token())
+        .env("SWORDF_EDGE_SAMPLES", if profile.edge_smoothing { "4" } else { "0" })
         .env_remove("SWORDF_SHARED_RESOURCES")
         .env_remove("SWORDF_SHARED_DOCUMENTS")
-        .env_remove("SWORDF_RCSP_EVENTS");
+        .env_remove("SWORDF_RCSP_EVENTS").env_remove("SWORDF_DISPLAY_CONTROL");
     let mut log = None;
     if let Some(saves) = shared_saves {
         let log_path = state.parent().ok_or("Missing instance directory")?.join("engine.log");
@@ -209,6 +258,7 @@ pub(crate) fn launch_registered(
         command.env("SWORDF_SHARED_DOCUMENTS", saves)
             .env("SWORDF_SHARED_RESOURCES", "1")
             .env("SWORDF_RCSP_EVENTS", "1")
+            .env("SWORDF_DISPLAY_CONTROL", &display_file.0)
             .env_remove("SWORDF_DEV_PLUGIN_DIR").env_remove("SWORDF_DEV_PLUGIN_PLAN")
             .env_remove("SWORDF_DEV_GLOBAL_ASSETS").env_remove("SWORDF_DEV_SELECTED_ASSETS")
             .env_remove("SWORDF_SMOKE_TOUCHES").env_remove("SWORDF_SMOKE_FRAMES")
@@ -250,7 +300,7 @@ pub(crate) fn launch_registered(
         loop {
             for event in notices.try_iter() {
                 if let Some(message) = handshake.observe(event)? {
-                    status(LaunchStatus::Message(message));
+                    status(message);
                 }
             }
             if shared_saves.is_some() && !handshake.ready
@@ -261,11 +311,22 @@ pub(crate) fn launch_registered(
                 loaded_status=loader.try_wait()?;
             }
             if let Some(exit) = game.try_wait()? { return Ok((exit, stop_at.is_some())); }
-            if let Ok(SessionCommand::Stop) = control.recv_timeout(std::time::Duration::from_millis(60))
-                && stop_at.is_none()
-            {
-                fs::File::create_new(&stop_file.0)?;
-                stop_at = Some(std::time::Instant::now());
+            match control.recv_timeout(std::time::Duration::from_millis(60)) {
+                Ok(SessionCommand::Stop) if stop_at.is_none() => {
+                    fs::File::create_new(&stop_file.0)?;
+                    stop_at = Some(std::time::Instant::now());
+                }
+                Ok(SessionCommand::LegacyDisplay { fullscreen, resolution })
+                    if handshake.ready && !smoke && shared_saves.is_some() && stop_at.is_none() => {
+                    let mode = if fullscreen { "fullscreen" } else { "windowed" };
+                    let data = format!("{mode} {}\n", resolution.window_size());
+                    if let Err(e) = fs::write(&display_pending.0, data)
+                        .and_then(|_| fs::rename(&display_pending.0, &display_file.0))
+                    {
+                        status(LaunchStatus::Message(format!("Could not send Legacy display settings: {e}")));
+                    }
+                }
+                _ => {}
             }
             if stop_at.is_some_and(|time| time.elapsed() > std::time::Duration::from_secs(15)) {
                 return Err("Swordfare did not shut down after the stop request".into());
@@ -282,7 +343,7 @@ pub(crate) fn launch_registered(
     }
     for event in notices.try_iter() {
         if let Some(message) = handshake.observe(event)? {
-            status(LaunchStatus::Message(message));
+            status(message);
         }
     }
     if shared_saves.is_some() && (!handshake.ready || !handshake.closed) {
@@ -304,6 +365,9 @@ mod tests {
         handshake.observe(LegacyEvent::Hello)?;
         handshake.observe(LegacyEvent::parse(caps).unwrap())?;
         assert!(handshake.observe(LegacyEvent::Ready)?.is_some());
+        let report = br#"RCSP/1 display-settings {"fullscreen":true,"resolution":"auto","pixelWidth":3000,"pixelHeight":1876}"#;
+        assert!(matches!(handshake.observe(LegacyEvent::parse(report).unwrap())?,
+            Some(LaunchStatus::LegacyDisplay(DisplayRequest { fullscreen: true, pixel_width: 3000, .. }))));
         handshake.observe(LegacyEvent::Closed)?;
         assert!(handshake.closed);
         Ok(())
