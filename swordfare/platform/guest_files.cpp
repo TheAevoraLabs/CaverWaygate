@@ -108,7 +108,7 @@ std::filesystem::path pinned_path(const std::filesystem::path& path) {
     return canonical;
 }
 
-struct Location { bool resource; std::vector<std::string> parts; int overlay = -1; };
+struct Location { bool resource; std::vector<std::string> parts; int overlay = -1; bool shared = false; };
 struct Leaf { Fd parent; std::string name; };
 
 int translate_open(Word a, int& out) {
@@ -129,7 +129,8 @@ int translate_open(Word a, int& out) {
 struct GuestFiles::State {
     Guest* guest;
     Word errno_cell;
-    std::filesystem::path state_path, resource_path;
+    std::filesystem::path state_path, resource_path, shared_path;
+    Fd shared_fd;
     Fd state_fd, resource_fd;
     struct AssetOverlay { std::filesystem::path path; Fd root; };
     std::vector<AssetOverlay> overlays;
@@ -199,12 +200,17 @@ struct GuestFiles::State {
             if (!stripped) stripped = strip_prefix(path, "/data/data/com.touchfoo.swordigo");
             if (!stripped || !split(*stripped, loc.parts)) return EACCES;
         }
+        if (shared_fd && !loc.resource && loc.parts.size() >= 2 &&
+            loc.parts[0] == "files" && loc.parts[1] == "Documents") {
+            loc.shared = true;
+            loc.parts.erase(loc.parts.begin(), loc.parts.begin() + 2);
+        }
         return 0;
     }
 
     int parent(const Location& loc, Leaf& leaf) {
         const auto root = loc.overlay >= 0 ? overlays[static_cast<size_t>(loc.overlay)].root.get() :
-                          loc.resource ? resource_fd.get() : state_fd.get();
+                          loc.resource ? resource_fd.get() : loc.shared ? shared_fd.get() : state_fd.get();
         if (root < 0) return ENOENT;
         Fd fd(::fcntl(root, F_DUPFD_CLOEXEC, 0));
         if (!fd) return errno;
@@ -233,7 +239,7 @@ struct GuestFiles::State {
             if (::fstat(inode.get(), &st) < 0) return errno;
             if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return EACCES;
             if (S_ISREG(st.st_mode) && st.st_nlink != 1 &&
-                (flags & (O_ACCMODE | O_TRUNC | O_APPEND))) return EACCES;
+                (loc.shared || (flags & (O_ACCMODE | O_TRUNC | O_APPEND)))) return EACCES;
             const auto pinned = "/proc/self/fd/" + std::to_string(inode.get());
             fd = Fd(::open(pinned.c_str(), flags & ~(O_NOFOLLOW | O_CREAT | O_EXCL)));
         } else {
@@ -558,7 +564,7 @@ struct GuestFiles::State {
         if (const int e = parent(loc, leaf)) return fail(e);
         if (name == "rename" || name == "remove") {
             if (loc.resource) return fail(EROFS);
-            if (loc.parts.empty()) return fail(EBUSY);
+            if (loc.parts.empty() || (shared_fd && !loc.shared && loc.parts.size() == 1 && loc.parts[0] == "files")) return fail(EBUSY);
             struct stat source{};
             if (::fstatat(leaf.parent.get(), leaf.name.c_str(), &source, AT_SYMLINK_NOFOLLOW) < 0)
                 return fail(errno);
@@ -574,7 +580,19 @@ struct GuestFiles::State {
             Location dest{};
             if (const int e = locate(destination, dest)) return fail(e);
             if (dest.resource) return fail(EROFS);
-            if (dest.parts.empty()) return fail(EBUSY);
+            if (dest.parts.empty() || (shared_fd && !dest.shared && dest.parts.size() == 1 && dest.parts[0] == "files")) return fail(EBUSY);
+            if (loc.shared != dest.shared) {
+                // Stock SaveByteBufferToFile stages save/options files in
+                // private cache, then renames the identical basename into
+                // Documents. Permit only this one-way, regular-file transfer.
+                const auto ext = std::filesystem::path(leaf.name).extension();
+                const bool stock_save = ext == ".gplayer" || leaf.name == "options.gopt";
+                if (loc.shared || !dest.shared || loc.parts.size() != 2 ||
+                    loc.parts[0] != "cache" || dest.parts.size() != 1 ||
+                    dest.parts[0] != leaf.name || !stock_save ||
+                    !S_ISREG(source.st_mode) || source.st_nlink != 1)
+                    return fail(EXDEV);
+            }
             Leaf dest_leaf;
             if (const int e = parent(dest, dest_leaf)) return fail(e);
             struct stat existing{};
@@ -613,10 +631,35 @@ std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
     return Guest::Import([s = state_, name = std::string(name)](Guest& g) { return s->execute(name, g); });
 }
 
+bool GuestFiles::use_shared_documents(const std::filesystem::path& path) {
+    const auto pinned = pinned_path(path);
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(path, ec).lexically_normal();
+    const auto overlaps = [&](const auto& other) {
+        return strip_prefix(pinned, other) || strip_prefix(other, pinned);
+    };
+    if (ec || pinned.empty() || absolute != pinned || overlaps(state_->state_path) ||
+        overlaps(state_->resource_path)) return false;
+    for (const auto& overlay : state_->overlays) if (overlaps(overlay.path)) return false;
+    if (state_->shared_fd) return pinned == state_->shared_path;
+    Fd root(::open("/", dir_flags));
+    if (!root) return false;
+    for (const auto& part : absolute.relative_path()) {
+        Fd next(::openat(root.get(), part.c_str(), dir_flags));
+        if (!next) return false;
+        root = std::move(next);
+    }
+    state_->shared_path = pinned;
+    state_->shared_fd = std::move(root);
+    return true;
+}
+
 bool GuestFiles::allow_asset_overlay(const std::filesystem::path& path) {
     auto pinned = pinned_path(path);
     if (pinned.empty() || strip_prefix(pinned, state_->state_path) ||
-        strip_prefix(state_->state_path, pinned)) return false;
+        strip_prefix(state_->state_path, pinned) ||
+        strip_prefix(pinned, state_->shared_path) ||
+        (!state_->shared_path.empty() && strip_prefix(state_->shared_path, pinned))) return false;
     if (pinned == state_->resource_path) return bool(state_->resource_fd);
     for (const auto& overlay : state_->overlays)
         if (pinned == overlay.path) return true;

@@ -5,7 +5,7 @@ use crate::desktop;
 use crate::engine_settings::{self, Change, GlPreset, Renderer, VulkanPreset, WindowMode};
 use crate::horizon::{self, icon, white};
 use crate::library::{
-    ForeignModAction, LaunchOutcome, LaunchStatus, Library, NativeModWarning, SessionCommand,
+    EngineProfile, ForeignModAction, LaunchOutcome, LaunchStatus, Library, NativeModWarning, SessionCommand,
 };
 use crate::scenery::Dusk;
 use crate::swordfare::Resolution;
@@ -30,7 +30,10 @@ enum CommandUi {
     Install(usize),
     Details(usize),
     LaunchProfile(usize),
-    Runtime(bool),
+    Engine(EngineProfile),
+    RegisterLegacy,
+    LegacyDecision(bool),
+    LegacyBackup,
     Native(Change),
     SwordfareResolution(Resolution),
     Budget(u16),
@@ -82,6 +85,8 @@ struct Home {
     message: String,
     stop: Option<Sender<SessionCommand>>,
     native_warning: Option<NativeModWarning>,
+    legacy_warning: bool,
+    legacy_approved: bool,
     events: Receiver<UiSessionEvent>,
     sender: Sender<UiSessionEvent>,
     busy: bool,
@@ -90,6 +95,22 @@ struct Home {
 }
 impl Home {
     fn action(&mut self, action: CommandUi, cx: &mut Context<Self>) {
+        if self.legacy_warning {
+            if self.busy { return; }
+            match action {
+                CommandUi::LegacyDecision(allow) => {
+                    self.legacy_warning = false;
+                    self.legacy_approved = allow;
+                    if allow { self.action(CommandUi::Play, cx); }
+                }
+                CommandUi::LegacyBackup => {
+                    // Keep the warning open; backing up is not consent to launch.
+                    self.work(cx, |lib| { lib.backup()?; Ok("Backup created") });
+                }
+                _ => {}
+            }
+            return;
+        }
         if let CommandUi::NativeDecision(allow) = action {
             if self.native_warning.take().is_some()
                 && let Some(stop) = &self.stop
@@ -116,7 +137,7 @@ impl Home {
         }
         use CommandUi::*;
         match action {
-            NativeDecision(_) => return,
+            NativeDecision(_) | LegacyDecision(_) | LegacyBackup => return,
             SettingsTab(engine) => {
                 self.engine_tab = engine;
                 return;
@@ -167,8 +188,22 @@ impl Home {
                     self.message = "Stopping game".into();
                     return;
                 }
-                let idx = self.lib.profile().light as usize;
-                if self.lib.profile().swordfare.is_none()
+                let choice = self.lib.profile().engine_profile();
+                if choice == EngineProfile::Legacy {
+                    if self.lib.legacy_source().is_none() {
+                        self.engine_tab = true;
+                        self.page = 6;
+                        self.message = "Set up the stock Android package and assets first".into();
+                        return;
+                    }
+                    if !std::mem::take(&mut self.legacy_approved) {
+                        self.message.clear();
+                        self.legacy_warning = true;
+                        return;
+                    }
+                }
+                let idx = usize::from(choice == EngineProfile::Light);
+                if choice.uses_recaver_settings()
                     && !self.lib.runtimes.external
                     && !self.checked[idx]
                 {
@@ -180,6 +215,9 @@ impl Home {
                 let lib = self.lib.clone();
                 let events = self.sender.clone();
                 let (tx, rx) = channel();
+                if choice == EngineProfile::Legacy {
+                    tx.send(SessionCommand::LegacySaveRiskAccepted).expect("session receiver exists");
+                }
                 self.stop = Some(tx);
                 self.elapsed = Some(std::time::Instant::now());
                 self.message = "Starting engine".into();
@@ -244,7 +282,8 @@ impl Home {
             SelectEngine(index) => {
                 let e = &self.lib.runtimes.registered[index];
                 self.lib.engines[e.light as usize] = e.path.clone();
-                self.lib.profiles[self.lib.selected].light = e.light;
+                self.lib.profiles[self.lib.selected].choose_engine(
+                    if e.light { EngineProfile::Light } else { EngineProfile::Nightly });
                 self.lib.runtimes.external = true;
             }
             RegisterEngine(manage) => {
@@ -308,8 +347,21 @@ impl Home {
                 });
                 return;
             }
-            Runtime(light) => {
-                self.lib.profiles[self.lib.selected].light = light;
+            Engine(engine) => self.lib.profiles[self.lib.selected].choose_engine(engine),
+            RegisterLegacy => {
+                let package = cx.prompt_for_paths(PathPromptOptions {
+                    files: true, directories: false, multiple: false,
+                    prompt: Some("Select the stock Swordigo 1.4.13 APK or split package".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = package.await else { return; };
+                    let Some(package) = paths.into_iter().next() else { return; };
+                    let _ = this.update(cx, |s, cx| s.work(cx, move |lib| {
+                        lib.import_legacy_stock(&package)?;
+                        Ok("Legacy inputs saved")
+                    }));
+                }).detach();
+                return;
             }
             Native(change) => {
                 self.message = match self.lib.set_engine_settings(change) {
@@ -320,7 +372,7 @@ impl Home {
             }
             SwordfareResolution(resolution) => {
                 self.message = match self.lib.set_swordfare_resolution(resolution) {
-                    Ok(()) => "Launch resolution saved for the next Swordfare session".into(),
+                    Ok(()) => "Launch resolution saved for the next Legacy session".into(),
                     Err(err) => format!("Could not save launch resolution: {err}"),
                 };
                 return;
@@ -506,6 +558,13 @@ impl Home {
         })
         .detach();
     }
+    fn engine_choices(&self, choice: EngineProfile, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_wrap().gap_2().children(
+            EngineProfile::ALL.into_iter().map(|engine|
+                self.button(engine.label(), CommandUi::Engine(engine), engine == choice, cx))
+        )
+    }
+
     fn native_warning_overlay(
         &self,
         warning: &NativeModWarning,
@@ -730,7 +789,7 @@ impl Home {
         let disabled = self.stop.is_some()
             && matches!(
                 op,
-                Native(_) | SwordfareResolution(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Runtime(_)
+                Native(_) | SwordfareResolution(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Engine(_) | RegisterLegacy
             );
         let base = div()
             .id(id)
@@ -908,15 +967,10 @@ impl Render for Home {
             .filter(|(i, _)| !p.disabled.contains(i))
             .count();
         let resources = !l.assets.as_os_str().is_empty() && l.assets.join("menu.scene").is_file();
-        let swordfare = p.swordfare.is_some();
+        let choice = p.engine_profile();
+        let swordfare = !choice.uses_recaver_settings();
         let engine = l.engine(p.light).is_file();
-        let runtime = if swordfare {
-            "Swordfare"
-        } else if p.light {
-            "Light"
-        } else {
-            "Nightly"
-        };
+        let runtime = choice.label();
         let settings = l.engine_settings();
         let renderer = settings.renderer(p.light);
         let mut look = horizon_theme::glass::Glass::default_look();
@@ -1032,49 +1086,43 @@ impl Render for Home {
         match self.page {
             0 if swordfare => {
                 page = page
-                    .child(section(
-                        "Swordfare",
-                        "Runs the original Android engine in an independent profile.",
-                    ))
-                    .child(row("Runtime", "Swordfare · Original Swordigo"))
-                    .child(row("Game assets", "Uses this profile’s registered stock package and assets"))
-                    .child(row("Save data", "Stored separately from ReCaver")
-                        .child(self.button("Open profile", Folder, false, cx)));
+                    .child(section("Launch instance", "Switch engines without creating a different instance."))
+                    .child(self.engine_choices(choice, cx))
+                    .child(row("Runtime", "Legacy · Original Swordigo 1.4.13"))
+                    .child(row("Save data", "Uses this instance’s existing saves. Back up before playing."));
             }
             1 if swordfare => {
-                page = page.child(section("Mods", "Swordfare does not load ReCaver mods."));
-            }
-            2 if swordfare => {
-                page = page.child(row("Swordfare saves", "Kept apart from ReCaver backups.")
-                    .child(self.button("Open profile", Folder, false, cx)));
+                page = page.child(section("Mods", "Legacy launches vanilla right now. This instance keeps its mod settings for ReCaver."));
             }
             6 if self.engine_tab && swordfare => {
-                let resolution = p.swordfare.as_ref().map(|profile| profile.resolution);
+                let resolution = p.legacy_resolution();
                 page = page
-                    .child(section(
-                        "Swordfare runtime",
-                        "Uses the original Android engine. ReCaver display and renderer options don’t apply.",
-                    ))
-                    .child(section(
-                        "Launch resolution",
-                        "Sets the game window size at launch, not an in-game render-scale setting.",
-                    ))
+                    .child(section("Engine", "Choose the runtime for this instance."))
+                    .child(self.engine_choices(choice, cx))
+                    .child(row("Runtime", "Swordigo 1.4.13 · Android AArch64 · Dynarmic JIT"))
+                    .child(row("Graphics", "Original OpenGL ES compatibility"))
+                    .child(row("Stock package and assets", if l.legacy_source().is_some() {
+                        "Configured for Legacy"
+                    } else { "Not configured" }).child(
+                        self.button(if l.legacy_source().is_some() { "Change" } else { "Set up Legacy" },
+                            RegisterLegacy, false, cx)))
+                    .child(section("Window size", "Applies on launch. This is not internal render resolution."))
                     .child(div().flex().flex_wrap().gap_2().children(
                         [
-                            ("Performance · 640 × 360", Resolution::Compact),
+                            ("Compact · 640 × 360", Resolution::Compact),
                             ("Default · 960 × 540", Resolution::Default),
                             ("Sharp · 1280 × 720", Resolution::Sharp),
-                        ].into_iter().map(|(label, size)| {
-                            self.button(label, SwordfareResolution(size), resolution == Some(size), cx)
-                        }),
+                        ].into_iter().map(|(label, size)|
+                            self.button(label, SwordfareResolution(size), resolution == size, cx)),
                     ));
             }
             0 => {
                 page = page
                     .child(section(
-                        "Expedition overview",
-                        "This profile has its own configuration and saves.",
+                        "Launch instance",
+                        "Switch engines without creating a different instance.",
                     ))
+                    .child(self.engine_choices(choice, cx))
                     .child(if resources {
                         row("Game assets", "Swordigo resources linked").child(self.button(
                             "Open profile",
@@ -1128,8 +1176,7 @@ impl Render for Home {
                             "Import the selected executable"
                         },
                     )
-                    .child(self.button("Nightly", Runtime(false), !p.light, cx))
-                    .child(self.button("Light", Runtime(true), p.light, cx)),
+                    .child(self.engine_choices(choice, cx)),
                 );
                 page = page.child(
                     row("Engine management", l.engine(p.light).display().to_string())
@@ -1694,8 +1741,8 @@ impl Render for Home {
                                 )
                                 .child(caption(format!(
                                     "{}   {}   ·   Profile {:02}",
-                                    if profile.swordfare.is_some() {
-                                        "Swordfare · Original engine"
+                                    if profile.engine_profile() == EngineProfile::Legacy {
+                                        "Legacy · Original engine"
                                     } else if profile.mods.is_empty() {
                                         "Original Swordigo"
                                     } else if profile.source.is_empty() {
@@ -1708,7 +1755,7 @@ impl Render for Home {
                                 ))),
                         );
                     card = card.child(self.button("Open", Profile(i), l.selected == i, cx));
-                    if profile.blocked_reason().is_none() {
+                    if profile.engine_profile() == EngineProfile::Legacy || profile.blocked_reason().is_none() {
                         card = card.child(self.button("Play", LaunchProfile(i), false, cx))
                     }
                     page = page.child(card);
@@ -1852,13 +1899,13 @@ impl Render for Home {
                         .child(format!(
                             "Profile {:02}   ·   {}   ·   {runtime}   ·   {}",
                             l.selected + 1,
-                            if active == 0 {
+                            if swordfare || active == 0 {
                                 "Vanilla".to_owned()
                             } else {
                                 format!("{active} mod{}", if active == 1 { "" } else { "s" })
                             },
                             if swordfare {
-                                "Registered package"
+                                if l.legacy_source().is_some() { "Stock package linked" } else { "Set up Legacy" }
                             } else if resources {
                                 "Assets linked"
                             } else {
@@ -1873,19 +1920,23 @@ impl Render for Home {
                     .flex()
                     .gap(px(10.))
                     .items_center()
-                    .when(p.blocked_reason().is_none() || active == 0, |d| {
+                    .when(swordfare || p.blocked_reason().is_none() || active == 0, |d| {
                         d.child(self.button(
                             if self.stop.is_some() {
                                 "Stop game"
                             } else {
-                                "Play"
+                                match choice {
+                                    EngineProfile::Nightly => "Play · Nightly",
+                                    EngineProfile::Light => "Play · Light",
+                                    EngineProfile::Legacy => "Play · Legacy",
+                                }
                             },
                             Play,
                             true,
                             cx,
                         ))
                     })
-                    .when(p.blocked_reason().is_some() && active > 0, |d| {
+                    .when(!swordfare && p.blocked_reason().is_some() && active > 0, |d| {
                         d.child(self.button("Desktop port required", Page(5), false, cx))
                     })
                     .child(
@@ -1893,7 +1944,7 @@ impl Render for Home {
                             .size(px(48.))
                             .rounded(px(10.)),
                     )
-                    .when(!swordfare, |d| {
+                    .when(true, |d| {
                         d.child(
                             self.button("", Duplicate, false, cx)
                                 .size(px(48.))
@@ -1974,6 +2025,13 @@ impl Render for Home {
             .id("home")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                if s.legacy_warning {
+                    if e.keystroke.key == "escape" {
+                        s.action(CommandUi::LegacyDecision(false), cx);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if s.native_warning.is_some() {
                     if e.keystroke.key == "escape" {
                         s.action(CommandUi::NativeDecision(false), cx);
@@ -2002,7 +2060,9 @@ impl Render for Home {
             .font_family(horizon_theme::FONT)
             .child(self.scene.clone())
             .on_drop(
-                cx.listener(|s, paths: &ExternalPaths, _, cx| s.import(paths.paths().to_vec(), cx)),
+                cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                    if !s.legacy_warning && s.native_warning.is_none() { s.import(paths.paths().to_vec(), cx); }
+                }),
             )
             .child(
                 div()
@@ -2033,6 +2093,22 @@ impl Render for Home {
                             ),
                     ),
             )
+            .when(self.legacy_warning, |root| {
+                root.child(div().absolute().inset_0().occlude().flex().items_center()
+                    .justify_center().bg(gpui::black().opacity(0.75))
+                    .child(div().flex().flex_col().gap_4().w(px(560.)).p_6()
+                        .rounded(px(16.)).border_1().border_color(rgb(0x7c6140))
+                        .bg(rgb(0x181a2a)).shadow_lg()
+                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Back up before launching Legacy"))
+                        .child(caption("Legacy uses this instance’s existing saves. The original engine may change them in ways ReCaver or your mods can’t read. Back up your saves before continuing."))
+                        .child(caption("Legacy launches without this instance’s ReCaver mods."))
+                        .when(self.busy, |d| d.child(caption("Creating backup…")))
+                        .when(!self.busy && !self.message.is_empty(), |d| d.child(caption(self.message.clone())))
+                        .child(div().flex().justify_end().gap_3()
+                            .child(self.button("Cancel", CommandUi::LegacyDecision(false), false, cx))
+                            .child(self.button("Back up saves", CommandUi::LegacyBackup, false, cx))
+                            .child(self.button("Launch Legacy", CommandUi::LegacyDecision(true), true, cx)))))
+            })
             .when_some(self.native_warning.as_ref(), |root, warning| {
                 root.child(self.native_warning_overlay(warning, cx))
             })
@@ -2120,6 +2196,8 @@ pub fn run(lib: Library) {
                             sender,
                             stop: None,
                             native_warning: None,
+                            legacy_warning: false,
+                            legacy_approved: false,
                             message: "Drop an APK, ZIP or trusted mod folder to import".into(),
                             busy: false,
                             checked: [false; 2],

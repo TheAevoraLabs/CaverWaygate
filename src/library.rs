@@ -36,6 +36,7 @@ pub(crate) enum LaunchStatus {
 pub(crate) enum SessionCommand {
     Stop,
     Continue,
+    LegacySaveRiskAccepted,
 }
 #[derive(Debug, PartialEq)]
 pub(crate) enum LaunchOutcome {
@@ -57,6 +58,25 @@ fn parse_native_warning(payload: &str) -> Result<NativeModWarning> {
     Ok(warning)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum EngineProfile {
+    #[default]
+    Nightly,
+    Light,
+    Legacy,
+}
+impl EngineProfile {
+    pub(crate) const ALL: [Self; 3] = [Self::Nightly, Self::Light, Self::Legacy];
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Nightly => "ReCaver Nightly",
+            Self::Light => "ReCaver Light",
+            Self::Legacy => "Legacy",
+        }
+    }
+    pub(crate) fn uses_recaver_settings(self) -> bool { self != Self::Legacy }
+}
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Profile {
     pub title: String,
@@ -80,8 +100,29 @@ pub struct Profile {
     pub blocked: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swordfare: Option<crate::swordfare::Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) engine_profile: Option<EngineProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_resolution: Option<crate::swordfare::Resolution>,
 }
 impl Profile {
+    pub(crate) fn engine_profile(&self) -> EngineProfile {
+        self.engine_profile.unwrap_or_else(|| {
+            if self.swordfare.is_some() { EngineProfile::Legacy }
+            else if self.light { EngineProfile::Light }
+            else { EngineProfile::Nightly }
+        })
+    }
+    pub(crate) fn legacy_resolution(&self) -> crate::swordfare::Resolution {
+        self.legacy_resolution.or_else(|| self.swordfare.as_ref().map(|p| p.resolution))
+            .unwrap_or_default()
+    }
+    pub(crate) fn choose_engine(&mut self, engine: EngineProfile) {
+        self.engine_profile = Some(engine);
+        if engine.uses_recaver_settings() {
+            self.light = engine == EngineProfile::Light;
+        }
+    }
     pub fn blocked_reason(&self) -> Option<&str> {
         // Old builds cached a platform failure at import. The selected engine now
         // checks compatibility at launch; never discard unrelated saved errors.
@@ -99,6 +140,8 @@ pub struct Library {
     pub engines: [PathBuf; 2],
     #[serde(default)]
     pub runtimes: crate::engines::Engines,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_source: Option<crate::swordfare::Profile>,
     #[serde(default)]
     pub beta: bool,
     #[serde(default, alias = "performance")]
@@ -381,53 +424,27 @@ impl Library {
         }
         Ok(lib)
     }
-    /// Register the separate original-game backend without selecting it.
-    pub fn register_swordfare(&mut self, registration: crate::swordfare::Profile) -> Result<()> {
-        let mut profile = Profile {
-            title: "Swordfare • Original Swordigo".into(),
-            description: "Original Android engine via Swordfare; no ReCaver mods.".into(),
-            swordfare: Some(registration),
-            ..Default::default()
-        };
-        if let Some(index) = self.profiles.iter().position(|p| p.swordfare.is_some()) {
-            if let (Some(old), Some(new)) = (
-                self.profiles[index].swordfare.as_ref(),
-                profile.swordfare.as_mut(),
-            ) {
-                new.resolution = old.resolution;
-            }
-            let old = std::mem::replace(&mut self.profiles[index], profile);
-            if let Err(error) = self.save() {
-                self.profiles[index] = old;
-                return Err(error);
-            }
-        } else {
-            let dir = self.root.join(format!("profile-{}", self.profiles.len()));
-            if fs::symlink_metadata(&dir).is_ok() {
-                return Err("Swordfare profile directory already exists".into());
-            }
-            self.profiles.push(profile);
-            if let Err(error) = self.save() {
-                self.profiles.pop();
-                return Err(error);
-            }
+    /// Register stock inputs once; changing them never creates an instance.
+    pub(crate) fn register_swordfare(&mut self, registration: crate::swordfare::Profile) -> Result<()> {
+        let old = self.legacy_source.replace(registration);
+        if let Err(error) = self.save() {
+            self.legacy_source = old;
+            return Err(error);
         }
         Ok(())
     }
-    pub fn set_swordfare_resolution(&mut self, resolution: crate::swordfare::Resolution) -> Result<()> {
+    pub(crate) fn legacy_source(&self) -> Option<&crate::swordfare::Profile> {
+        self.legacy_source.as_ref().or_else(||
+            self.profiles.iter().find_map(|p| p.swordfare.as_ref()))
+    }
+    pub(crate) fn set_swordfare_resolution(&mut self, resolution: crate::swordfare::Resolution) -> Result<()> {
         let index = self.selected;
-        let profile = self.profiles[index]
-            .swordfare
-            .as_mut()
-            .ok_or("Launch resolution only applies to Swordfare profiles")?;
-        if profile.resolution == resolution {
-            return Ok(());
+        if self.profile().engine_profile() != EngineProfile::Legacy {
+            return Err("Launch resolution only applies to Legacy".into());
         }
-        let old = std::mem::replace(&mut profile.resolution, resolution);
+        let old = self.profiles[index].legacy_resolution.replace(resolution);
         if let Err(error) = self.save() {
-            if let Some(profile) = self.profiles[index].swordfare.as_mut() {
-                profile.resolution = old;
-            }
+            self.profiles[index].legacy_resolution = old;
             return Err(error);
         }
         Ok(())
@@ -449,8 +466,8 @@ impl Library {
     }
 
     pub fn set_engine_settings(&self, change: Change) -> Result<()> {
-        if self.profile().swordfare.is_some() {
-            return Err("ReCaver engine settings do not apply to Swordfare".into());
+        if !self.profile().engine_profile().uses_recaver_settings() {
+            return Err("ReCaver engine settings do not apply to Legacy".into());
         }
         let dir = self.dir();
         fs::create_dir_all(&dir)?;
@@ -482,9 +499,6 @@ impl Library {
     }
     // A restored copy never writes into a live profile or its mod inventory.
     pub fn fork(&mut self, backup: Option<&Path>, extra: Option<PathBuf>) -> Result<()> {
-        if self.profile().swordfare.is_some() {
-            return Err("Swordfare profiles do not use ReCaver copies, mods, or restores".into());
-        }
         let mut profile = self.profile().clone();
         if let Some(m) = extra {
             if profile.mods.iter().any(|p| p.file_name() == m.file_name()) {
@@ -528,10 +542,8 @@ impl Library {
         self.save()
     }
     pub fn backup(&self) -> Result<()> {
-        if self.profile().swordfare.is_some() {
-            return Err("Swordfare saves do not use ReCaver backups".into());
-        }
         let d = self.dir();
+        fs::create_dir_all(d.join("saves"))?;
         let guard = fs::File::create(d.join("running.lock"))?;
         guard.try_lock()?;
         let target = d.join(format!(".pending-{}", stamp()));
@@ -742,22 +754,43 @@ impl Library {
     ) -> Result<LaunchOutcome> {
         let profile = self.profile();
         let d = self.dir();
-        if let Some(swordfare) = &profile.swordfare {
+        let choice = profile.engine_profile();
+        if choice == EngineProfile::Legacy {
+            // Diagnostic sessions may run only on disposable saves.
+            // A live session cannot touch existing saves without explicit UI consent.
+            if !smoke && !matches!(controls.try_recv(), Ok(SessionCommand::LegacySaveRiskAccepted)) {
+                return Err("Acknowledge the Legacy save warning before launching".into());
+            }
+            let mut stock = self.legacy_source()
+                .ok_or("Set up Legacy in Settings → Engine before launching")?.clone();
+            stock.resolution = profile.legacy_resolution();
+            if smoke {
+                let stage = Stage(std::env::temp_dir().join(format!(
+                    "waygate-legacy-smoke-{}-{}", std::process::id(), stamp())));
+                fs::create_dir(&stage.0)?;
+                let saves = stage.0.join("saves");
+                fs::create_dir(&saves)?;
+                return crate::swordfare::launch_registered(
+                    &stock, &stage.0.join("runtime"), Some(&saves), status, controls, true);
+            }
             fs::create_dir_all(&d)?;
+            let _lock = fs::OpenOptions::new().create(true).write(true).truncate(false)
+                .open(d.join("running.lock"))?;
+            _lock.try_lock().map_err(|_| "This instance is already running")?;
+            let saves = d.join("saves");
+            fs::create_dir_all(&saves)?;
             return crate::swordfare::launch_registered(
-                swordfare,
-                &d.join("swordfare"),
-                status,
-                controls,
-                smoke,
+                &stock, &d.join("legacy-runtime"), Some(&saves),
+                status, controls, false,
             );
         }
-        let exe = self.engine(profile.light);
+        let light = choice == EngineProfile::Light;
+        let exe = self.engine(light);
         if !exe.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());
         }
-        let (light, native_preflight) = crate::engines::probe(exe)?;
-        if light != profile.light {
+        let (actual_light, native_preflight) = crate::engines::probe(exe)?;
+        if actual_light != light {
             return Err("Wrong engine edition for this profile".into());
         }
         if self.assets.as_os_str().is_empty() {
@@ -785,7 +818,7 @@ impl Library {
         }
         // Native render_backend.txt is authoritative. Legacy library.json's false
         // meant Auto, and true already matches the default when no native preference exists.
-        let renderer = NativeSettings::load(&d.join("saves")).renderer(profile.light);
+        let renderer = NativeSettings::load(&d.join("saves")).renderer(light);
         cmd.args(["--backend", renderer.token()]);
         profile.launch_options.apply(&mut cmd, renderer, smoke);
         let mut ids = std::collections::HashSet::new();
@@ -1183,6 +1216,48 @@ if [ -f hang ]; then exec sleep 30; fi
         let reopened: Library = serde_json::from_str(&saved)?;
         assert!(reopened.solid_panels);
         assert!(reopened.reduce_motion);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_selection_persists_without_splitting_the_instance() -> Result<()> {
+        let root = Stage(std::env::temp_dir().join(format!(
+            "waygate-engine-selection-test-{}-{}", std::process::id(), stamp())));
+        fs::create_dir(&root.0)?;
+        let mut lib = Library {
+            profiles: vec![Profile { title: "Vanilla".into(), ..Default::default() }],
+            root: root.0.clone(),
+            ..Default::default()
+        };
+        assert_eq!(lib.profile().engine_profile(), EngineProfile::Nightly);
+        let shared = lib.dir().join("saves");
+        fs::create_dir_all(&shared)?;
+        fs::write(shared.join("slot.gplayer"), b"existing slot")?;
+        let same_instance = lib.dir();
+        lib.register_swordfare(crate::swordfare::Profile {
+            package: "test.apkm".into(), assets: "assets".into(),
+            resolution: Default::default(),
+        })?;
+        assert_eq!(lib.profiles.len(), 1);
+        assert_eq!(lib.profile().engine_profile(), EngineProfile::Nightly);
+        lib.profiles[0].choose_engine(EngineProfile::Legacy);
+        lib.set_swordfare_resolution(crate::swordfare::Resolution::Sharp)?;
+        let (_, controls) = std::sync::mpsc::channel();
+        let denied = lib.launch(false, |_| {}, controls).unwrap_err();
+        assert!(denied.to_string().contains("save warning"));
+        assert!(!same_instance.join("legacy-runtime").exists());
+        lib.backup()?;
+        let backup = lib.backups().remove(0);
+        assert_eq!(fs::read(backup.join("saves/slot.gplayer"))?, b"existing slot");
+        for engine in EngineProfile::ALL {
+            lib.profiles[0].choose_engine(engine);
+            assert_eq!(lib.dir(), same_instance);
+            lib.save()?;
+            let saved: Library = serde_json::from_slice(&fs::read(root.0.join("library.json"))?)?;
+            assert_eq!(saved.profile().engine_profile(), engine);
+            assert_eq!(saved.profile().legacy_resolution(), crate::swordfare::Resolution::Sharp);
+        }
+        assert_eq!(fs::read(shared.join("slot.gplayer"))?, b"existing slot");
         Ok(())
     }
 

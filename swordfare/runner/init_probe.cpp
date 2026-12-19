@@ -130,6 +130,9 @@ public:
                 [this](auto a, auto p, auto n) { return guest.write(a,p,n); },
             }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets, overlays);
         files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets);
+        if (const auto saves=std::getenv("SWORDF_SHARED_DOCUMENTS"))
+            if (!files->use_shared_documents(saves))
+                throw std::runtime_error("Invalid Waygate shared save folder");
         for (const auto& root : {overlays.global_root,overlays.selected_mod_root})
             if (!root.empty() && !files->allow_asset_overlay(root))
                 throw std::runtime_error("Invalid Kiwi asset overlay root");
@@ -326,6 +329,8 @@ public:
     bool view_and_frame(Word base, bool interactive, std::size_t frames) {
         constexpr Word env = jni_base;
         if (!begin_view(base)) return false;
+        if (std::getenv("SWORDF_RCSP_EVENTS"))
+            std::cout << "RCSP/1 ready" << std::endl;
         if (interactive && !input_and_draw_loop(base)) return false;
         if (!interactive) {
             if (const auto wanted = std::getenv("SWORDF_SMOKE_FRAMES")) {
@@ -1191,6 +1196,13 @@ int main(int argc, char** argv) {
             throw std::runtime_error("expected --through-jni, --first-frame, --menu-smoke or --play with ASSETS FRESH_STATE; or no arguments");
         const bool through_jni = argc == 4;
         auto image = swordfare::loader::read_plan(std::cin);
+        const bool rcsp = std::getenv("SWORDF_RCSP_EVENTS") != nullptr;
+        if (rcsp) {
+            std::cout << "RCSP/1 hello\n"
+                         "RCSP/1 capabilities {\"engine\":\"legacy\",\"version\":\"1.4.13\","
+                         "\"architecture\":\"aarch64\",\"renderer\":\"gles1\","
+                         "\"windowPresets\":true,\"sharedSaves\":true,\"mods\":false}" << std::endl;
+        }
         if (abi) return run_abi_smoke(std::move(image),argv[2],argv[3]);
         Probe runtime;
         if (!prepare_and_initialize(image,runtime,through_jni,through_jni?argv[2]:"",
@@ -1213,6 +1225,7 @@ int main(int argc, char** argv) {
         // The diagnostic probe exits after initialization; it is not the game lifecycle.
         if (!run_registered_cleanup(runtime)) return 1;
         std::cout << "registered_destructors_finished=true\n";
+        if (rcsp) std::cout << "RCSP/1 closed" << std::endl;
         if (runtime.sre_hooks.size())
             std::cout << "sre_update_subscriptions="<<runtime.sre_hooks.size()
                       <<" sre_update_callbacks="<<runtime.sre_callbacks_run<<'\n';

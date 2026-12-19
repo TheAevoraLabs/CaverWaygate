@@ -77,3 +77,15 @@ It links a strict C11 harness to the C++17 adapter, exercises lifecycle and
 actual routing into a test backend, checks capability and input limits,
 verifies deterministic tick counts, and checks typed errors, cleanup,
 exception containment and owning-thread enforcement.
+
+### Legacy process lifecycle in Waygate
+
+The host session ABI and guest SRE interfaces are unchanged. With
+`SWORDF_RCSP_EVENTS=1` the runner writes `RCSP/1 hello`, a
+`RCSP/1 capabilities {…}` record, `RCSP/1 ready` after the guest view
+starts, and `RCSP/1 closed` after cleanup. Waygate consumes readiness
+and captures all output in its log. Process failures return a structured
+launcher error from exit status and the details stay in the log.
+The ELF plan occupies stdin; graceful stop uses the per-session marker
+file, not an RCSP stdin command. No input, telemetry, or mod commands
+are advertised by this transport.

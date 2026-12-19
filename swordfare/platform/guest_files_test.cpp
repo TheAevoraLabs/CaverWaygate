@@ -223,5 +223,40 @@ int main(int argc, char** argv) {
     CHECK(call(fo, path((ext / "scene").native()), text(buf, "wb")) == 0 && err() == EACCES);
     CHECK(call(rem, path((ext / "scene").native())) == -1 && err() == EACCES);
     CHECK(fs::file_size(ext / "scene") == 5);
+    const auto documents = base / "shared-docs";
+    CHECK(fs::create_directory(documents));
+    CHECK(!files.use_shared_documents(base) && !files.use_shared_documents(state));
+    CHECK(!files.use_shared_documents(assets) && !files.use_shared_documents(ext));
+    CHECK(!files.use_shared_documents(state/"files") && !files.use_shared_documents(base/"absent"));
+    fs::create_directory_symlink(documents,base/"shared-link");
+    CHECK(!files.use_shared_documents(base/"shared-link"));
+    CHECK(files.use_shared_documents(documents) && files.use_shared_documents(documents));
+    CHECK(!files.allow_asset_overlay(documents));
+    fs::create_symlink(state/"files"/"save",documents/"linked");
+    fs::create_hard_link(state/"files"/"save",documents/"hardlinked");
+    const std::string save_root="/data/user/0/com.touchfoo.swordigo/files/Documents/";
+    CHECK(call(op,path(save_root+"linked"),0)==-1 && err()==EACCES);
+    CHECK(call(op,path(save_root+"hardlinked"),0)==-1 && err()==EACCES);
+    CHECK(call(op,path(save_root+"../save"),0)==-1 && err()==EACCES);
+    CHECK(call(op,path((documents/"existing").native()),0101,0600)==-1 && err()==EACCES);
+    auto tmp=call(op,path("files/Documents/pending"),0101,0600);
+    CHECK(tmp>=3 && g.write(buf,"kept!",5));
+    CHECK(call(wr,tmp,buf,5)==5 && call(cl,tmp)==0);
+    CHECK(call(ren,path("files/Documents/pending"),text(buf,"files/new-save"))==-1 && err()==EXDEV);
+    fs::create_directories(state/"cache");
+    std::ofstream(state/"cache"/"fixture.gplayer") << "new progress";
+    CHECK(call(ren,path("cache/fixture.gplayer"),text(buf,"files/Documents/other.gplayer"))==-1 && err()==EXDEV);
+    CHECK(call(ren,path("cache/fixture.gplayer"),text(buf,"files/Documents/fixture.gplayer"))==0);
+    CHECK(!fs::exists(state/"cache"/"fixture.gplayer") &&
+          fs::file_size(documents/"fixture.gplayer")==12);
+    CHECK(call(ren,path("files/Documents/fixture.gplayer"),text(buf,"cache/fixture.gplayer"))==-1 && err()==EXDEV);
+
+    CHECK(call(ren,path("files/Documents/pending"),text(buf,(save_root+"save").c_str()))==0);
+    CHECK(fs::exists(documents/"save") && !fs::exists(state/"files"/"Documents"/"save"));
+    CHECK(call(rem,path("files/Documents"))==-1 && err()==EBUSY);
+    auto saved=call(op,path(save_root+"save"),0);
+    CHECK(saved>=3 && call(rd,saved,buf,5)==5);
+    CHECK(g.read(buf,out,5) && std::memcmp(out,"kept!",5)==0);
+    CHECK(call(cl,saved)==0);
     std::cout << "Guest stat/mkdir/rename/remove, file/stdio/gzip round-trips, read-only asset overlays, sandbox paths and shared FD/stdio lifetime checks passed\n";
 }

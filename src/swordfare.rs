@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Explicit development entry point. ReCaver's normal library and launch
-//! routes do not discover or depend on the isolated Swordfare runner.
+//! Original Android runtime adapter for the Waygate Legacy engine profile.
 use crate::library::{LaunchOutcome, LaunchStatus, Result, SessionCommand};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -16,6 +16,18 @@ fn sidecar(directory: &Path, name: &str) -> Result<PathBuf> {
         return Err(format!("Missing Swordfare sidecar: {}", executable.display()).into());
     }
     Ok(executable)
+}
+
+pub(crate) fn verify_stock_package(package: &Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let preflight = sidecar(exe.parent().ok_or("No Waygate binary directory")?, "swordfare-preflight")?;
+    let output = Command::new(preflight).arg("--write-runner-plan").arg(package)
+        .stdout(Stdio::null()).output()?;
+    if !output.status.success() {
+        return Err(format!("Unsupported Legacy package: {}",
+            String::from_utf8_lossy(&output.stderr).trim()).into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -60,12 +72,73 @@ pub(crate) fn launch(switch: &str, mut args: impl Iterator<Item = OsString>) -> 
     if args.next().is_some() { return Err(USAGE.into()); }
     let profile = validated_profile(package, assets)?;
     let (_keep_open, control) = std::sync::mpsc::channel();
-    launch_registered(&profile, &state, |_| {}, control, switch == "--swordfare-smoke")?;
+    launch_registered(&profile, &state, None, |event| {
+        if let LaunchStatus::Message(text) = event { println!("{text}"); }
+    }, control, switch == "--swordfare-smoke")?;
     Ok(())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyCapabilities {
+    engine: String,
+    version: String,
+    architecture: String,
+    renderer: String,
+    window_presets: bool,
+    shared_saves: bool,
+    mods: bool,
+}
+enum LegacyEvent {
+    Hello,
+    Capabilities(LegacyCapabilities),
+    Ready,
+    Closed,
+}
+impl LegacyEvent {
+    fn parse(line: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(line).ok()?.trim_end_matches(['\r', '\n']);
+        match text.strip_prefix("RCSP/1 ")? {
+            "hello" => Some(Self::Hello),
+            "ready" => Some(Self::Ready),
+            "closed" => Some(Self::Closed),
+            other if other.len() <= 2048 => serde_json::from_str(other.strip_prefix("capabilities ")?)
+                .ok().map(Self::Capabilities),
+            _ => None,
+        }
+    }
+}
+#[derive(Default)]
+struct Handshake {
+    hello: bool,
+    accepted: bool,
+    ready: bool,
+    closed: bool,
+}
+impl Handshake {
+    fn observe(&mut self, event: LegacyEvent) -> Result<Option<String>> {
+        match event {
+            LegacyEvent::Hello if !self.hello => self.hello = true,
+            LegacyEvent::Capabilities(c) if self.hello && !self.accepted => {
+                if c.engine != "legacy" || c.version != "1.4.13" || c.architecture != "aarch64"
+                    || c.renderer != "gles1" || !c.window_presets || !c.shared_saves || c.mods {
+                    return Err("Legacy runner advertised an incompatible capability set".into());
+                }
+                self.accepted = true;
+            }
+            LegacyEvent::Ready if self.accepted && !self.ready => {
+                self.ready = true;
+                return Ok(Some("Legacy ready · Swordigo 1.4.13 · OpenGL ES".into()));
+            }
+            LegacyEvent::Closed if self.ready && !self.closed => self.closed = true,
+            _ => return Err("Legacy runner reported an invalid RCSP/1 lifecycle sequence".into()),
+        }
+        Ok(None)
+    }
+}
+
 pub(crate) fn launch_registered(
-    profile: &Profile, state: &Path, mut status: impl FnMut(LaunchStatus),
+    profile: &Profile, state: &Path, shared_saves: Option<&Path>, mut status: impl FnMut(LaunchStatus),
     control: std::sync::mpsc::Receiver<SessionCommand>, smoke: bool,
 ) -> Result<LaunchOutcome> {
     if !cfg!(target_os = "linux") {
@@ -108,27 +181,69 @@ pub(crate) fn launch_registered(
         fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
     }
     let stop_file = StopFile(stop_file);
+    let mode = if smoke && shared_saves.is_some() { "--menu-smoke" }
+        else if smoke { "--abi-smoke" } else { "--play" };
+    let mut command = Command::new(runner);
+    command.arg(mode).arg(assets).arg(state)
+        .env("SWORDF_SESSION_STOP_FILE", &stop_file.0)
+        .env("SWORDF_WINDOW_SIZE", profile.resolution.window_size())
+        .env_remove("SWORDF_SHARED_DOCUMENTS")
+        .env_remove("SWORDF_RCSP_EVENTS");
+    let mut log = None;
+    if let Some(saves) = shared_saves {
+        let log_path = state.parent().ok_or("Missing instance directory")?.join("engine.log");
+        // Bind only the known save root. A registered instance never inherits
+        // developer guest plugin plans or overlays from its shell.
+        command.env("SWORDF_SHARED_DOCUMENTS", saves)
+            .env("SWORDF_RCSP_EVENTS", "1")
+            .env_remove("SWORDF_DEV_PLUGIN_DIR").env_remove("SWORDF_DEV_PLUGIN_PLAN")
+            .env_remove("SWORDF_DEV_GLOBAL_ASSETS").env_remove("SWORDF_DEV_SELECTED_ASSETS")
+            .env_remove("SWORDF_SMOKE_TOUCHES").env_remove("SWORDF_SMOKE_FRAMES")
+            .env_remove("SWORDF_SMOKE_FRAME").env_remove("SWORDF_TEST_MOD_INIT_RESULT");
+        let output = fs::File::create(log_path)?;
+        command.stdout(Stdio::piped()).stderr(output.try_clone()?);
+        log = Some(output);
+    }
     let mut loader = Command::new(preflight)
         .arg("--write-runner-plan")
         .arg(&package)
         .stdout(Stdio::piped())
         .spawn()?;
     let input = loader.stdout.take().ok_or("No loader pipe")?;
-    let mode = if smoke { "--abi-smoke" } else { "--play" };
-    let launched = Command::new(runner).arg(mode).arg(assets).arg(state)
-        .env("SWORDF_SESSION_STOP_FILE", &stop_file.0)
-        .env("SWORDF_WINDOW_SIZE", profile.resolution.window_size())
-        .stdin(Stdio::from(input))
-        .spawn();
+    let launched = command.stdin(Stdio::from(input)).spawn();
     let mut game = match launched {
         Ok(game) => game,
         Err(err) => { let _ = loader.kill(); let _ = loader.wait(); return Err(err.into()); }
     };
-    status(LaunchStatus::Message("Starting Swordfare · original ARM64".into()));
+    status(LaunchStatus::Message("Starting Legacy · original ARM64".into()));
+    let (notify, notices) = std::sync::mpsc::channel();
+    let reader = game.stdout.take().zip(log).map(|(pipe, mut log)| {
+        std::thread::spawn(move || {
+            let mut lines = BufReader::new(pipe);
+            let mut line = Vec::new();
+            while let Ok(n) = lines.read_until(b'\n', &mut line) {
+                if n == 0 { break; }
+                let _ = log.write_all(&line);
+                if let Some(event) = LegacyEvent::parse(&line) { let _ = notify.send(event); }
+                line.clear();
+            }
+        })
+    });
     let mut loaded_status = None;
+    let mut handshake = Handshake::default();
+    let readiness_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let result = (|| -> Result<_> {
         let mut stop_at = None;
         loop {
+            for event in notices.try_iter() {
+                if let Some(message) = handshake.observe(event)? {
+                    status(LaunchStatus::Message(message));
+                }
+            }
+            if shared_saves.is_some() && !handshake.ready
+                && std::time::Instant::now() > readiness_deadline {
+                return Err("Legacy did not report readiness; see the instance log".into());
+            }
             if loaded_status.is_none() {
                 loaded_status=loader.try_wait()?;
             }
@@ -146,10 +261,38 @@ pub(crate) fn launch_registered(
         }
     })();
     if result.is_err() { let _ = game.kill(); let _ = game.wait(); let _ = loader.kill(); }
+    if let Some(reader) = reader { let _ = reader.join(); }
     let loaded = match loaded_status { Some(status) => status, None => loader.wait()?, };
     let (game, stopped) = result?;
     if !loaded.success() || !game.success() {
-        return Err(format!("Swordfare session failed (loader {loaded}, runner {game})").into());
+        return Err(format!("Legacy session failed (loader {loaded}, runner {game}); see the instance log").into());
+    }
+    for event in notices.try_iter() {
+        if let Some(message) = handshake.observe(event)? {
+            status(LaunchStatus::Message(message));
+        }
+    }
+    if shared_saves.is_some() && (!handshake.ready || !handshake.closed) {
+        return Err("Legacy exited without completing the RCSP/1 lifecycle".into());
     }
     Ok(if stopped { LaunchOutcome::Cancelled } else { LaunchOutcome::Closed })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_requires_a_negotiated_lifecycle() -> Result<()> {
+        let mut handshake = Handshake::default();
+        assert!(handshake.observe(LegacyEvent::Ready).is_err());
+        let caps = br#"RCSP/1 capabilities {"engine":"legacy","version":"1.4.13","architecture":"aarch64","renderer":"gles1","windowPresets":true,"sharedSaves":true,"mods":false}"#;
+        assert!(LegacyEvent::parse(b"game says RCSP/1 ready").is_none());
+        handshake.observe(LegacyEvent::Hello)?;
+        handshake.observe(LegacyEvent::parse(caps).unwrap())?;
+        assert!(handshake.observe(LegacyEvent::Ready)?.is_some());
+        handshake.observe(LegacyEvent::Closed)?;
+        assert!(handshake.closed);
+        Ok(())
+    }
 }

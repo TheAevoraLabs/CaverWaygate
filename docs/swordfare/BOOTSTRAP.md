@@ -140,3 +140,29 @@ exit, and wrote `town_part1` with `spawn_from_town_herohouse`, completing
 the round trip. The out-of-process Stop marker was tested with an active
 offscreen `--play` session: it reached original quit, wrote options, and
 completed the registered destructors without a forced process kill.
+
+## Waygate Legacy engine profile
+
+In the local Linux development build, open any instance and select **Legacy**
+in the engine picker (also under **Settings → Engine**). **Set up Legacy**
+takes the original Swordigo Android 1.4.13 build 49 package. Waygate verifies
+the stock ARM64 ELF and keeps a private stock-package and asset copy under
+its data directory, without changing ReCaver's assets. The CLI equivalent
+is `waygate register-legacy PACKAGE`; the optional developer command
+`register-swordfare PACKAGE STAGED_ASSETS` instead links existing inputs.
+Stock Android assets and engine binaries are not bundled with Waygate.
+
+Nightly stays the default. Engine choice and Legacy window preset are
+independent instance preferences. Every normal Legacy launch requires an
+explicit confirmation of the save-risk dialog; **Back up saves** makes
+a backup without starting the game. Legacy uses the same `saves/` as
+ReCaver in that instance. The native guest maps just its Android Documents
+directory onto that folder; runtime cache and Android state remain apart.
+Early developer sessions' standalone saves are not merged automatically.
+No ReCaver or Kiwi mods are loaded by this Waygate Legacy path.
+
+Waygate captures Legacy output in the instance log, reports readiness via
+RCSP/1, and requests a graceful stop. The console
+`waygate smoke-swordfare-profile` runs with disposable saves and leaves the
+instance’s selected engine unchanged. Windows Legacy, full interactive RCSP
+command parity, remapping and SRE guest input/telemetry are not implemented.

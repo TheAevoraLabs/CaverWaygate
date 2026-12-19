@@ -54,11 +54,18 @@ fn main() -> Result<()> {
         ))?,
         Some("smoke-swordfare-profile") => {
             if args.next().is_some() { return Err("Expected: smoke-swordfare-profile".into()); }
-            lib.selected = lib.profiles.iter().position(|p| p.swordfare.is_some())
-                .ok_or("No registered Swordfare profile")?;
+            if lib.legacy_source().is_none() {
+                return Err("No Legacy package registered".into());
+            }
+            lib.profiles[lib.selected].choose_engine(library::EngineProfile::Legacy);
             lib.launch(true, |msg| {
                 if let LaunchStatus::Message(text) = msg { println!("{text}"); }
             }, std::sync::mpsc::channel().1)?;
+        }
+        Some("register-legacy") => {
+            let package = std::path::PathBuf::from(args.next().ok_or("Expected original APK path")?);
+            if args.next().is_some() { return Err("Expected: register-legacy PACKAGE".into()); }
+            lib.import_legacy_stock(&package)?;
         }
         Some("register-swordfare") => {
             let package = std::path::PathBuf::from(args.next().ok_or("Expected original APK path")?);
