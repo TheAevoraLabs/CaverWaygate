@@ -1,4 +1,5 @@
 #include "stock_ui_scale.h"
+#include "session_log.h"
 #include "stock_controls.h"
 #include "text_entry.h"
 // SPDX-License-Identifier: GPL-3.0-only
@@ -77,7 +78,7 @@ constexpr Word thread_stack_limit=0x100000, thread_tls_offset=0x1ff000;
 constexpr std::size_t thread_slots=8;
 constexpr Word dl_hook_token=0x7ffffff30000, dl_stock_token=0x7ffffff30010;
 constexpr std::string_view plugin_platform_functions[]{
-    "__android_log_print","__register_atfork","__cxa_atexit","__cxa_finalize",
+    "__android_log_print","__android_log_vprint","__android_log_write","__android_log_buf_write","puts","__register_atfork","__cxa_atexit","__cxa_finalize",
     "clock_gettime","dlopen","dlsym","dlclose","dladdr","__system_property_get","android_get_device_api_level",
     "__stack_chk_fail","__assert2","abort","android_set_abort_message",
     "getpid","getauxval","getenv","time","syscall","dl_iterate_phdr",
@@ -145,10 +146,45 @@ bool get_string(GuestMachine& guest, Word address, std::string& value, size_t li
     return false;
 }
 
+bool human_logs=false;
+using swordfare::runner::SessionLog;
+
 class Probe {
 public:
     Probe() : guest(std::getenv("SWORDF_DISABLE_RW_PAGE_TABLE") == nullptr),
               libc(guest, heap_base, heap_size) {}
+    ~Probe() {
+        if (human_logs) {
+            guest_console(false,{});
+            guest_console(true,{});
+        }
+    }
+
+    bool guest_console(bool error,std::string_view bytes) {
+        if (!human_logs) {
+            auto* stream=error || std::getenv("SWORDF_RCSP_EVENTS") ? stderr : stdout;
+            return bytes.empty() ? std::fflush(stream)==0
+                                 : std::fwrite(bytes.data(),1,bytes.size(),stream)==bytes.size();
+        }
+        auto& line=console_lines[error?1:0];
+        const auto flush=[&] {
+            const bool ok=line.empty() || SessionLog::guest_line(error,line);
+            line.clear();
+            return ok;
+        };
+        if (bytes.empty()) return flush();
+        for (const auto c:bytes) {
+            if (c=='\n') {
+                if (!flush()) return false;
+            } else if (c!='\r') {
+                line+=c;
+                if (line.size()==8192 && !flush()) return false;
+            }
+        }
+        return true;
+    }
+
+    std::array<std::string,2> console_lines;
 
     bool initialize_memory() {
         std::array<std::uint8_t,4096> env{};
@@ -171,12 +207,17 @@ public:
         if (!store_word(guest, tls_base + 40, guard))
             return false;
         formatter = std::make_unique<swordfare::platform::GuestFormat>(guest,heap_base,
-            [](Word stream, std::string_view bytes) {
+            [this](Word stream, std::string_view bytes) {
                 if (stream != 0 && stream != file_slots + file_stride &&
                     stream != file_slots + 2 * file_stride) return false;
-                std::FILE* out = stream == file_slots + 2 * file_stride ? stderr : stdout;
-                return std::fwrite(bytes.data(),1,bytes.size(),out) == bytes.size();
-            },[this](std::size_t n){return libc.allocate(n);});
+                return bytes.empty() || guest_console(stream==file_slots+2*file_stride,bytes);
+            },[this](std::size_t n){return libc.allocate(n);},
+            human_logs ? swordfare::platform::GuestFormat::TaggedLog(
+                [](bool is_android,unsigned priority,std::string_view tag,std::string_view msg) {
+                    constexpr std::array<std::string_view,8> syslog{"F","F","F","E","W","I","I","D"};
+                    return SessionLog::emit(is_android ? SessionLog::android_priority(priority) : syslog[priority&7],
+                        is_android?"Android":"Syslog",tag.empty()?"guest":tag,msg);
+                }) : swordfare::platform::GuestFormat::TaggedLog{});
         if (::initstate_r(1,rng_state.data(),rng_state.size(),&rng) != 0) return false;
         locale = std::make_unique<swordfare::platform::GuestLocale>(guest,heap_base);
         for (Word i = 0; i < 3; ++i)
@@ -207,7 +248,8 @@ public:
                 [this](auto a, auto p, auto n) { return guest.read(a,p,n); },
                 [this](auto a, auto p, auto n) { return guest.write(a,p,n); },
             }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets, overlays, shared_resources);
-        files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets);
+        files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets,
+            [this](bool error,std::string_view bytes){return guest_console(error,bytes);});
         if (const auto saves=std::getenv("SWORDF_SHARED_DOCUMENTS")) {
             if (std::getenv("SWORDF_DEV_PLUGIN_PLAN") || std::getenv("SWORDF_DEV_PLUGIN_DIR") ||
                 !overlays.global_root.empty() || !overlays.selected_mod_root.empty())
@@ -289,6 +331,14 @@ public:
             throw std::runtime_error(graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
         if (!graphics->Initialize(guest)) return false;
+        if (human_logs) {
+            int render_w=0,render_h=0;
+            context->RenderSize(render_w,render_h);
+            SessionLog::emit("I","Host","Display",std::string(context->DesktopCompatibility()
+                ?"SDL3 desktop GL compatibility":"SDL3 native GLES 1.x")+" | render "+
+                std::to_string(render_w)+"x"+std::to_string(render_h)+" | scale "+
+                std::to_string(context->RenderScale())+"% | zoom "+std::to_string(context->ViewZoom())+"%");
+        }
         // Reserve guest trampolines before executing any constructor.
         // eglGetProcAddress itself cannot add bindings from inside a call.
         for (const auto& name:swordfare::graphics::GuestGles1::Entrypoints())
@@ -510,6 +560,8 @@ public:
         constexpr Word env = jni_base;
         if (!begin_view(base)) return false;
         stock_controls.enable_touch_hud_policy();
+        if (human_logs)
+            SessionLog::emit("I","Host","Boot","---------------- Game ready ----------------");
         if (std::getenv("SWORDF_RCSP_EVENTS"))
             std::cout << "RCSP/1 ready" << std::endl;
         if (interactive && !input_and_draw_loop(base)) return false;
@@ -1072,9 +1124,9 @@ public:
             std::uint32_t code;
             if ((m.read_register(0) && !get_string(m,m.read_register(0),label,4096)) ||
                 !m.read(m.errno_address(heap_base),&code,sizeof code)) return false;
-            if (!label.empty()) std::cerr << label << ": ";
-            std::cerr << "guest errno " << code << '\n';
-            return true;
+            const auto message=(label.empty()?"":label+": ")+"guest errno "+std::to_string(code);
+            return human_logs ? SessionLog::emit("E","Guest","perror",message)
+                              : guest_console(true,message+"\n");
         }
         if (name=="srand") {
             return ::srandom_r(static_cast<unsigned>(m.read_register(0)),&rng)==0;
@@ -2107,6 +2159,20 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
                             const std::filesystem::path& assets = {},
                             const std::filesystem::path& state = {}, bool visible = false) {
     runtime.experimental_guest=image.experimental;
+    if (human_logs) {
+        SessionLog::emit("I","Host","Boot","---------------- Guest startup ----------------");
+#if defined(SWORDF_BUILD_REVISION)
+        SessionLog::emit("I","Host","Build","Swordfare " SWORDF_BUILD_REVISION " | Dynarmic AArch64");
+#else
+        SessionLog::emit("I","Host","Build","Swordfare | Dynarmic AArch64");
+#endif
+        SessionLog::emit("I","Host","Guest",image.experimental?"Experimental Android ARM64 image":
+            "Stock Swordigo 1.4.13 build 49 | Android 10 / API 29");
+        if (!image.stock_build_id.empty())
+            SessionLog::emit("I","Host","Loader","ELF build ID "+image.stock_build_id);
+        SessionLog::emit("I","Host","Loader",std::to_string(image.regions.size())+" regions, "+
+            std::to_string(image.imports.size())+" imports, "+std::to_string(image.initializers.size())+" initializers");
+    }
     if (with_jni) {
         const char* mode=std::getenv("SWORDF_UI_SCALE");
         if (mode && std::strcmp(mode,"desktop")!=0 && std::strcmp(mode,"stock")!=0)
@@ -2388,7 +2454,14 @@ int run_abi_smoke(Plan image, const char* assets, const char* state) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const auto startup_mode=argc>1?std::string_view(argv[1]):std::string_view{};
+    const char* style=std::getenv("SWORDF_LOG_STYLE");
+    human_logs=style ? std::strcmp(style,"hybrid")==0 :
+        (startup_mode=="--play" || startup_mode=="--experimental-play");
+    SessionLog log(human_logs);
     try {
+        if (style && std::strcmp(style,"raw")!=0 && std::strcmp(style,"hybrid")!=0)
+            throw std::runtime_error("Invalid SWORDF_LOG_STYLE; use hybrid or raw");
         const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
         const bool experimental=argc==4 &&
             (mode=="--experimental-play" || mode=="--experimental-smoke");

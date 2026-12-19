@@ -129,6 +129,7 @@ int translate_open(Word a, int& out) {
 struct GuestFiles::State {
     Guest* guest;
     Word errno_cell;
+    Console console;
     std::filesystem::path state_path, resource_path, shared_path;
     Fd shared_fd;
     Fd state_fd, resource_fd;
@@ -154,8 +155,8 @@ struct GuestFiles::State {
     Word next_directory = 0x00007fff02000000;
     bool directory_memory_ready;
 
-    State(Guest& g, Word e, std::filesystem::path s, std::filesystem::path r)
-        : guest(&g), errno_cell(e), state_path(pinned_path(s)), resource_path(pinned_path(r)),
+    State(Guest& g, Word e, std::filesystem::path s, std::filesystem::path r, Console output)
+        : guest(&g), errno_cell(e), console(std::move(output)), state_path(pinned_path(s)), resource_path(pinned_path(r)),
           state_fd(state_path.empty() ? -1 : ::open(state_path.c_str(), dir_flags)),
           resource_fd(resource_path.empty() ? -1 : ::open(resource_path.c_str(), dir_flags)),
           directory_memory_ready(g.map_region(directory_scratch, directory_limit * directory_stride,
@@ -381,6 +382,7 @@ struct GuestFiles::State {
 
         if (name == "fflush" && !a) {
             int error = 0;
+            if (console && (!console(false,{}) || !console(true,{}))) error=EIO;
             for (const auto& i : streams) if (std::fflush(i.second.stream) == EOF && !error) error = errno;
             for (auto* console : {stdout, stderr}) if (std::fflush(console) == EOF && !error) error = errno;
             return error ? fail(error) : result(0);
@@ -407,6 +409,9 @@ struct GuestFiles::State {
             return status ? fail(status) : result(0);
         }
         if (name == "fileno") return result(i->second.fd); // only tracked guest streams reach here
+        const bool console_stream=i==streams.end() && bool(console);
+        if (name == "fflush" && console_stream)
+            return console(cookie==stderr_cookie,{}) ? result(0) : fail(EIO);
         if (name == "fflush") return std::fflush(stream) == EOF ? fail(errno) : result(0);
         if (name == "feof") return result(std::feof(stream));
         if (name == "ferror") return result(std::ferror(stream));
@@ -426,6 +431,11 @@ struct GuestFiles::State {
             return value == EOF && std::ferror(stream) ? fail(errno) : result(value);
         }
         if (name == "fputc" || name == "putc") {
+            if (console_stream) {
+                const char byte=static_cast<char>(a);
+                return console(cookie==stderr_cookie,{&byte,1})
+                    ? result(static_cast<unsigned char>(byte)) : fail(EIO);
+            }
             const int value = std::fputc(static_cast<int>(a), stream);
             return value == EOF ? fail(errno) : result(value);
         }
@@ -451,6 +461,8 @@ struct GuestFiles::State {
         if (name == "fputs") {
             std::string str;
             if (const int e = read_string(a, str, stream_transfer_limit)) return fail(e);
+            if (console_stream)
+                return str.empty() || console(cookie==stderr_cookie,str) ? result(0) : fail(EIO);
             const int value = std::fputs(str.c_str(), stream);
             return value == EOF ? fail(errno) : result(value);
         }
@@ -460,6 +472,9 @@ struct GuestFiles::State {
         std::vector<uint8_t> bytes(count);
         if (write) {
             if (!guest->read(a, bytes.data(), count)) return fail(EFAULT, 0);
+            if (console_stream)
+                return console(cookie==stderr_cookie,{reinterpret_cast<const char*>(bytes.data()),count})
+                    ? result(c) : fail(EIO,0);
             const auto put = std::fwrite(bytes.data(), 1, count, stream);
             return put != count && std::ferror(stream) ? fail(errno, put / b) : result(put / b);
         }
@@ -601,6 +616,13 @@ struct GuestFiles::State {
         }
         if (name == "read" || name == "write" || name == "close" || name == "lseek" ||
             name == "lseek64" || name == "fstat" || name == "fstat64") {
+            if (name=="write" && console && (a==1 || a==2)) {
+                if (!c) return result(0);
+                const auto count=static_cast<std::size_t>(std::min<Word>(transfer_limit,c));
+                std::string bytes(count,'\0');
+                if (!g.read(b,bytes.data(),count)) return fail(EFAULT);
+                return console(a==2,bytes) ? result(count) : fail(EIO);
+            }
             const auto fd = descriptors.find(static_cast<int>(a));
             if (fd == descriptors.end() || !fd->second) return fail(EBADF);
             if (name == "close") { descriptors.erase(fd); return result(0); }
@@ -716,8 +738,8 @@ struct GuestFiles::State {
 };
 
 GuestFiles::GuestFiles(Guest& guest, Word errno_cell, std::filesystem::path state,
-                       std::filesystem::path resource_root)
-    : state_(std::make_shared<State>(guest, errno_cell, std::move(state), std::move(resource_root))) {}
+                       std::filesystem::path resource_root, Console console)
+    : state_(std::make_shared<State>(guest, errno_cell, std::move(state), std::move(resource_root), std::move(console))) {}
 
 std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
     constexpr std::string_view names[] = {"stat", "stat64", "access", "chmod", "mkdir", "rename", "remove", "open", "open64", "__open_2",

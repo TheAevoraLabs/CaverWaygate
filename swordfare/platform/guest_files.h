@@ -3,6 +3,7 @@
 #include "swordfare/cpu/guest_machine.h"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -14,8 +15,9 @@ namespace swordfare::platform {
 class GuestFiles {
 public:
     using Word = cpu::GuestMachine::Address;
+    using Console = std::function<bool(bool error, std::string_view)>;
     GuestFiles(cpu::GuestMachine&, Word errno_cell, std::filesystem::path state,
-               std::filesystem::path resource_root);
+               std::filesystem::path resource_root, Console console = {});
     std::optional<cpu::GuestMachine::Import> dispatch(std::string_view) const;
     // The Android resolver may open a pinned overlay by approved host path.
     // Instance resources may also shadow stock logical paths, read-only.

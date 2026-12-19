@@ -77,3 +77,17 @@ use the original 480×320 design grid for mods written for mobile dimensions.
 `SWORDF_UI_SCALE=desktop` explicitly requests the default. Restart Legacy to
 change the preset. Existing Android files are not modified; unsupported and
 experimental guest images keep their own UI sizing.
+
+## Session logs
+
+Interactive Legacy uses hybrid logs such as
+`22:28:04.521 [I] [Guest/stdio] Resources path set to: resources`.
+`Host` identifies the runner, `Guest` is guest standard I/O,
+`Android/<tag>` preserves a native Android tag and priority, and
+`Syslog` identifies guest syslog messages. This is local output, not an
+Android system log buffer or device logcat connection. File writes and
+format-to-string APIs are not decorated. RCSP messages retain their exact
+wire format on stdout; guest text never enters that stream in managed sessions.
+
+Use `SWORDF_LOG_STYLE=raw` for the original diagnostic format or
+`SWORDF_LOG_STYLE=hybrid` to exercise formatted logs in noninteractive smoke tests.

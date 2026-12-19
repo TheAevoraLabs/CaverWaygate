@@ -42,14 +42,23 @@ int main() {
         ++allocations;
         return bytes<=32 ? data+0x4200 : 0;
     });
-    const std::array<const char*,14> names{{
+    const std::array<const char*,19> names{{
         "snprintf","vsnprintf","printf","fprintf","vfprintf",
         "__vsprintf_chk","__sprintf_chk","__vsnprintf_chk","__snprintf_chk",
         "sscanf","vasprintf","openlog","closelog","syslog",
+        "puts","__android_log_print","__android_log_write","__android_log_buf_write","__android_log_vprint",
     }};
+    std::string tagged_message;
+    unsigned android_priority=0;
+    GuestFormat tagged(g,data,{}, {},[&](bool android,unsigned priority,std::string_view tag,std::string_view message) {
+        CHECK(android && tag=="Caver");
+        android_priority=priority;
+        tagged_message=std::string(message);
+        return true;
+    });
     std::array<uint8_t, 4096> instructions{};
     for (size_t i = 0; i < names.size(); ++i) {
-        const auto cb = fmt.dispatch(names[i]);
+        const auto cb = (i>=15 ? tagged : fmt).dispatch(names[i]);
         const auto gate = GuestMachine::import_begin + i*4;
         CHECK(cb && g.bind_import(gate, *cb));
         constexpr uint32_t ops[] = {
@@ -149,6 +158,18 @@ int main() {
     call(12,{});
     call(13,{3,put(format,"reset")});
     CHECK(collected=="[Syslog/30] mod : event 42 \n[Syslog/11] reset\n");
+    collected.clear();
+    CHECK(call(14,{put(arg,"stock")})==0 && collected=="stock\n");
+    constexpr Word tag=data+0x4100;
+    CHECK(call(15,{5,put(tag,"Caver"),put(format,"warn %u"),42})==7);
+    CHECK(android_priority==5 && tagged_message=="warn 42");
+    CHECK(call(16,{6,tag,put(arg,"literal %n")})==10);
+    CHECK(android_priority==6 && tagged_message=="literal %n");
+    CHECK(call(17,{0,4,tag,put(arg,"buffer")})==6);
+    CHECK(android_priority==4 && tagged_message=="buffer");
+    put(arg,"saved");
+    CHECK(call(18,{3,tag,put(format,"%s"),va})==5);
+    CHECK(android_priority==3 && tagged_message=="saved");
     CHECK(!fmt.dispatch("vsprintf"));
     std::cout << "Guest ARM64 printf/scanf, allocator-backed vasprintf and private syslog tests passed\n";
 }

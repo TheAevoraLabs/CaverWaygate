@@ -385,9 +385,9 @@ void sanitize_log(std::string& value) {
 
 struct GuestFormat::LogState { std::string ident; unsigned facility=8; };
 
-GuestFormat::GuestFormat(Guest& guest, Word errno_cell, Output output, Allocate allocate)
+GuestFormat::GuestFormat(Guest& guest, Word errno_cell, Output output, Allocate allocate, TaggedLog tagged_log)
     : guest_(&guest), errno_cell_(errno_cell), output_(std::move(output)),
-      allocate_(std::move(allocate)), log_(std::make_shared<LogState>()) {}
+      allocate_(std::move(allocate)), tagged_log_(std::move(tagged_log)), log_(std::make_shared<LogState>()) {}
 
 std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const {
     const bool sized_checked = name == "__snprintf_chk" || name == "__vsnprintf_chk";
@@ -400,18 +400,29 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
     const bool openlog = name == "openlog";
     const bool closelog = name == "closelog";
     const bool list = asprintf || name == "vsnprintf" || name == "vfprintf" ||
-                      name == "__vsprintf_chk" || name == "__vsnprintf_chk";
-    const bool android_log = name == "__android_log_print";
+                      name == "__vsprintf_chk" || name == "__vsnprintf_chk" || name=="__android_log_vprint";
+    const bool android_write = name=="__android_log_write";
+    const bool android_buf = name=="__android_log_buf_write";
+    const bool android_log = name=="__android_log_print" || name=="__android_log_vprint" ||
+                             android_write || android_buf;
+    const bool puts = name == "puts";
     if (!sized && !checked && !stream && !android_log && !scanning && !asprintf &&
-        !syslog && !openlog && !closelog && name != "printf") return std::nullopt;
+        !syslog && !openlog && !closelog && !puts && name != "printf") return std::nullopt;
     return Guest::Import([owner=guest_, fallback_errno=errno_cell_, sink=output_, sized, sized_checked,
-                          checked, stream, list, android_log, asprintf, scanning, syslog,
-                          openlog, closelog, log=log_, allocate=allocate_](Guest& g) {
+                          checked, stream, list, android_log, android_write, android_buf, asprintf, scanning, syslog,
+                          openlog, closelog, puts, log=log_, tagged=tagged_log_, allocate=allocate_](Guest& g) {
         if (&g != owner) return false;
         auto fail = [&](int code) {
             const std::array<uint8_t, 4> bytes{{static_cast<uint8_t>(code), static_cast<uint8_t>(code >> 8), 0, 0}};
             return g.write(g.errno_address(fallback_errno), bytes.data(), bytes.size()) && g.write_register(0, Word(-1));
         };
+        if (puts) {
+            std::string value;
+            if (const int error=text(g,g.read_register(0),output_limit+1,true,value)) return fail(error);
+            value+='\n';
+            if (!sink || !sink(0,value)) return fail(EIO);
+            return g.write_register(0,0);
+        }
         if (openlog || closelog) {
             std::string ident;
             if (openlog && g.read_register(0)) {
@@ -436,14 +447,15 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
         // Bionic ignores the fortify flag itself, but checks the compiler's
         // byte-size bound. A known overflow stops guest execution rather than
         // returning success or leaving behind a truncated string.
-        const unsigned fmt_lane = sized_checked ? 4 : checked ? 3 : (sized || android_log) ? 2 : (stream || asprintf || syslog) ? 1 : 0;
+        const unsigned fmt_lane = android_buf ? 3 : sized_checked ? 4 : checked ? 3 : (sized || android_log) ? 2 : (stream || asprintf || syslog) ? 1 : 0;
         if (sized_checked && g.read_register(1) > g.read_register(3)) return false;
         std::string format, rendered;
-        if (const int error = text(g, g.read_register(fmt_lane), format_limit, true, format)) return fail(error);
+        if (const int error = text(g, g.read_register(fmt_lane), (android_write || android_buf) ? output_limit+1 : format_limit, true, format)) return fail(error);
         Args args(g);
         args.x = fmt_lane + 1;
         if (list && !args.va(g.read_register(args.x))) return fail(EFAULT);
-        if (const int error = render(format, args, rendered)) return fail(error);
+        if (android_write || android_buf) rendered=std::move(format);
+        else if (const int error = render(format, args, rendered)) return fail(error);
         const auto rendered_size = rendered.size();
         if (asprintf) {
             if (!allocate) return fail(ENOSYS);
@@ -455,6 +467,7 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
             sanitize_log(rendered);
             unsigned priority=static_cast<unsigned>(out_ptr) & 0x3ff;
             if (!(priority & 0x3f8)) priority |= log->facility;
+            if (tagged) return tagged(false,priority,log->ident,rendered);
             return sink && sink(0,"[Syslog/"+std::to_string(priority)+"] "+
                                    (log->ident.empty() ? "" : log->ident+": ")+rendered+"\n");
         } else if (checked) {
@@ -469,12 +482,14 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
             }
         } else if (android_log) {
             std::string tag;
-            if (const int error=text(g,g.read_register(1),128,true,tag)) return fail(error);
+            if (const int error=text(g,g.read_register(android_buf?2:1),128,true,tag)) return fail(error);
             // Keep terminal control bytes from crossing the guest log bridge.
             auto clean=[](char c){return static_cast<unsigned char>(c)<32 || c==127 ? ' ' : c;};
             for (auto& c:tag) c=clean(c);
             for (auto& c:rendered) c=clean(c);
-            if (!sink || !sink(0,"[Android/"+tag+"] "+rendered+"\n")) return fail(EBADF);
+            if (tagged) {
+                if (!tagged(true,static_cast<unsigned>(g.read_register(android_buf?1:0)),tag,rendered)) return fail(EIO);
+            } else if (!sink || !sink(0,"[Android/"+tag+"] "+rendered+"\n")) return fail(EBADF);
         } else {
             if (!sink || (stream && !g.read_register(0)) ||
                 !sink(stream ? g.read_register(0) : 0, rendered)) return fail(EBADF);
