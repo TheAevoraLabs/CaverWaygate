@@ -98,11 +98,12 @@ fn validate_elf(image: &[u8]) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports] <game.apk|apks|apkm|xapk>";
+    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan] <game.apk|apks|apkm|xapk>";
     let first = args.next().ok_or(USAGE)?;
     let mode = match first.to_str() {
         Some("--vector2-probe-bytes") => 1,
         Some("--list-imports") => 2,
+        Some("--write-runner-plan") => 3,
         Some(arg) if arg.starts_with("--") => return Err(USAGE.into()),
         _ => 0,
     };
@@ -122,6 +123,9 @@ fn run() -> Result<()> {
         std::io::stdout().lock().write_all(loaded.vector2_probe()?)?;
         return Ok(());
     }
+    if mode == 3 {
+        return loaded.write_plan(&mut std::io::BufWriter::new(std::io::stdout().lock()));
+    }
     if mode == 2 {
         for name in loaded.imports {
             println!("{name}");
@@ -130,8 +134,8 @@ fn run() -> Result<()> {
     }
     println!("engine=Swordigo-1.4.13-49 abi=android-arm64 engine_bytes={} sha256={sha} openal_entry={} executed=false",
              image.len(), inventory.openal);
-    println!("load_segments={} mapped_bytes={} relative_relocations={} local_symbol_relocations={} pending_relocations={} unique_imports={} needed={}",
-             loaded.load_segments, loaded.bytes.len(), loaded.relatives, loaded.local_symbols, loaded.imports_pending, loaded.imports.len(), loaded.needed.join(","));
+    println!("load_segments={} mapped_bytes={} relative_relocations={} local_symbol_relocations={} pending_relocations={} unique_imports={} initializers={} needed={}",
+             loaded.load_segments, loaded.bytes.len(), loaded.relatives, loaded.local_symbols, loaded.imports_pending, loaded.imports.len(), loaded.initializers.len(), loaded.needed.join(","));
     Ok(())
 }
 

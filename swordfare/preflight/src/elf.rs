@@ -28,10 +28,60 @@ pub(crate) struct Image {
     pub(crate) imports_pending: usize,
     pub(crate) imports: std::collections::BTreeSet<String>,
     loads: Vec<Segment>,
+    pub(crate) fixups: Vec<Fixup>,
+    pub(crate) initializers: Vec<u64>,
+    pub(crate) base: u64,
     pub(crate) needed: Vec<String>,
 }
 
+pub(crate) struct Fixup {
+    pub(crate) address: u64,
+    pub(crate) name: String,
+    pub(crate) addend: i64,
+    pub(crate) kind: u32,
+    pub(crate) symbol_type: u8,
+    pub(crate) weak: bool,
+}
+
 impl Image {
+    /// Internal little-endian protocol for the isolated Swordfare runner.
+    /// Guest memory addresses are never interpreted as host pointers.
+    pub(crate) fn write_plan(&self, output: &mut impl std::io::Write) -> Result<()> {
+        fn integer(out: &mut impl std::io::Write, value: u64) -> Result<()> {
+            out.write_all(&value.to_le_bytes())?;
+            Ok(())
+        }
+        fn name(out: &mut impl std::io::Write, value: &str) -> Result<()> {
+            integer(out, value.len() as u64)?;
+            out.write_all(value.as_bytes())?;
+            Ok(())
+        }
+
+        output.write_all(b"SWFPLAN1")?;
+        integer(output, self.base)?;
+        integer(output, self.loads.len() as u64)?;
+        integer(output, self.fixups.len() as u64)?;
+        integer(output, self.initializers.len() as u64)?;
+        for seg in &self.loads {
+            integer(output, self.base + seg.address)?;
+            integer(output, seg.mem_len)?;
+            integer(output, seg.flags.into())?;
+            output.write_all(range(&self.bytes, seg.address, seg.mem_len)?)?;
+        }
+        for fixup in &self.fixups {
+            integer(output, fixup.address)?;
+            integer(output, fixup.addend as u64)?;
+            integer(output, fixup.kind.into())?;
+            integer(output, fixup.symbol_type.into())?;
+            integer(output, u64::from(fixup.weak))?;
+            name(output, &fixup.name)?;
+        }
+        for initializer in &self.initializers {
+            integer(output, *initializer)?;
+        }
+        Ok(())
+    }
+
     // Build-49-only probe; caller must verify the complete image fingerprint.
     pub(crate) fn vector2_probe(&self) -> Result<&[u8]> {
         const PC: u64 = 0x53988c;
@@ -138,7 +188,7 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
         match tag {
             0 => { ended = true; break; }
             1 => needed_offsets.push(val),
-            2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 20 | 23 => {
+            2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 20 | 23 | 25 | 27 => {
                 if tags.insert(tag, val).is_some() {
                     return Err("Duplicate ELF dynamic metadata".into());
                 }
@@ -165,6 +215,7 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
     let mut relatives = 0;
     let mut local_symbols = 0;
     let mut imports = std::collections::BTreeSet::new();
+    let mut fixups = Vec::new();
     let mut imports_pending = 0;
     for (addr, len) in [(tag(7)?, tag(8)?), (tag(23)?, tag(2)?)] {
         for entry in file_range(file, &loads, addr, len)?.chunks_exact(24) {
@@ -193,8 +244,17 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
                         if end == 0 {
                             return Err("Empty imported symbol name".into());
                         }
-                        imports.insert(std::str::from_utf8(&tail[..end])?.to_owned());
+                        let name = std::str::from_utf8(&tail[..end])?.to_owned();
+                        imports.insert(name.clone());
                         imports_pending += 1;
+                        fixups.push(Fixup {
+                            address: base + dest,
+                            name,
+                            addend,
+                            kind: u32::try_from(kind)?,
+                            symbol_type: symbol[4] & 0xf,
+                            weak: symbol[4] >> 4 == 2,
+                        });
                         continue;
                     }
                     if section >= 0xff00 || symbol[4] & 0xf == 10 {
@@ -210,7 +270,35 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
             bytes[dest..dest + 8].copy_from_slice(&value.to_le_bytes());
         }
     }
-    Ok(Image { bytes, load_segments: loads.len(), relatives, local_symbols, imports_pending, imports, needed, loads })
+    let mut initializers = Vec::new();
+    let mut add_initializer = |address: u64| -> Result<()> {
+        if address == 0 || address == u64::MAX {
+            return Ok(());
+        }
+        let offset = address.checked_sub(base).ok_or("Initializer is outside the guest")?;
+        if offset % 4 != 0 || !loads.iter().any(|s|
+            s.flags & PF_X != 0 && includes(s.address, s.file_len, offset, 4)) {
+            return Err("Initializer is not a guest instruction address".into());
+        }
+        initializers.push(address);
+        Ok(())
+    };
+    if let Some(init) = tags.get(&12) {
+        if *init != 0 {
+            add_initializer(base.checked_add(*init).ok_or("Initializer overflows")?)?;
+        }
+    }
+    match (tags.get(&25), tags.get(&27)) {
+        (Some(&address), Some(&length)) if length % 8 == 0 => {
+            file_range(file, &loads, address, length)?;
+            for words in range(&bytes, address, length)?.chunks_exact(8) {
+                add_initializer(u64_at(words, 0)?)?;
+            }
+        }
+        (None, None) => {}
+        _ => return Err("Invalid ELF initializer array".into()),
+    }
+    Ok(Image { bytes, load_segments: loads.len(), relatives, local_symbols, imports_pending, imports, needed, loads, fixups, initializers, base })
 }
 
 #[cfg(test)]
@@ -266,6 +354,14 @@ mod tests {
         assert_eq!(mapped.relatives, 1);
         assert_eq!(mapped.local_symbols, 1);
         assert_eq!(mapped.imports_pending, 1);
+        assert_eq!(mapped.fixups[0].address, 0x10410);
+        assert_eq!(mapped.fixups[0].kind, 1025);
+        assert_eq!(mapped.fixups[0].name, "thing");
+        assert!(!mapped.fixups[0].weak);
+        let mut plan = Vec::new();
+        mapped.write_plan(&mut plan).unwrap();
+        assert_eq!(&plan[..8], b"SWFPLAN1");
+        assert_eq!(u64_at(&plan, 24).unwrap(), 1);
         assert_eq!(mapped.imports.into_iter().collect::<Vec<_>>(), ["thing"]);
         assert_eq!(u64_at(&mapped.bytes, 0x400).unwrap(), 0x10450);
         assert_eq!(u64_at(&mapped.bytes, 0x408).unwrap(), 0x10408);

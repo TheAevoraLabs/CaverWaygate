@@ -67,3 +67,30 @@ only; neither is modified or required by the standalone package preflight.
 SRE and Kiwi plugins are deferred until vanilla gameplay is stable. The
 [Kiwi Launcher reference revision](https://github.com/lw-kizii/launcher/commit/2ce3a7e3c437c506b6045f6705954375d7bd3015)
 was located but not integrated or qualified. Windows has not been tested.
+
+## Real initializer checkpoint
+
+The isolated native runner now consumes the prepared image, enforces guest
+read/write/execute regions, and calls the stock ELF's 26 dynamic initializers.
+Its constructor-only test returned from all 26 and ran registered destructors.
+The JNI diagnostic then returned from setFilesDir, setCacheDir, setAssetManager,
+handleApplicationLaunch, setupNativeInterface and setupApplication. No game
+machine code was patched. A registration that cannot be served stops with the
+real guest PC and recent imports; it never returns fabricated success.
+
+To reproduce on Fedora with the local Dynarmic development build, put the
+original package in `PACKAGE` and give the diagnostic a fresh asset tree:
+
+```sh
+scratch=$(mktemp -d)
+python3 swordfare/runner/stage-stock-assets.py "$PACKAGE" "$scratch/assets"
+manifest=swordfare/preflight/Cargo.toml
+cargo run --quiet --locked --manifest-path "$manifest" -- --write-runner-plan "$PACKAGE" |
+  SDL_VIDEODRIVER=offscreen ALSOFT_DRIVERS=null bash swordfare/runner/test-init-local.sh --through-jni "$scratch/assets"
+```
+
+Use `--first-frame` only as a diagnostic: the path advanced into the stock
+scene's numeric parser after real GLES and asset loading. A completed menu
+frame, input, gameplay, save parity, Windows, and Waygate UI integration are
+not established by these checks. The `--through-jni` and `--first-frame`
+tests use new save and cache directories, never a Waygate or Neo save.

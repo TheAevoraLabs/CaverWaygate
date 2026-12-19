@@ -1,0 +1,81 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace swordfare::cpu {
+
+struct Permissions { bool read = false; bool write = false; bool execute = false; };
+enum class CallStatus {
+    returned, busy, invalid_entry, invalid_thread, memory_fault,
+    guest_exception, unsupported_instruction, import_failed, tick_limit
+};
+struct ImportTransition {
+    std::uint64_t gate;
+    std::uint64_t caller_lr;
+};
+struct CallResult {
+    CallStatus status;
+    std::uint64_t value = 0;
+    std::uint64_t pc = 0;
+    std::uint64_t fault_address = 0;
+};
+
+// Single host thread only. This is an AArch64 userspace execution component,
+// not an ELF loader or syscall implementation. All addresses are guest virtual.
+class GuestMachine {
+public:
+    using Address = std::uint64_t;
+    using Import = std::function<bool(GuestMachine&)>;
+    static constexpr Address return_address = 0x00007fffffff0000;
+    static constexpr Address import_begin = return_address + 0x1000;
+    static constexpr Address import_end = import_begin + 0x10000;
+
+    GuestMachine();
+    ~GuestMachine();
+    GuestMachine(const GuestMachine&) = delete;
+    GuestMachine& operator=(const GuestMachine&) = delete;
+
+    // Regions are owned, zero-filled after the initializer, and cannot overlap.
+    // Pass final permissions and an already relocated initializer from the loader.
+    // W+X mappings are rejected; use a separate staging buffer for relocations.
+    bool map_region(Address base, std::size_t size, Permissions,
+                    const std::uint8_t* bytes = nullptr, std::size_t byte_count = 0);
+    bool read(Address, void*, std::size_t) const;
+    bool write(Address, const void*, std::size_t);
+    bool can_write(Address, std::size_t) const;
+    bool configure_thread(Address stack_top, Address tls = 0);
+    bool bind_import(Address, Import);
+    // From an import handler, call a guest function on the current guest stack.
+    // On a normal return, finish publishes the host service result in guest x0.
+    bool schedule_callback(Address entry, std::array<std::uint64_t, 8> args, Import finish);
+
+    // Registers x0..x30 only. Imports set x0 and return true on success;
+    // exceptions thrown by the handler are converted to import_failed.
+    std::uint64_t read_register(std::size_t) const;
+    bool write_register(std::size_t, std::uint64_t);
+    std::uint32_t read_float_bits(std::size_t) const;
+    std::uint64_t read_double_bits(std::size_t) const;
+    bool write_float_bits(std::size_t, std::uint32_t);
+    bool write_double_bits(std::size_t, std::uint64_t);
+    Address stack_pointer() const;
+
+    // At most 24 most recent attempted host dispatches, oldest first.
+    // Cleared on a new top-level call. Contains guest addresses only.
+    std::vector<ImportTransition> recent_imports() const;
+
+    // Successful/failed calls share guest mappings and TLS. Every top-level
+    // call starts with reset integer/FP state and the configured SP.
+    CallResult call(Address entry, std::array<std::uint64_t, 8> args = {},
+                    std::uint64_t tick_budget = 10'000'000);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace swordfare::cpu

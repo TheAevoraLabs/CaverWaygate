@@ -1,0 +1,454 @@
+#include "guest_machine.h"
+
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+
+#include <algorithm>
+#include <cstring>
+#include <exception>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace swordfare::cpu {
+namespace {
+
+using Dynarmic::A64::Exception;
+using Dynarmic::A64::Jit;
+using Dynarmic::A64::VAddr;
+using Dynarmic::A64::Vector;
+constexpr std::uint32_t gate_instruction = 0xd4200000; // BRK #0, synthetic gate, not guest code
+constexpr std::uint64_t guest_limit = 1ull << 48;
+constexpr VAddr callback_return = GuestMachine::return_address + 4;
+constexpr VAddr reserved_end = GuestMachine::import_end;
+constexpr std::size_t import_trace_capacity = 24;
+
+enum class Access { read, write, execute };
+
+bool range_valid(VAddr base, std::size_t size) {
+    return base < guest_limit && size <= guest_limit - base;
+}
+
+} // namespace
+
+struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
+    struct Region {
+        Permissions permissions;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    std::map<VAddr, Region> regions;
+    std::map<VAddr, Import> imports;
+    Dynarmic::ExclusiveMonitor monitor{1};
+    std::unique_ptr<Jit> jit;
+    std::uint64_t tls = 0;
+    std::uint64_t tls_readonly = 0;
+    VAddr stack_top = 0;
+    std::uint64_t ticks = 0;
+    std::uint64_t start_ticks = 0;
+    std::optional<VAddr> gate;
+    std::optional<CallStatus> stop;
+    VAddr fault_address = 0;
+    std::optional<VAddr> fault_pc;
+    std::array<ImportTransition, import_trace_capacity> import_trace{};
+    std::size_t import_trace_next = 0;
+    std::size_t import_trace_size = 0;
+    bool running = false;
+    bool dispatching = false;
+    struct Scheduled { VAddr entry; std::array<std::uint64_t, 8> args; Import finish; };
+    struct Continuation { VAddr link; VAddr stack; Import finish; };
+    std::optional<Scheduled> scheduled;
+    std::vector<Continuation> continuations;
+
+    Impl() {
+        Dynarmic::A64::UserConfig config{};
+        config.callbacks = this;
+        config.global_monitor = &monitor;
+        config.check_halt_on_memory_access = true;
+        config.tpidr_el0 = &tls;
+        config.tpidrro_el0 = &tls_readonly;
+        jit = std::make_unique<Jit>(config);
+    }
+
+    using Map = std::map<VAddr, Region>;
+    Map::const_iterator find(VAddr addr) const {
+        auto it = regions.upper_bound(addr);
+        if (it == regions.begin()) return regions.end();
+        --it;
+        return addr - it->first < it->second.bytes.size() ? it : regions.end();
+    }
+
+    bool allowed(VAddr addr, std::size_t size, Access access) const {
+        if (!range_valid(addr, size)) return false;
+        while (size) {
+            auto it = find(addr);
+            if (it == regions.end()) return false;
+            const auto& p = it->second.permissions;
+            if ((access == Access::read && !p.read) ||
+                (access == Access::write && !p.write) ||
+                (access == Access::execute && !p.execute))
+                return false;
+            const auto n = std::min(size, it->second.bytes.size() - static_cast<std::size_t>(addr - it->first));
+            addr += n;
+            size -= n;
+        }
+        return true;
+    }
+
+    bool read_bytes(VAddr addr, void* result, std::size_t size, Access access = Access::read) const {
+        if ((size && !result) || !allowed(addr, size, access)) return false;
+        auto* out = static_cast<std::uint8_t*>(result);
+        while (size) {
+            auto it = find(addr);
+            const auto offset = static_cast<std::size_t>(addr - it->first);
+            const auto n = std::min(size, it->second.bytes.size() - offset);
+            std::memcpy(out, it->second.bytes.data() + offset, n);
+            out += n;
+            addr += n;
+            size -= n;
+        }
+        return true;
+    }
+
+    bool write_bytes(VAddr addr, const void* source, std::size_t size) {
+        if ((size && !source) || !allowed(addr, size, Access::write)) return false;
+        auto* in = static_cast<const std::uint8_t*>(source);
+        while (size) {
+            auto it = regions.upper_bound(addr);
+            --it;
+            const auto offset = static_cast<std::size_t>(addr - it->first);
+            const auto n = std::min(size, it->second.bytes.size() - offset);
+            std::memcpy(it->second.bytes.data() + offset, in, n);
+            in += n;
+            addr += n;
+            size -= n;
+        }
+        return true;
+    }
+
+    void fail(CallStatus status, VAddr addr, std::optional<VAddr> pc = {}) {
+        if (!stop) { stop = status; fault_address = addr; fault_pc = pc; }
+        jit->HaltExecution();
+    }
+
+    void fail_data(VAddr addr) {
+        if (!stop) { stop = CallStatus::memory_fault; fault_address = addr; }
+        // With check_halt_on_memory_access this flag makes Dynarmic store the
+        // actual guest load/store PC before returning from Run().
+        jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    }
+
+    void trace_import(VAddr address, VAddr caller_lr) {
+        import_trace[import_trace_next] = {address, caller_lr};
+        import_trace_next = (import_trace_next + 1) % import_trace.size();
+        import_trace_size = std::min(import_trace_size + 1, import_trace.size());
+    }
+
+    template<class T> static T from_le(const std::uint8_t* bytes) {
+        static_assert(std::is_unsigned_v<T>);
+        T value{};
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            value |= static_cast<T>(static_cast<std::uint64_t>(bytes[i]) << (8 * i));
+        return value;
+    }
+
+    template<class T> static void to_le(T value, std::uint8_t* bytes) {
+        static_assert(std::is_unsigned_v<T>);
+        for (std::size_t i = 0; i < sizeof(T); ++i)
+            bytes[i] = static_cast<std::uint8_t>(value >> (8 * i));
+    }
+
+    template<class T> T load(VAddr addr) {
+        std::array<std::uint8_t, sizeof(T)> bytes{};
+        if (stop) return {};
+        if (!read_bytes(addr, bytes.data(), bytes.size())) {
+            fail_data(addr);
+            return {};
+        }
+        return from_le<T>(bytes.data());
+    }
+
+    template<class T> void store(VAddr addr, T value) {
+        if (stop) return;
+        std::array<std::uint8_t, sizeof(T)> bytes{};
+        to_le(value, bytes.data());
+        if (!write_bytes(addr, bytes.data(), bytes.size()))
+            fail_data(addr);
+    }
+
+    template<class T> bool store_exclusive(VAddr addr, T value, T expected) {
+        if (stop) return false;
+        if (!allowed(addr, sizeof(T), Access::write)) {
+            fail_data(addr);
+            return false;
+        }
+        if (load<T>(addr) != expected || stop) return false;
+        store(addr, value);
+        return !stop;
+    }
+
+    bool MemoryWriteExclusive8(VAddr a, std::uint8_t value, std::uint8_t expected) override {
+        return store_exclusive(a, value, expected);
+    }
+    bool MemoryWriteExclusive16(VAddr a, std::uint16_t value, std::uint16_t expected) override {
+        return store_exclusive(a, value, expected);
+    }
+    bool MemoryWriteExclusive32(VAddr a, std::uint32_t value, std::uint32_t expected) override {
+        return store_exclusive(a, value, expected);
+    }
+    bool MemoryWriteExclusive64(VAddr a, std::uint64_t value, std::uint64_t expected) override {
+        return store_exclusive(a, value, expected);
+    }
+    bool MemoryWriteExclusive128(VAddr a, Vector value, Vector expected) override {
+        if (stop) return false;
+        if (!allowed(a, 16, Access::write)) {
+            fail_data(a);
+            return false;
+        }
+        if (MemoryRead128(a) != expected || stop) return false;
+        MemoryWrite128(a, value);
+        return !stop;
+    }
+
+    bool is_gate(VAddr addr) const { return addr == return_address || addr == callback_return || imports.count(addr); }
+
+    std::optional<std::uint32_t> MemoryReadCode(VAddr addr) override {
+        if (addr % 4) return std::nullopt;
+        if (is_gate(addr)) return gate_instruction;
+        std::array<std::uint8_t, 4> bytes{};
+        if (!read_bytes(addr, bytes.data(), bytes.size(), Access::execute)) return std::nullopt;
+        return from_le<std::uint32_t>(bytes.data());
+    }
+
+    std::uint8_t MemoryRead8(VAddr a) override { return load<std::uint8_t>(a); }
+    std::uint16_t MemoryRead16(VAddr a) override { return load<std::uint16_t>(a); }
+    std::uint32_t MemoryRead32(VAddr a) override { return load<std::uint32_t>(a); }
+    std::uint64_t MemoryRead64(VAddr a) override { return load<std::uint64_t>(a); }
+    Vector MemoryRead128(VAddr a) override {
+        if (stop) return {};
+        std::array<std::uint8_t, 16> bytes{};
+        if (!read_bytes(a, bytes.data(), bytes.size())) {
+            fail_data(a);
+            return {};
+        }
+        return {from_le<std::uint64_t>(bytes.data()), from_le<std::uint64_t>(bytes.data() + 8)};
+    }
+
+    void MemoryWrite8(VAddr a, std::uint8_t value) override { store(a, value); }
+    void MemoryWrite16(VAddr a, std::uint16_t value) override { store(a, value); }
+    void MemoryWrite32(VAddr a, std::uint32_t value) override { store(a, value); }
+    void MemoryWrite64(VAddr a, std::uint64_t value) override { store(a, value); }
+    void MemoryWrite128(VAddr a, Vector value) override {
+        if (stop) return;
+        std::array<std::uint8_t, 16> bytes{};
+        to_le(value[0], bytes.data());
+        to_le(value[1], bytes.data() + 8);
+        if (!write_bytes(a, bytes.data(), bytes.size())) fail_data(a);
+    }
+
+    void InterpreterFallback(VAddr addr, std::size_t) override {
+        fail(CallStatus::unsupported_instruction, addr, addr);
+    }
+    void CallSVC(std::uint32_t) override { fail(CallStatus::guest_exception, jit->GetPC()); }
+
+    void ExceptionRaised(VAddr addr, Exception exception) override {
+        if (exception == Exception::Breakpoint && is_gate(addr) && !stop) {
+            gate = addr;
+            jit->HaltExecution();
+        } else if (exception == Exception::NoExecuteFault) {
+            fail(CallStatus::memory_fault, addr, addr);
+        } else {
+            fail(CallStatus::guest_exception, addr, addr);
+        }
+    }
+
+    void AddTicks(std::uint64_t used) override { ticks -= std::min(used, ticks); }
+    std::uint64_t GetTicksRemaining() override { return ticks; }
+    std::uint64_t GetCNTPCT() override { return start_ticks - ticks; }
+};
+
+GuestMachine::GuestMachine() : impl_(std::make_unique<Impl>()) {}
+GuestMachine::~GuestMachine() = default;
+
+bool GuestMachine::map_region(Address base, std::size_t size, Permissions permissions,
+                              const std::uint8_t* bytes, std::size_t byte_count) {
+    if (impl_->running || !size || !range_valid(base, size) ||
+        (permissions.write && permissions.execute) ||
+        (base < reserved_end && base + size > return_address) ||
+        byte_count > size || (byte_count && !bytes))
+        return false;
+    auto next = impl_->regions.lower_bound(base);
+    if ((next != impl_->regions.end() && base + size > next->first) ||
+        (next != impl_->regions.begin() &&
+         base - std::prev(next)->first < std::prev(next)->second.bytes.size()))
+        return false;
+    try {
+        Impl::Region region{permissions, std::vector<std::uint8_t>(size)};
+        if (byte_count) std::memcpy(region.bytes.data(), bytes, byte_count);
+        impl_->regions.emplace(base, std::move(region));
+    } catch (const std::exception&) {
+        return false;
+    }
+    impl_->jit->ClearCache();
+    return true;
+}
+
+bool GuestMachine::read(Address address, void* bytes, std::size_t size) const {
+    return impl_->read_bytes(address, bytes, size);
+}
+
+bool GuestMachine::write(Address address, const void* bytes, std::size_t size) {
+    return impl_->write_bytes(address, bytes, size);
+}
+
+bool GuestMachine::can_write(Address address, std::size_t size) const {
+    return impl_->allowed(address, size, Access::write);
+}
+
+bool GuestMachine::configure_thread(Address stack_top, Address tls) {
+    if (impl_->running || stack_top < 16 || stack_top % 16 ||
+        !impl_->allowed(stack_top - 16, 16, Access::write) ||
+        !impl_->allowed(stack_top - 16, 16, Access::read) ||
+        (tls && (!impl_->allowed(tls, 1, Access::read) || !impl_->allowed(tls, 1, Access::write))))
+        return false;
+    impl_->stack_top = stack_top;
+    impl_->tls = tls;
+    return true;
+}
+
+bool GuestMachine::bind_import(Address address, Import fn) {
+    if (impl_->running || !fn || address < import_begin || address >= import_end || address % 4)
+        return false;
+    if (!impl_->imports.emplace(address, std::move(fn)).second) return false;
+    impl_->jit->ClearCache();
+    return true;
+}
+
+bool GuestMachine::schedule_callback(Address entry, std::array<std::uint64_t, 8> args,
+                                     Import finish) {
+    auto& m = *impl_;
+    if (!m.running || !m.dispatching || m.scheduled || !finish || entry % 4 ||
+        !m.allowed(entry, 4, Access::execute) || m.continuations.size() >= 64)
+        return false;
+    m.scheduled.emplace(Impl::Scheduled{entry, args, std::move(finish)});
+    return true;
+}
+
+std::uint64_t GuestMachine::read_register(std::size_t index) const {
+    return index < 31 ? impl_->jit->GetRegister(index) : 0;
+}
+
+bool GuestMachine::write_register(std::size_t index, std::uint64_t value) {
+    if (index >= 31) return false;
+    impl_->jit->SetRegister(index, value);
+    return true;
+}
+
+std::uint32_t GuestMachine::read_float_bits(std::size_t index) const {
+    return static_cast<std::uint32_t>(read_double_bits(index));
+}
+
+std::uint64_t GuestMachine::read_double_bits(std::size_t index) const {
+    return index < 32 ? impl_->jit->GetVector(index)[0] : 0;
+}
+
+bool GuestMachine::write_float_bits(std::size_t index, std::uint32_t value) {
+    return write_double_bits(index, value);
+}
+
+bool GuestMachine::write_double_bits(std::size_t index, std::uint64_t value) {
+    if (index >= 32) return false;
+    impl_->jit->SetVector(index, {value, 0});
+    return true;
+}
+
+GuestMachine::Address GuestMachine::stack_pointer() const { return impl_->jit->GetSP(); }
+
+std::vector<ImportTransition> GuestMachine::recent_imports() const {
+    const auto& m = *impl_;
+    std::vector<ImportTransition> result;
+    result.reserve(m.import_trace_size);
+    const auto begin = (m.import_trace_next + m.import_trace.size() - m.import_trace_size) % m.import_trace.size();
+    for (std::size_t i = 0; i < m.import_trace_size; ++i)
+        result.push_back(m.import_trace[(begin + i) % m.import_trace.size()]);
+    return result;
+}
+
+CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
+                               std::uint64_t tick_budget) {
+    auto& m = *impl_;
+    if (m.running) return {CallStatus::busy, 0, entry};
+    m.import_trace_next = m.import_trace_size = 0;
+    if (!m.stack_top) return {CallStatus::invalid_thread, 0, entry};
+    if (entry % 4 || !m.allowed(entry, 4, Access::execute))
+        return {CallStatus::invalid_entry, 0, entry, entry};
+    if (!tick_budget) return {CallStatus::tick_limit, 0, entry};
+
+    m.running = true;
+    struct RunningGuard {
+        bool& running;
+        ~RunningGuard() { running = false; }
+    } guard{m.running};
+    m.scheduled.reset();
+    m.continuations.clear();
+    m.dispatching = false;
+    m.jit->Reset();
+    m.monitor.Clear();
+    m.stop.reset();
+    m.gate.reset();
+    m.fault_address = 0;
+    m.fault_pc.reset();
+    m.ticks = m.start_ticks = tick_budget;
+    m.jit->SetPC(entry);
+    m.jit->SetSP(m.stack_top);
+    for (std::size_t i = 0; i < args.size(); ++i) m.jit->SetRegister(i, args[i]);
+    m.jit->SetRegister(30, return_address);
+
+    while (m.ticks) {
+        m.jit->Run();
+        const auto pc = m.jit->GetPC();
+        if (m.stop) return {*m.stop, 0, m.fault_pc.value_or(pc), m.fault_address};
+        if (m.gate == return_address) return {CallStatus::returned, read_register(0), return_address};
+        if (!m.gate || !m.ticks) break;
+        const auto address = *m.gate;
+        m.gate.reset();
+        auto link = m.jit->GetRegister(30);
+        Import completed;
+        if (address == callback_return) {
+            if (m.continuations.empty() || m.jit->GetSP() != m.continuations.back().stack)
+                return {CallStatus::import_failed, 0, address};
+            auto frame = std::move(m.continuations.back());
+            m.continuations.pop_back();
+            link = frame.link;
+            completed = std::move(frame.finish);
+        } else {
+            m.trace_import(address, link);
+        }
+        --m.ticks; // Also bound chains of host gates.
+        try {
+            m.dispatching = true;
+            const bool ok = completed ? completed(*this) : m.imports.at(address)(*this);
+            m.dispatching = false;
+            if (!ok) return {CallStatus::import_failed, 0, address};
+        } catch (...) {
+            return {CallStatus::import_failed, 0, address};
+        }
+        if (m.scheduled) {
+            auto next = std::move(*m.scheduled);
+            m.scheduled.reset();
+            m.continuations.push_back({link, m.jit->GetSP(), std::move(next.finish)});
+            for (std::size_t i = 0; i < next.args.size(); ++i) m.jit->SetRegister(i, next.args[i]);
+            m.jit->SetRegister(30, callback_return);
+            m.jit->SetPC(next.entry);
+        } else {
+            m.jit->SetRegister(30, link);
+            m.jit->SetPC(link);
+        }
+    }
+    return {CallStatus::tick_limit, 0, m.jit->GetPC()};
+}
+
+} // namespace swordfare::cpu

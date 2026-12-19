@@ -1,0 +1,402 @@
+#include "runtime.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace swordfare::android {
+namespace {
+constexpr Word kHandleBase = 0x7ff100000000ull;
+constexpr std::size_t kAssetLimit = 64 * 1024 * 1024;
+constexpr std::size_t kStringLimit = 1024 * 1024;
+enum class Kind { Class, Object, String, ByteArray, Asset, Manager };
+struct Object {
+    Kind kind;
+    Word id = 0, class_id = 0;
+    std::string text;
+    std::vector<std::uint8_t> data;
+    std::size_t pos = 0;
+    Word guest_buffer = 0;
+};
+struct MethodEntry {
+    Word klass;
+    std::string name, descriptor;
+    bool is_static;
+    Runtime::Method callback;
+};
+constexpr Word negative(int value) {
+    return static_cast<Word>(static_cast<std::int64_t>(value));
+}
+std::int32_t int32(Word value) { return static_cast<std::int32_t>(value); }
+
+std::optional<std::pair<std::vector<char>,char>> signature(const std::string& d) {
+    if(d.size()<3 || d.front()!='(') return {};
+    std::size_t i=1;
+    auto one=[&](bool allow_void)->char {
+        if(i>=d.size()) return 0;
+        bool array=false;
+        while(i<d.size() && d[i]=='[') {array=true; ++i;}
+        if(i>=d.size()) return 0;
+        char c=d[i++];
+        if(c=='L') {
+            auto semicolon=d.find(';',i);
+            if(semicolon==std::string::npos || semicolon==i) return 0;
+            i=semicolon+1;
+        } else if(std::string_view("ZBCSIJFD").find(c)==std::string_view::npos &&
+                  !(allow_void && !array && c=='V')) return 0;
+        return array?'L':c;
+    };
+    std::vector<char> args;
+    while(i<d.size() && d[i]!=')') {
+        char c=one(false);
+        if(!c || args.size()>=32) return {};
+        args.push_back(c);
+    }
+    if(i>=d.size()) return {};
+    ++i; char result=one(true);
+    if(!result || i!=d.size()) return {};
+    return std::pair{std::move(args),result};
+}
+bool within(const std::filesystem::path& base,const std::filesystem::path& p) {
+    auto a=base.begin(), b=p.begin();
+    for(;a!=base.end();++a,++b) if(b==p.end() || *a!=*b) return false;
+    return b!=p.end();
+}
+} // namespace
+
+struct Runtime::State {
+    GuestMemory memory; Layout layout; std::filesystem::path asset_root;
+    std::size_t used=0;
+    Word id=kHandleBase;
+    std::map<Word,std::shared_ptr<Object>> handles;
+    std::map<std::string,Word> classes;
+    std::map<Word,MethodEntry> methods;
+    std::map<Word,std::pair<Word,bool>> pins;
+    Word manager=0;
+    std::function<std::optional<int>(const std::filesystem::path&)> open_asset_fd;
+    std::string error;
+
+    State(GuestMemory m,Layout l,std::filesystem::path dir)
+        :memory(std::move(m)),layout(l),asset_root(std::move(dir)) {
+        if(!memory.read || !memory.write || !layout.env || !layout.vm ||
+           !layout.heap || layout.heap_size>std::numeric_limits<Word>::max()-layout.heap)
+            throw std::invalid_argument("invalid Android guest layout");
+        if(!asset_root.empty()) {
+            std::error_code ec;
+            asset_root=std::filesystem::canonical(asset_root,ec);
+            if(ec || !std::filesystem::is_directory(asset_root,ec)) asset_root.clear();
+        }
+        manager=make(Kind::Manager);
+    }
+    Result fail(std::string text){error=std::move(text);return {};}
+    Word ref(const std::shared_ptr<Object>& p) {
+        if(!p || handles.size()>=65536 || id==std::numeric_limits<Word>::max()) return 0;
+        const Word out=++id; handles.emplace(out,p); return out;
+    }
+    Word make(Kind k,Word class_id=0) {
+        auto p=std::make_shared<Object>(); p->kind=k;p->class_id=class_id;
+        Word out=ref(p); p->id=out; return out;
+    }
+    std::shared_ptr<Object> lookup(Word number) const {
+        auto it=handles.find(number);return it==handles.end()?nullptr:it->second;
+    }
+    std::shared_ptr<Object> lookup(Word number,Kind kind) const {
+        auto p=lookup(number);return p && p->kind==kind?p:nullptr;
+    }
+    std::optional<std::string> read_string(Word ptr,std::size_t limit=4096) {
+        if(!ptr || ptr>std::numeric_limits<Word>::max()-limit) return {};
+        std::string value;
+        for(std::size_t i=0;i<limit;++i) {
+            char c;
+            if(!memory.read(ptr+i,&c,1)) return {};
+            if(!c) return value;
+            value.push_back(c);
+        }
+        return {};
+    }
+    bool get(Word ptr,Word& out) {
+        if(!ptr || ptr>std::numeric_limits<Word>::max()-8) return false;
+        std::array<unsigned char,8> b{};
+        if(!memory.read(ptr,b.data(),b.size())) return false;
+        out=0;for(unsigned i=0;i<8;++i) out|=Word(b[i])<<(8*i);
+        return true;
+    }
+    bool put(Word ptr,Word value) {
+        if(!ptr || ptr>std::numeric_limits<Word>::max()-8) return false;
+        std::array<unsigned char,8> b{};
+        for(unsigned i=0;i<8;++i) b[i]=static_cast<unsigned char>(value>>(8*i));
+        return memory.write(ptr,b.data(),b.size());
+    }
+    bool bytes_out(Word ptr,const void* b,std::size_t n) {
+        return !n || (ptr && ptr<=std::numeric_limits<Word>::max()-n && memory.write(ptr,b,n));
+    }
+    Word alloc(std::size_t n) {
+        if(n==0)n=1;
+        const std::size_t pad=(8-((layout.heap+used)&7))&7;
+        if(pad>layout.heap_size-used || n>layout.heap_size-used-pad) return 0;
+        Word out=layout.heap+used+pad;used+=pad+n;return out;
+    }
+    Result call(unsigned index,unsigned base,const Arguments& a,bool is_static) {
+        auto m=methods.find(a[2]);
+        if(m==methods.end() || m->second.is_static!=is_static) return fail("unregistered JNI method");
+        auto receiver=lookup(a[1],is_static?Kind::Class:Kind::Object);
+        if(!receiver || (is_static?receiver->id:receiver->class_id)!=m->second.klass)
+            return fail("wrong JNI receiver");
+        constexpr std::string_view returns="LZBCSIJFDV";
+        const unsigned ord=(index-base)/3, form=(index-base)%3;
+        const auto sig=signature(m->second.descriptor);
+        if(!sig || ord>=returns.size() || sig->second!=returns[ord] || sig->second=='F' || sig->second=='D')
+            return fail("JNI call return/slot mismatch or unsupported FP return");
+        std::vector<Word> args;
+        Word stack=0,gr=0,vr=0,offsets=0;
+        std::int64_t go=0,vo=0;
+        if(form==1 && !sig->first.empty()) {
+            if(a[3]>std::numeric_limits<Word>::max()-32 || !get(a[3],stack) ||
+               !get(a[3]+8,gr) || !get(a[3]+16,vr) || !get(a[3]+24,offsets))
+                return fail("invalid AArch64 va_list");
+            go=int32(offsets);vo=int32(offsets>>32);
+            if(go < -64 || go > 0 || go%8 || vo < -128 || vo > 0 || vo%16)
+                return fail("invalid AArch64 va_list offsets");
+        }
+        for(std::size_t i=0;i<sig->first.size();++i) {
+            const char t=sig->first[i];const bool fp=t=='F'||t=='D';
+            Word val=0;
+            if(form==0) {
+                if(fp || i+3>=a.size()) return fail("direct JNI FP or stack arguments unsupported");
+                val=a[i+3];
+            } else if(form==2) {
+                if(a[3]>std::numeric_limits<Word>::max()-i*8 || !get(a[3]+i*8,val))
+                    return fail("invalid JNI jvalue argument");
+                if(t=='F')val&=0xffffffffu;
+            } else {
+                auto& off=fp?vo:go;
+                const Word top=fp?vr:gr;
+                Word ptr=0;
+                if(off<0) {
+                    if(top<static_cast<Word>(-off)) return fail("invalid va_list register area");
+                    ptr=top-static_cast<Word>(-off);off+=fp?16:8;
+                } else {
+                    if(!stack || stack>std::numeric_limits<Word>::max()-8) return fail("invalid va_list stack");
+                    ptr=stack;stack+=8;
+                }
+                if(!get(ptr,val)) return fail("invalid va_list argument");
+                if(t=='F') {
+                    double d;float f;std::uint32_t bits;
+                    std::memcpy(&d,&val,8);f=static_cast<float>(d);std::memcpy(&bits,&f,4);val=bits;
+                }
+            }
+            if(t=='L' && val && !lookup(val)) return fail("invalid JNI object argument");
+            args.push_back(val);
+        }
+        try {
+            auto result=m->second.callback(a[1],args);
+            if(!result) return fail("host JNI callback reported failure");
+            if(sig->second=='L' && *result && !lookup(*result))return fail("invalid returned JNI reference");
+            return result;
+        } catch(const std::exception&) {return fail("host JNI callback threw");}
+    }
+};
+
+Runtime::Runtime(GuestMemory g,Layout l,std::filesystem::path root)
+    :state_(std::make_unique<State>(std::move(g),l,std::move(root))) {}
+Runtime::~Runtime()=default;
+const std::string& Runtime::diagnostic() const{return state_->error;}
+Word Runtime::asset_manager() const{return state_->manager;}
+void Runtime::set_asset_fd_opener(std::function<std::optional<int>(const std::filesystem::path&)> opener) {
+    state_->open_asset_fd=std::move(opener);
+}
+Word Runtime::register_class(std::string name){
+    auto& s=*state_;auto old=s.classes.find(name);
+    if(old!=s.classes.end()) return old->second;
+    if(name.empty()) return 0;
+    Word ref=s.make(Kind::Class);
+    if(ref){s.lookup(ref)->text=name;s.classes.emplace(std::move(name),ref);}
+    return ref;
+}
+Word Runtime::register_object(Word class_handle){
+    auto& s=*state_;auto c=s.lookup(class_handle,Kind::Class);
+    return c?s.make(Kind::Object,c->id):0;
+}
+Word Runtime::make_string(std::string text){
+    auto& s=*state_;if(text.size()>kStringLimit || text.find('\0')!=std::string::npos)return 0;
+    Word c=register_class("java/lang/String");if(!c)return 0;
+    Word ref=s.make(Kind::String,c);if(ref)s.lookup(ref)->text=std::move(text);return ref;
+}
+std::optional<std::string> Runtime::string_value(Word ref) const {
+    auto o=state_->lookup(ref,Kind::String);if(!o)return {};
+    return o->text;
+}
+bool Runtime::register_method(Word klass,std::string name,std::string d,bool is_static,Method callback){
+    auto& s=*state_;auto c=s.lookup(klass,Kind::Class);
+    if(!c || name.empty() || !signature(d) || !callback || s.methods.size()>=65536)return false;
+    for(const auto& pair:s.methods){
+        const auto& m=pair.second;
+        if(m.klass==c->id && m.name==name && m.descriptor==d && m.is_static==is_static)return false;
+    }
+    s.methods.emplace(++s.id,MethodEntry{c->id,std::move(name),std::move(d),is_static,std::move(callback)});
+    return true;
+}
+
+Result Runtime::vm(unsigned index,const Arguments& a){
+    auto& s=*state_;s.error.clear();
+    if(a[0]!=s.layout.vm)return s.fail("wrong JavaVM pointer");
+    if(index==6) {
+        if(a[2]!=0x00010002 && a[2]!=0x00010004 && a[2]!=0x00010006)
+            return negative(-3);
+        return s.put(a[1],s.layout.env)?Result{0}:s.fail("cannot write GetEnv output");
+    }
+    return s.fail("unsupported JavaVM slot "+std::to_string(index));
+}
+
+Result Runtime::jni(unsigned index,const Arguments& a){
+    auto& s=*state_;s.error.clear();
+    if(a[0]!=s.layout.env)return s.fail("wrong JNIEnv pointer");
+    if(index>=34 && index<=63)return s.call(index,34,a,false);
+    if(index>=114 && index<=143)return s.call(index,114,a,true);
+    switch(index) {
+    case 4:return 0x00010006;
+    case 6:{
+        auto name=s.read_string(a[1]);
+        if(!name)return s.fail("bad FindClass string");
+        auto c=s.classes.find(*name);
+        if(c==s.classes.end())return s.fail("unregistered JNI class: "+*name);
+        return s.ref(s.lookup(c->second));
+    }
+    case 21: case 25:{
+        if(!a[1])return 0;
+        auto o=s.lookup(a[1]);return o?Result{s.ref(o)}:s.fail("invalid JNI reference");
+    }
+    case 22: case 23:{
+        if(!a[1] || a[1]==s.manager)return 0;
+        auto o=s.lookup(a[1]);
+        if(!o)return s.fail("invalid JNI reference");
+        // Class definitions retain their canonical entry; aliases are removable.
+        if(o->kind!=Kind::Class || o->id!=a[1])s.handles.erase(a[1]);
+        return 0;
+    }
+    case 24:{
+        auto l=s.lookup(a[1]),r=s.lookup(a[2]);
+        if((a[1]&&!l)||(a[2]&&!r))return s.fail("invalid IsSameObject reference");
+        return l==r?1:0;
+    }
+    case 31:{
+        auto p=s.lookup(a[1]);if(!p || !p->class_id)return s.fail("object has no registered class");
+        return s.ref(s.lookup(p->class_id,Kind::Class));
+    }
+    case 33:case 113:{
+        auto c=s.lookup(a[1],Kind::Class);
+        auto name=s.read_string(a[2]),d=s.read_string(a[3]);
+        if(!c || !name || !d)return s.fail("invalid method lookup");
+        for(const auto& pair:s.methods){
+            const auto& m=pair.second;
+            if(m.klass==c->id && m.name==*name && m.descriptor==*d && m.is_static==(index==113))return pair.first;
+        }
+        return s.fail("host JNI method not registered: "+*name+" "+*d);
+    }
+    case 167:{
+        auto str=s.read_string(a[1],kStringLimit);
+        if(!str)return s.fail("invalid NewStringUTF address or length");
+        auto ref=make_string(std::move(*str));
+        return ref?Result{ref}:s.fail("JNI string limit");
+    }
+    case 168:case 169:{
+        auto p=s.lookup(a[1],Kind::String);if(!p)return s.fail("invalid JNI string");
+        if(index==168)return p->text.size();
+        Word dest=s.alloc(p->text.size()+1);const std::uint8_t yes=1;
+        if(!dest || !s.bytes_out(dest,p->text.c_str(),p->text.size()+1) ||
+           (a[2] && !s.bytes_out(a[2],&yes,1)))return s.fail("cannot copy JNI string");
+        s.pins.emplace(dest,std::pair{p->id,false});return dest;
+    }
+    case 170:{
+        auto p=s.lookup(a[1],Kind::String);auto it=s.pins.find(a[2]);
+        if(!p || it==s.pins.end() || it->second!=std::pair{p->id,false})return s.fail("invalid JNI string release");
+        s.pins.erase(it);return 0;
+    }
+    case 171:{
+        auto p=s.lookup(a[1],Kind::ByteArray);return p?Result{p->data.size()}:s.fail("invalid JNI byte array");
+    }
+    case 176:{
+        if(int32(a[1])<0 || a[1]>kAssetLimit)return s.fail("invalid JNI byte array length");
+        Word id=s.make(Kind::ByteArray);if(!id)return s.fail("JNI object limit");
+        s.lookup(id)->data.resize(static_cast<std::size_t>(a[1]));return id;
+    }
+    case 200:case 208:{
+        auto p=s.lookup(a[1],Kind::ByteArray);
+        if(!p || a[2]>p->data.size() || a[3]>p->data.size()-a[2])return s.fail("JNI byte array region out of bounds");
+        if(!a[3])return 0;
+        auto* ptr=p->data.data()+a[2];
+        const bool ok=index==200?s.bytes_out(a[4],ptr,a[3]):
+            (a[4] && a[4]<=std::numeric_limits<Word>::max()-a[3] && s.memory.read(a[4],ptr,a[3]));
+        return ok?Result{0}:s.fail("invalid JNI byte region address");
+    }
+    case 228:return 0; // Invalid guest calls terminate at the import bridge; no pending Java exceptions.
+    case 219:return s.layout.vm && s.put(a[1],s.layout.vm)?Result{0}:s.fail("invalid GetJavaVM output");
+    default:return s.fail("unsupported JNI slot "+std::to_string(index));
+    }
+}
+
+Result Runtime::asset(std::string_view name,const Arguments& a){
+    auto& s=*state_;s.error.clear();
+    if(name=="AAssetManager_fromJava"){
+        if(a[0]!=s.layout.env || !s.lookup(a[1],Kind::Manager))return s.fail("invalid AssetManager Java reference");
+        return s.manager;
+    }
+    if(name=="AAssetManager_open") {
+        if(!s.lookup(a[0],Kind::Manager) || a[2]>3)return s.fail("invalid AssetManager open arguments");
+        auto n=s.read_string(a[1]);if(!n)return s.fail("invalid guest asset path");
+        std::filesystem::path rel(*n);
+        if(rel.empty()||rel.is_absolute()||n->find('\\')!=std::string::npos)return Word{0};
+        for(const auto& part:rel)if(part==".." || part==".")return Word{0};
+        if(s.asset_root.empty())return Word{0};
+        std::error_code ec;
+        auto file=std::filesystem::canonical(s.asset_root/rel,ec);
+        if(ec || !within(s.asset_root,file) || !std::filesystem::is_regular_file(file,ec))return Word{0};
+        auto size=std::filesystem::file_size(file,ec);
+        if(ec || size>kAssetLimit)return Word{0};
+        std::ifstream io(file,std::ios::binary);
+        if(!io)return Word{0};
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
+        if(size && !io.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(size)))return Word{0};
+        Word ref=s.make(Kind::Asset);if(!ref)return s.fail("asset handle limit");
+        auto object=s.lookup(ref);object->data=std::move(data);object->text=file.string();return ref;
+    }
+    auto p=s.lookup(a[0],Kind::Asset);
+    if(!p)return s.fail("invalid asset handle");
+    if(name=="AAsset_close"){s.handles.erase(a[0]);return 0;}
+    if(name=="AAsset_openFileDescriptor" || name=="AAsset_openFileDescriptor64"){
+        if(!s.open_asset_fd)return s.fail("asset descriptor provider not configured");
+        if(!s.put(a[1],0) || !s.put(a[2],p->data.size()))return s.fail("bad asset descriptor outputs");
+        auto fd=s.open_asset_fd(p->text);
+        if(!fd || *fd<0)return negative(-1);
+        return static_cast<Word>(*fd);
+    }
+    if(name=="AAsset_getLength"||name=="AAsset_getLength64")return p->data.size();
+    if(name=="AAsset_getRemainingLength"||name=="AAsset_getRemainingLength64")return p->data.size()-p->pos;
+    if(name=="AAsset_getBuffer"){
+        if(!p->guest_buffer){
+            Word out=s.alloc(p->data.size() ? p->data.size() : 1);
+            if(!out || !s.bytes_out(out,p->data.data(),p->data.size()))return s.fail("cannot map asset buffer");
+            p->guest_buffer=out;
+        }
+        return p->guest_buffer;
+    }
+    if(name=="AAsset_read"){
+        std::size_t n=std::min<std::size_t>(a[2],p->data.size()-p->pos);
+        if(n && !s.bytes_out(a[1],p->data.data()+p->pos,n))return s.fail("invalid asset read buffer");
+        p->pos+=n;return n;
+    }
+    if(name=="AAsset_seek"||name=="AAsset_seek64"){
+        const std::int64_t off=static_cast<std::int64_t>(a[1]);
+        const std::int64_t base=a[2]==0?0:a[2]==1?static_cast<std::int64_t>(p->pos):
+                                a[2]==2?static_cast<std::int64_t>(p->data.size()):-1;
+        if(base<0 || off < -base || off > static_cast<std::int64_t>(p->data.size())-base)return negative(-1);
+        p->pos=static_cast<std::size_t>(base+off);return p->pos;
+    }
+    return s.fail("unsupported Android asset call: "+std::string(name));
+}
+} // namespace swordfare::android
