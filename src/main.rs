@@ -54,14 +54,20 @@ fn main() -> Result<()> {
             args.next().ok_or("Expected trusted executable path")?,
         ))?,
         Some("smoke-swordfare-profile") => {
-            if args.next().is_some() { return Err("Expected: smoke-swordfare-profile".into()); }
+            let trust = match args.next().as_deref().and_then(|s| s.to_str()) {
+                None => false,
+                Some("--trust-installed-mods") if args.next().is_none() => true,
+                _ => return Err("Expected: smoke-swordfare-profile [--trust-installed-mods]".into()),
+            };
             if lib.legacy_engine().is_none() {
                 return Err("No Legacy engine registered".into());
             }
             lib.profiles[lib.selected].choose_engine(library::EngineProfile::Legacy);
+            let (tx, rx) = std::sync::mpsc::channel();
+            if trust { tx.send(library::SessionCommand::LegacySmokeTrustInstalledMods)?; }
             lib.launch(true, |msg| {
                 if let LaunchStatus::Message(text) = msg { println!("{text}"); }
-            }, std::sync::mpsc::channel().1)?;
+            }, rx)?;
         }
         Some("register-legacy") => {
             let package = std::path::PathBuf::from(args.next().ok_or("Expected a stock ARM64 engine library")?);

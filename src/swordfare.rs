@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -99,7 +99,7 @@ pub(crate) fn launch(switch: &str, mut args: impl Iterator<Item = OsString>) -> 
     if args.next().is_some() { return Err(USAGE.into()); }
     let profile = validated_profile(package, assets)?;
     let (_keep_open, control) = std::sync::mpsc::channel();
-    launch_registered(&profile, &state, None, |event| {
+    launch_registered(&profile, &state, None, &InstanceMods::default(), |event| {
         if let LaunchStatus::Message(text) = event { println!("{text}"); }
     }, control, switch == "--swordfare-smoke")?;
     Ok(())
@@ -161,6 +161,7 @@ struct Handshake {
     accepted: bool,
     ready: bool,
     closed: bool,
+    require_mods: bool,
 }
 impl Handshake {
     fn observe(&mut self, event: LegacyEvent) -> Result<Option<LaunchStatus>> {
@@ -168,7 +169,7 @@ impl Handshake {
             LegacyEvent::Hello if !self.hello => self.hello = true,
             LegacyEvent::Capabilities(c) if self.hello && !self.accepted => {
                 if c.engine != "legacy" || c.version != "1.4.13" || c.architecture != "aarch64"
-                    || c.renderer != "gles1" || !c.window_presets || !c.shared_saves || c.mods {
+                    || c.renderer != "gles1" || !c.window_presets || !c.shared_saves || (self.require_mods && !c.mods) {
                     return Err("Legacy runner advertised an incompatible capability set".into());
                 }
                 self.accepted = true;
@@ -190,8 +191,120 @@ impl Handshake {
     }
 }
 
+const MAX_LEGACY_LIBRARIES: usize = 8;
+const MAX_LEGACY_ASSET_ROOTS: usize = 32;
+const MAX_LEGACY_PLAN_BYTES: u64 = 256 << 20;
+
+#[derive(Default)]
+pub(crate) struct InstanceMods {
+    asset_roots: Vec<PathBuf>,
+    libraries: Vec<PathBuf>,
+}
+
+struct InstancePlans(PathBuf);
+impl Drop for InstancePlans {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+impl InstanceMods {
+    #[cfg(test)]
+    pub(crate) fn asset_roots(&self) -> &[PathBuf] { &self.asset_roots }
+
+    pub(crate) fn add_installed(&mut self, directory: &Path, desktop_native: bool) -> Result<()> {
+        let fail = |reason: &str| format!("Legacy mod {}: {reason}", directory.display());
+        let libraries = directory.join("libraries");
+        let arm64 = libraries.join("arm64-v8a");
+        let mut native = Vec::new();
+        for path in [&libraries, &arm64] {
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && (!meta.is_dir() || meta.file_type().is_symlink()) {
+                return Err(fail("invalid libraries directory").into());
+            }
+        }
+        let selected = if arm64.is_dir() { &arm64 } else { &libraries };
+        if selected.is_dir() {
+            for item in fs::read_dir(selected)? {
+                let item = item?;
+                let name = item.file_name();
+                let Some(name) = name.to_str() else { return Err(fail("invalid library filename").into()); };
+                if name.starts_with('.') || !name.ends_with(".so") { continue; }
+                if !item.file_type()?.is_file() { return Err(fail("native library must be a regular file").into()); }
+                let mut header = [0u8; 20];
+                fs::File::open(item.path())?.read_exact(&mut header)?;
+                if &header[..7] != b"\x7fELF\x02\x01\x01" || header[16..20] != [3, 0, 183, 0] {
+                    return Err(fail("native library is not Android ARM64 ELF").into());
+                }
+                native.push(item.path());
+            }
+        }
+        native.sort();
+        if native.is_empty() && (desktop_native ||
+            (libraries.is_dir() && fs::read_dir(&libraries)?.next().is_some())) {
+            return Err(fail("no loadable Android ARM64 library; use the matching backend or disable this mod").into());
+        }
+        if self.libraries.len() + native.len() > MAX_LEGACY_LIBRARIES {
+            return Err("Legacy supports at most eight enabled ARM64 mod libraries".into());
+        }
+        let mut assets = false;
+        for name in ["resources", "music"] {
+            match fs::symlink_metadata(directory.join(name)) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => assets = true,
+                Ok(_) => return Err(fail("music and resources must be regular directories").into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if assets {
+            if self.asset_roots.len() == MAX_LEGACY_ASSET_ROOTS {
+                return Err("Legacy supports at most 32 enabled mod asset roots".into());
+            }
+            self.asset_roots.push(directory.to_owned());
+        } else if native.is_empty() {
+            return Err(fail("no Kiwi resources, music, or ARM64 libraries; use ReCaver or disable this mod").into());
+        }
+        self.libraries.extend(native);
+        Ok(())
+    }
+
+    fn prepare(&self, state: &Path, preflight: &Path) -> Result<Option<InstancePlans>> {
+        if self.asset_roots.is_empty() && self.libraries.is_empty() { return Ok(None); }
+        let path = state.join(format!(".instance-mods-{}-{}", std::process::id(), crate::library::stamp()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        let plans = InstancePlans(path);
+        let mut remaining = MAX_LEGACY_PLAN_BYTES;
+        for (slot, library) in self.libraries.iter().enumerate() {
+            let mut output = fs::OpenOptions::new().create_new(true).write(true)
+                .open(plans.0.join(format!("{slot}.plan")))?;
+            let mut child = Command::new(preflight).arg("--write-plugin-plan")
+                .arg(library).arg(slot.to_string()).stdin(Stdio::null())
+                .stdout(Stdio::piped()).spawn()?;
+            let copied = match child.stdout.take() {
+                Some(pipe) => io::copy(&mut pipe.take(remaining + 1), &mut output),
+                None => Err(io::Error::other("missing native plan pipe")),
+            };
+            if !matches!(&copied, Ok(n) if *n <= remaining) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Legacy could not write the bounded mod plan".into());
+            }
+            let size = copied?;
+            if !child.wait()?.success() || size == 0 {
+                return Err(format!("Legacy could not prepare {}", library.display()).into());
+            }
+            remaining -= size;
+        }
+        Ok(Some(plans))
+    }
+}
+
 pub(crate) fn launch_registered(
-    profile: &Profile, state: &Path, shared_saves: Option<&Path>, mut status: impl FnMut(LaunchStatus),
+    profile: &Profile, state: &Path, shared_saves: Option<&Path>, mods: &InstanceMods, mut status: impl FnMut(LaunchStatus),
     control: std::sync::mpsc::Receiver<SessionCommand>, smoke: bool,
 ) -> Result<LaunchOutcome> {
     if !cfg!(target_os = "linux") {
@@ -250,6 +363,10 @@ pub(crate) fn launch_registered(
         .env_remove("SWORDF_SHARED_RESOURCES")
         .env_remove("SWORDF_SHARED_DOCUMENTS")
         .env_remove("SWORDF_RCSP_EVENTS").env_remove("SWORDF_DISPLAY_CONTROL");
+    let instance_plans = mods.prepare(state, &preflight)?;
+    if let Some(plans) = &instance_plans {
+        command.arg("--instance-mods").arg(&plans.0).args(&mods.asset_roots);
+    }
     let mut log = None;
     if let Some(saves) = shared_saves {
         let log_path = state.parent().ok_or("Missing instance directory")?.join("engine.log");
@@ -293,7 +410,7 @@ pub(crate) fn launch_registered(
         })
     });
     let mut loaded_status = None;
-    let mut handshake = Handshake::default();
+    let mut handshake = Handshake { require_mods: instance_plans.is_some(), ..Default::default() };
     let readiness_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     let result = (|| -> Result<_> {
         let mut stop_at = None;

@@ -33,7 +33,7 @@ RECAVER_HOME=/path/to/recaver ./target/waygate-builds/release/waygate
 3. Select **Swordigo** to play without mods. Drop a trusted desktop mod folder or archive containing `mod.toml` or `mod.json` to create a separate modded profile.
 4. Choose the runtime and press **Play**. Use **Stop game** to request a graceful shutdown.
 
-**Only run trusted executables and mods.** Native code runs with your account permissions. Each imported mod gets its own profile. In **Mods**, choose **Add to copy** to combine mods in a separate profile. Toggle each mod independently before launch. Waygate checks duplicate TOML identifiers and declared native file types, including ELF architecture on Linux x86-64 and ARM64. These checks do not establish ABI compatibility. Android native libraries require a compatible desktop build.
+**Only run trusted executables and mods.** Native code runs with your account permissions. Each imported mod gets its own profile. In **Mods**, choose **Add to copy** to combine mods in a separate profile. Toggle each mod independently before launch. Waygate checks duplicate TOML identifiers and declared native file types, including ELF architecture on Linux x86-64 and ARM64. These checks do not establish ABI compatibility. Nightly and Light require a compatible desktop build; Legacy has a separate Android ARM64 guest loader on Linux.
 
 The fixed-size, borderless window has its own title bar, minimize and close controls, and a Settings page. Frosted glass only changes the panels; the ReLaunch dusk artwork remains visible with solid panels. Background animation can be turned off independently. **Settings → Engine** edits the selected profile’s native settings. New Nightly profiles start on Vulkan, and Waygate reports failures instead of accepting an OpenGL fallback. Use **Settings → Launcher** for appearance and desktop shortcuts. See the [engine settings reference](docs/engine-settings.md) for platform differences.
 
@@ -48,9 +48,9 @@ Open **Store** to fetch the [Aevora catalog](https://theaevoralabs.github.io/ReC
 - Aevora uses a pinned RSA public key to authenticate the catalog. Waygate checks the ZIP size and SHA-256, then compares the unpacked ID and version.
 - Kiwi is a community feed with unsigned packages. Review the source before installing. Metadata and icons are fetched over HTTPS.
 - **Update copy** installs a new profile and copies matching local progress and mod data. The previous profile remains intact.
-- **Library** lists the vanilla profile and installed configurations. Android-only entries can appear here without being runnable. The engine still requires compatible desktop code and resources.
+- **Library** lists the vanilla profile and installed configurations. Legacy can run compatible Kiwi ARM64 libraries, resources and music from the same instance on Linux; Nightly and Light use ReCaver's host-native loader. See [Legacy compatibility and limits](docs/swordfare/KIWI-INSTANCES.md).
 
-ZIP imports recognize mod.toml, properties.toml, mod.json, info.json, single wrapper directories and nested mods folders. The desktop launcher does not run Android DEX or translate ARM binaries.
+ZIP imports recognize mod.toml, properties.toml, mod.json, info.json, single wrapper directories and nested mods folders. Waygate does not run Android DEX. Only the Linux Legacy backend runs supported Android ARM64 native mods in Swordfare’s guest runtime.
 
 ## Saves and backups
 

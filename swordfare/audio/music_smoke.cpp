@@ -6,7 +6,14 @@
 using swordfare::audio::MusicPlayer;
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 1;
+    if (argc != 3 && argc != 5) return 1;
+    if (argc==5) {
+        MusicPlayer winner(argv[1],{argv[3],argv[4]});
+        if (!winner.LoadFile("override-track")) return 10;
+        MusicPlayer reversed(argv[1],{argv[4],argv[3]});
+        if (reversed.LoadFile("override-track")) return 11;
+        if (!winner.LoadFile(argv[2])) return 12;
+    }
     MusicPlayer music(argv[1]);
     if (!music.SetVolume(0.25f) || !music.SetLooping(true) ||
         music.SetVolume(std::numeric_limits<float>::quiet_NaN())) return 2;

@@ -26,6 +26,8 @@ struct AssetOverlays {
     // Root directories containing resources/. Search global first, then the one
     // explicitly selected mod, then the stock AssetManager root.
     std::filesystem::path global_root, selected_mod_root;
+    static constexpr std::size_t max_instance_roots = 32;
+    std::vector<std::filesystem::path> instance_roots{};
 };
 struct AssetIoStats {
     std::uint64_t opens=0, bytes_read=0, materializations=0;

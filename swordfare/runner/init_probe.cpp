@@ -114,6 +114,7 @@ public:
         return true;
     }
 
+    std::vector<std::filesystem::path> instance_asset_roots;
     bool prepare_android(const std::filesystem::path& assets, const std::filesystem::path& state, bool visible) {
         constexpr Word env = jni_base, jni_table = jni_base + 0x20;
         constexpr Word vm = jni_base + 8, vm_table = jni_base + 0x800;
@@ -121,6 +122,8 @@ public:
         if (!guest.map_region(jni_heap, heap_len, {true,true,false})) return false;
         const auto shared_resources = std::getenv("SWORDF_SHARED_RESOURCES") != nullptr;
         swordfare::android::AssetOverlays overlays;
+        for (const auto& root:instance_asset_roots)
+            if (std::filesystem::is_directory(root/"resources")) overlays.instance_roots.push_back(root);
         if (const auto root=std::getenv("SWORDF_DEV_GLOBAL_ASSETS"))
             overlays.global_root=std::filesystem::canonical(root);
         if (const auto root=std::getenv("SWORDF_DEV_SELECTED_ASSETS"))
@@ -141,6 +144,9 @@ public:
         for (const auto& root : {overlays.global_root,overlays.selected_mod_root})
             if (!root.empty() && !files->allow_asset_overlay(root))
                 throw std::runtime_error("Invalid Kiwi asset overlay root");
+        for (const auto& root : overlays.instance_roots)
+            if (!files->allow_asset_overlay(root/"resources",swordfare::android::AssetOverlays::max_instance_roots,true))
+                throw std::runtime_error("Invalid Waygate instance asset overlay root");
         android->set_asset_fd_opener([this](const auto& path) { return files->open_asset_fd(path); });
         std::string graphics_error;
         using DisplayMode = swordfare::Gles1Context::DisplayMode;
@@ -289,8 +295,11 @@ public:
                     return args.size()==1 ? Outcome{0} : std::nullopt;
                 }))
             return false;
+        std::vector<std::filesystem::path> music_roots;
+        for (const auto& root:instance_asset_roots)
+            if (std::filesystem::is_directory(root/"music")) music_roots.push_back(root/"music");
         music = std::make_unique<swordfare::audio::MusicPlayer>(
-            (shared_resources ? assets.parent_path() : assets) / "music");
+            (shared_resources ? assets.parent_path() : assets) / "music", std::move(music_roots));
         const Word mc = android->register_class("com/touchfoo/swordigo/MusicPlayer");
         music_object = android->register_object(mc);
         auto method = [&](const char* name, const char* descriptor, auto handler) {
@@ -1323,23 +1332,42 @@ int run_abi_smoke(Plan image, const char* assets, const char* state) {
 
 int main(int argc, char** argv) {
     try {
-        const bool abi = argc == 4 && std::string(argv[1]) == "--abi-smoke";
-        const bool play = argc == 4 && std::string(argv[1]) == "--play";
-        const bool smoke = argc == 4 && std::string(argv[1]) == "--menu-smoke";
-        const bool draw = play || smoke || (argc == 4 && std::string(argv[1]) == "--first-frame");
-        if (argc != 1 && (argc != 4 || (std::string(argv[1]) != "--through-jni" && !draw && !abi)))
-            throw std::runtime_error("expected --through-jni, --first-frame, --menu-smoke or --play with ASSETS FRESH_STATE; or no arguments");
-        const bool through_jni = argc == 4;
+        const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
+        const bool stock_session=mode=="--play" || mode=="--menu-smoke";
+        const bool instance=argc>=6 && stock_session && std::string_view(argv[4])=="--instance-mods";
+        const bool abi = argc == 4 && mode == "--abi-smoke";
+        const bool play = (argc == 4 || instance) && mode == "--play";
+        const bool smoke = (argc == 4 || instance) && mode == "--menu-smoke";
+        const bool draw = play || smoke || (argc == 4 && mode == "--first-frame");
+        if (argc != 1 && !instance && (argc != 4 || (mode != "--through-jni" && !draw && !abi)))
+            throw std::runtime_error("expected a Swordfare launch mode with ASSETS STATE [--instance-mods PLAN_DIRECTORY ROOT...]");
+        const bool through_jni = argc == 4 || instance;
+        std::filesystem::path instance_plans;
+        if (instance) {
+            if (!std::getenv("SWORDF_SHARED_DOCUMENTS") || !std::getenv("SWORDF_SHARED_RESOURCES") ||
+                std::getenv("SWORDF_DEV_PLUGIN_DIR") || std::getenv("SWORDF_DEV_PLUGIN_PLAN") ||
+                std::getenv("SWORDF_DEV_GLOBAL_ASSETS") || std::getenv("SWORDF_DEV_SELECTED_ASSETS") ||
+                static_cast<std::size_t>(argc-6)>swordfare::android::AssetOverlays::max_instance_roots)
+                throw std::runtime_error("Invalid Waygate instance mod configuration");
+            instance_plans=std::filesystem::canonical(argv[5]);
+            const auto state=std::filesystem::canonical(argv[3]);
+            if (instance_plans.parent_path()!=state ||
+                instance_plans.filename().string().compare(0,15,".instance-mods-") != 0 ||
+                !std::filesystem::is_directory(instance_plans))
+                throw std::runtime_error("Invalid Waygate instance mod plan directory");
+        }
         auto image = swordfare::loader::read_plan(std::cin);
         const bool rcsp = std::getenv("SWORDF_RCSP_EVENTS") != nullptr;
         if (rcsp) {
             std::cout << "RCSP/1 hello\n"
                          "RCSP/1 capabilities {\"engine\":\"legacy\",\"version\":\"1.4.13\","
                          "\"architecture\":\"aarch64\",\"renderer\":\"gles1\","
-                         "\"windowPresets\":true,\"sharedSaves\":true,\"mods\":false}" << std::endl;
+                         "\"windowPresets\":true,\"sharedSaves\":true,\"mods\":true}" << std::endl;
         }
         if (abi) return run_abi_smoke(std::move(image),argv[2],argv[3]);
         Probe runtime;
+        if (instance)
+            for(int i=6;i<argc;++i) runtime.instance_asset_roots.emplace_back(argv[i]);
         if (!prepare_and_initialize(image,runtime,through_jni,through_jni?argv[2]:"",
                                     through_jni?argv[3]:"",play)) return 1;
         if (through_jni) {
@@ -1349,7 +1377,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("JNI diagnostic needs precreated private files/cache directories");
             if (!runtime.try_android_start(image.base)) return 1;
             std::cout << "stock_jni_setup_application_returned=true\n";
-            const auto plugin_dir=std::getenv("SWORDF_DEV_PLUGIN_DIR");
+            const char* plugin_dir=std::getenv("SWORDF_DEV_PLUGIN_DIR");
+            if (instance && std::filesystem::exists(instance_plans/"0.plan"))
+                plugin_dir=instance_plans.c_str();
             const auto plugin=std::getenv("SWORDF_DEV_PLUGIN_PLAN");
             if ((plugin_dir || plugin) && !load_guest_plugins(plugin_dir,plugin,runtime)) return 1;
             if (draw) {

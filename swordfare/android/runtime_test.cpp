@@ -157,6 +157,22 @@ int main(int argc,char** argv){
     assert(shared && direct.asset("AAsset_getLength64",{shared})==6);
     assert(open_direct("sample")==0 && open_direct("resources/../plain")==0);
     assert(direct.asset("AAsset_close",{shared})==0);
+    AssetOverlays instance;
+    instance.instance_roots={mod,global};
+    Runtime ordered({read,write},{env,vm,0x4000,0x8000},dir/"resources",instance,true);
+    auto check_layer=[&](const char* name,const char* expected) {
+        copy(0x600,name);
+        const auto handle=ordered.asset("AAssetManager_open",{ordered.asset_manager(),0x600,2}).value();
+        assert(handle);
+        const auto size=std::strlen(expected);
+        assert(ordered.asset("AAsset_read",{handle,0x640,size})==size);
+        assert(std::memcmp(mem.data()+0x640,expected,size)==0);
+        assert(ordered.asset("AAsset_close",{handle})==0);
+    };
+    check_layer("resources/sample","masked");
+    check_layer("resources/modonly","mod");
+    check_layer("resources/stockonly","stock");
+    assert(ordered.asset_overlay_hits()==2);
     const auto bad_root=dir/"linked-overlay";
     std::filesystem::create_directory_symlink(mod,bad_root);
     bool rejected=false;

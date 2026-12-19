@@ -17,11 +17,12 @@ public:
     GuestFiles(cpu::GuestMachine&, Word errno_cell, std::filesystem::path state,
                std::filesystem::path resource_root);
     std::optional<cpu::GuestMachine::Import> dispatch(std::string_view) const;
-    // Only the Android asset resolver may use approved overlays. Ordinary
-    // guest file paths cannot name them, and writable state may not overlap.
+    // The Android resolver may open a pinned overlay by approved host path.
+    // Instance resources may also shadow stock logical paths, read-only.
+    // Writable guest state must not overlap either kind of overlay.
     // Opt-in, once before startup: map only guest files/Documents into a separately pinned folder.
     bool use_shared_documents(const std::filesystem::path&);
-    bool allow_asset_overlay(const std::filesystem::path&);
+    bool allow_asset_overlay(const std::filesystem::path&, std::size_t limit = 2, bool merge_resources = false);
     std::optional<int> open_asset_fd(const std::filesystem::path&);
 
 private:

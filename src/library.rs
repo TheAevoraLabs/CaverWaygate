@@ -38,6 +38,7 @@ pub(crate) enum SessionCommand {
     Stop,
     Continue,
     LegacySaveRiskAccepted,
+    LegacySmokeTrustInstalledMods,
     LegacyDisplay { fullscreen: bool, resolution: crate::swordfare::Resolution },
 }
 #[derive(Debug, PartialEq)]
@@ -296,6 +297,30 @@ fn validate_mod(
         }
     }
     Ok(())
+}
+/// Resolve the selected profile in launcher order. The Android resolver
+/// only sees installed packages, never environment-selected plugin paths.
+fn legacy_instance_mods(profile: &Profile, instance: &Path) -> Result<crate::swordfare::InstanceMods> {
+    let mut result = crate::swordfare::InstanceMods::default();
+    if profile.mods.iter().enumerate().all(|(i, _)| profile.disabled.contains(&i)) {
+        return Ok(result);
+    }
+    let installed = instance.join("mods");
+    let canonical_installed = installed.canonicalize()?;
+    if installed.is_symlink() || canonical_installed.parent() != Some(instance.canonicalize()?.as_path()) {
+        return Err("Invalid Waygate instance mods directory".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (index, path) in profile.mods.iter().enumerate() {
+        if profile.disabled.contains(&index) { continue; }
+        let dir = path.canonicalize()?;
+        if path.is_symlink() || !dir.is_dir() || dir.parent() != Some(&canonical_installed) || !has_manifest(&dir) {
+            return Err(format!("Legacy mod is not installed in this instance: {}", path.display()).into());
+        }
+        validate_mod(&dir, &mut ids, true)?;
+        result.add_installed(&dir, manifest(&dir)?.entry.native.is_some())?;
+    }
+    Ok(result)
 }
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
@@ -788,7 +813,16 @@ impl Library {
                     }
                 }
                 profile.light = previous.light;
+                profile.engine_profile = previous.engine_profile;
+                profile.legacy_resolution = previous.legacy_resolution;
+                profile.legacy_presentation = previous.legacy_presentation;
+                profile.legacy_edge_smoothing = previous.legacy_edge_smoothing;
                 profile.launch_options = previous.launch_options;
+                profile.disabled = profile.mods.iter().enumerate()
+                    .filter_map(|(i, item)| previous.disabled.iter()
+                        .any(|&j| previous.mods.get(j).is_some_and(|old| old.file_name() == item.file_name()))
+                        .then_some(i))
+                    .collect();
             }
         }
         fs::rename(&stage.0, &dest)?;
@@ -808,9 +842,15 @@ impl Library {
         if choice == EngineProfile::Legacy {
             // Diagnostic sessions may run only on disposable saves.
             // A live session cannot touch existing saves without explicit UI consent.
-            if !smoke && !matches!(controls.try_recv(), Ok(SessionCommand::LegacySaveRiskAccepted)) {
-                return Err("Acknowledge the Legacy save warning before launching".into());
+            let consent = controls.try_recv().ok();
+            if !smoke && !matches!(consent, Some(SessionCommand::LegacySaveRiskAccepted)) {
+                return Err("Acknowledge the Legacy save warning and mod notice before launching".into());
             }
+            let mods = if !smoke || matches!(consent, Some(SessionCommand::LegacySmokeTrustInstalledMods)) {
+                legacy_instance_mods(profile, &d)?
+            } else {
+                crate::swordfare::InstanceMods::default()
+            };
             let stock = crate::swordfare::Profile {
                 package: self.legacy_engine().ok_or("Add the stock ARM64 engine library in Settings → Engine")?,
                 assets: self.assets.clone(),
@@ -825,7 +865,7 @@ impl Library {
                 let saves = stage.0.join("saves");
                 fs::create_dir(&saves)?;
                 return crate::swordfare::launch_registered(
-                    &stock, &stage.0.join("runtime"), Some(&saves), status, controls, true);
+                    &stock, &stage.0.join("runtime"), Some(&saves), &mods, status, controls, true);
             }
             fs::create_dir_all(&d)?;
             let _lock = fs::OpenOptions::new().create(true).write(true).truncate(false)
@@ -834,7 +874,7 @@ impl Library {
             let saves = d.join("saves");
             fs::create_dir_all(&saves)?;
             return crate::swordfare::launch_registered(
-                &stock, &d.join("legacy-runtime"), Some(&saves),
+                &stock, &d.join("legacy-runtime"), Some(&saves), &mods,
                 status, controls, false,
             );
         }
@@ -1316,6 +1356,49 @@ if [ -f hang ]; then exec sleep 30; fi
             assert!(saved.profile().legacy_edge_smoothing);
         }
         assert_eq!(fs::read(shared.join("slot.gplayer"))?, b"existing slot");
+        Ok(())
+    }
+
+    #[test]
+    fn kiwi_store_import_keeps_the_instance_and_enabled_order() -> Result<()> {
+        use std::io::Write;
+        let root = Stage(std::env::temp_dir().join(format!("waygate-kiwi-store-{}", stamp())));
+        fs::create_dir(&root.0)?;
+        let zip = root.0.join("store-fixture.zip");
+        let options = zip::write::SimpleFileOptions::default();
+        let mut writer = zip::ZipWriter::new(fs::File::create(&zip)?);
+        for (path, data) in [
+            ("properties.toml", b"[mod]\nid='root'\nversion='1'\n".as_slice()),
+            ("resources/test.scene", b"primary"),
+            ("mods/other/properties.toml", b"[mod]\nid='other'\nversion='1'\n"),
+            ("mods/other/resources/test.scene", b"secondary"),
+        ] {
+            writer.start_file(path, options)?;
+            writer.write_all(data)?;
+        }
+        writer.finish()?;
+        let mut lib = Library { root: root.0.clone(), ..Default::default() };
+        let mut item = crate::store::Listing::default();
+        item.id = "root".into();
+        item.name = "Kiwi fixture".into();
+        item.version = "1".into();
+        lib.import_package(&zip, Some(&item))?;
+        let dir = lib.dir();
+        let mods = legacy_instance_mods(lib.profile(), &dir)?;
+        assert_eq!(mods.asset_roots(), lib.profile().mods);
+        lib.profiles[0].disabled.push(0);
+        lib.profiles[0].choose_engine(EngineProfile::Legacy);
+        let mods = legacy_instance_mods(lib.profile(), &dir)?;
+        assert_eq!(mods.asset_roots(), &lib.profile().mods[1..]);
+        fs::create_dir_all(dir.join("saves"))?;
+        fs::write(dir.join("saves/slot.gplayer"), b"fixture")?;
+        let mut update = item;
+        update.version = "2".into();
+        lib.import_package(&zip, Some(&update))?;
+        assert_eq!(lib.profile().engine_profile(), EngineProfile::Legacy);
+        assert_eq!(lib.profile().disabled, [0]);
+        assert_eq!(fs::read(lib.dir().join("saves/slot.gplayer"))?, b"fixture");
+        assert_eq!(fs::read(dir.join("saves/slot.gplayer"))?, b"fixture");
         Ok(())
     }
 

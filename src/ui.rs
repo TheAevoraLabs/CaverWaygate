@@ -1128,7 +1128,7 @@ impl Render for Home {
                     .child(row("Save data", "Uses this instance’s existing saves. Back up before playing."));
             }
             1 if swordfare => {
-                page = page.child(section("Mods", "Legacy launches vanilla right now. This instance keeps its mod settings for ReCaver."));
+                page = page.child(section("Mods", "Legacy uses this instance’s enabled Kiwi resources, music and Android ARM64 libraries. Desktop-only mods need ReCaver."));
             }
             6 if self.engine_tab && swordfare => {
                 let resolution = p.legacy_resolution();
@@ -2148,7 +2148,7 @@ impl Render for Home {
                         .bg(rgb(0x181a2a)).shadow_lg()
                         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Back up before launching Legacy"))
                         .child(caption("Legacy uses this instance’s existing saves. The original engine may change them in ways ReCaver or your mods can’t read. Back up your saves before continuing."))
-                        .child(caption("Legacy launches without this instance’s ReCaver mods."))
+                        .child(caption("Enabled Kiwi mods may run native Android code. Launch only mods you trust. Desktop-only mods must be disabled for Legacy."))
                         .when(self.busy, |d| d.child(caption("Creating backup…")))
                         .when(!self.busy && !self.message.is_empty(), |d| d.child(caption(self.message.clone())))
                         .child(div().flex().justify_end().gap_3()

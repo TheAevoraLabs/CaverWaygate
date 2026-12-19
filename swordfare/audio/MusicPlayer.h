@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace swordfare::audio {
 
@@ -12,7 +13,8 @@ namespace swordfare::audio {
 // private SDL callback are called on the owning runner thread.
 class MusicPlayer {
 public:
-    explicit MusicPlayer(std::filesystem::path music_root);
+    explicit MusicPlayer(std::filesystem::path music_root,
+                         std::vector<std::filesystem::path> mod_music_roots = {});
     ~MusicPlayer();
     MusicPlayer(const MusicPlayer &) = delete;
     MusicPlayer &operator=(const MusicPlayer &) = delete;

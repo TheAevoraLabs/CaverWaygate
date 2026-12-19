@@ -27,21 +27,22 @@ struct Fd {
     void replace(int fd) { if (value >= 0) close(value); value = fd; }
 };
 
-bool open_track(const std::filesystem::path &root, std::string_view input, Fd &result) {
+bool open_track(const std::filesystem::path &root, std::string_view input, Fd &result, bool allow_extensionless = false) {
     if (input.empty() || input.size() > 4096 || input.find('\0') != input.npos) return false;
     std::filesystem::path path(input);
     if (path.is_absolute()) {
         path = path.lexically_relative(root);
         if (path.empty()) return false;
     }
-    if (path.extension() != ".mp3" || path.is_absolute()) return false;
+    if (path.is_absolute() ||
+        (path.extension() != ".mp3" && !(allow_extensionless && path.extension().empty()))) return false;
     std::vector<std::filesystem::path> parts;
     for (const auto &part : path) {
         if (part.empty() || part == "." || part == "..") return false;
         parts.push_back(part);
     }
     if (parts.empty() || parts.size() > 32) return false;
-    Fd dir(open(root.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY));
+    Fd dir(open(root.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW));
     if (dir.value < 0) return false;
     for (std::size_t n = 0; n + 1 < parts.size(); ++n) {
         dir.replace(openat(dir.value, parts[n].c_str(),
@@ -127,7 +128,8 @@ struct StreamLock {
 } // namespace
 
 struct MusicPlayer::Impl {
-    explicit Impl(std::filesystem::path r) : root(std::move(r)) {}
+    explicit Impl(std::filesystem::path r, std::vector<std::filesystem::path> mods)
+        : root(std::move(r)), mod_roots(std::move(mods)) {}
     ~Impl() {
         if (stream) SDL_DestroyAudioStream(stream);
         if (owns_sdl) SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -164,6 +166,7 @@ struct MusicPlayer::Impl {
 
     bool sdl_fail() { error = SDL_GetError(); return false; }
     std::filesystem::path root;
+    std::vector<std::filesystem::path> mod_roots;
     Pcm pcm;
     SDL_AudioStream *stream = nullptr;
     std::string error;
@@ -179,8 +182,9 @@ struct MusicPlayer::Impl {
     bool owns_sdl = false;
 };
 
-MusicPlayer::MusicPlayer(std::filesystem::path root)
-    : impl_(std::make_unique<Impl>(std::filesystem::absolute(std::move(root)).lexically_normal())) {}
+MusicPlayer::MusicPlayer(std::filesystem::path root, std::vector<std::filesystem::path> mods)
+    : impl_(std::make_unique<Impl>(std::filesystem::absolute(std::move(root)).lexically_normal(),
+                                  std::move(mods))) {}
 MusicPlayer::~MusicPlayer() = default;
 
 bool MusicPlayer::LoadFile(std::string_view path) {
@@ -190,6 +194,7 @@ bool MusicPlayer::LoadFile(std::string_view path) {
     // Stock calls use a bare resource suffix (e.g. 1-hero2), which
     // Android converts to a normalized raw resource name.
     std::vector<std::string> candidates;
+    std::vector<std::string> mod_candidates;
     const bool bare = !path.empty() && path.size() <= 128 &&
         std::all_of(path.begin(), path.end(), [](const char c) {
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -198,14 +203,24 @@ bool MusicPlayer::LoadFile(std::string_view path) {
     if (bare) {
         std::string suffix(path);
         std::replace(suffix.begin(), suffix.end(), '-', '_');
+        const std::string original(path);
+        mod_candidates={suffix+".mp3",suffix,original+".mp3",original,
+                        "music_"+suffix+".mp3","music_"+original+".mp3"};
         candidates = {"music_" + suffix + ".mp3", suffix + ".mp3"};
     } else {
         candidates.emplace_back(path);
     }
     std::string resolved;
-    for (const auto &candidate : candidates) {
-        if (open_track(p.root, candidate, file)) { resolved = candidate; break; }
+    for (const auto& root:p.mod_roots) {
+        for (const auto& candidate:mod_candidates) {
+            if (open_track(root,candidate,file,true)) { resolved=(root/candidate).string(); break; }
+        }
+        if (!resolved.empty()) break;
     }
+    if (resolved.empty())
+        for (const auto &candidate : candidates) {
+            if (open_track(p.root,candidate,file)) { resolved=(p.root/candidate).string(); break; }
+        }
     if (resolved.empty()) {
         p.error = "track missing, invalid, or outside the music root"; return false;
     }

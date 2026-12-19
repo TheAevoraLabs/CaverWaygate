@@ -132,7 +132,7 @@ struct GuestFiles::State {
     std::filesystem::path state_path, resource_path, shared_path;
     Fd shared_fd;
     Fd state_fd, resource_fd;
-    struct AssetOverlay { std::filesystem::path path; Fd root; };
+    struct AssetOverlay { std::filesystem::path path; Fd root; bool merge_resources; };
     std::vector<AssetOverlay> overlays;
     std::map<int, Fd> descriptors;
     struct Gzip { gzFile stream; int fd; };
@@ -192,6 +192,11 @@ struct GuestFiles::State {
         if (!path.is_absolute()) {
             loc.resource = false;
             if (!split(path, loc.parts)) return EACCES;
+            if (!loc.parts.empty() && loc.parts[0] == "resources" &&
+                std::any_of(overlays.begin(),overlays.end(),[](const auto& overlay) { return overlay.merge_resources; })) {
+                loc.resource = true;
+                loc.parts.erase(loc.parts.begin());
+            }
         } else {
             std::optional<std::filesystem::path> stripped = strip_prefix(path, resource_path);
             loc.resource = stripped.has_value();
@@ -208,7 +213,7 @@ struct GuestFiles::State {
         return 0;
     }
 
-    int parent(const Location& loc, Leaf& leaf) {
+    int parent_at(const Location& loc, Leaf& leaf) {
         const auto root = loc.overlay >= 0 ? overlays[static_cast<size_t>(loc.overlay)].root.get() :
                           loc.resource ? resource_fd.get() : loc.shared ? shared_fd.get() : state_fd.get();
         if (root < 0) return ENOENT;
@@ -222,6 +227,24 @@ struct GuestFiles::State {
         leaf.parent = std::move(fd);
         leaf.name = loc.parts.empty() ? "." : loc.parts.back();
         return 0;
+    }
+
+    int parent(const Location& loc, Leaf& leaf) {
+        if (loc.resource && loc.overlay<0 && !loc.parts.empty()) {
+            for (size_t i=0;i<overlays.size();++i) {
+                if (!overlays[i].merge_resources) continue;
+                Location layered=loc;
+                layered.overlay=static_cast<int>(i);
+                const int error=parent_at(layered,leaf);
+                if (error==ENOENT) continue;
+                if (error) return error;
+                struct stat st{};
+                if (::fstatat(leaf.parent.get(),leaf.name.c_str(),&st,AT_SYMLINK_NOFOLLOW)==0)
+                    return (S_ISREG(st.st_mode)||S_ISDIR(st.st_mode)) ? 0 : EACCES;
+                if (errno!=ENOENT) return errno;
+            }
+        }
+        return parent_at(loc,leaf);
     }
 
     int open_file(const Location& loc, int flags, unsigned mode, int& guest_fd) {
@@ -654,19 +677,23 @@ bool GuestFiles::use_shared_documents(const std::filesystem::path& path) {
     return true;
 }
 
-bool GuestFiles::allow_asset_overlay(const std::filesystem::path& path) {
+bool GuestFiles::allow_asset_overlay(const std::filesystem::path& path, std::size_t limit, bool merge_resources) {
     auto pinned = pinned_path(path);
     if (pinned.empty() || strip_prefix(pinned, state_->state_path) ||
         strip_prefix(state_->state_path, pinned) ||
         strip_prefix(pinned, state_->shared_path) ||
         (!state_->shared_path.empty() && strip_prefix(state_->shared_path, pinned))) return false;
     if (pinned == state_->resource_path) return bool(state_->resource_fd);
-    for (const auto& overlay : state_->overlays)
-        if (pinned == overlay.path) return true;
-    if (state_->overlays.size() >= 2) return false;
+    for (auto& overlay : state_->overlays) {
+        if (pinned == overlay.path) {
+            overlay.merge_resources |= merge_resources;
+            return true;
+        }
+    }
+    if (state_->overlays.size() >= limit) return false;
     Fd root(::open(pinned.c_str(), dir_flags));
     if (!root) return false;
-    state_->overlays.push_back({std::move(pinned), std::move(root)});
+    state_->overlays.push_back({std::move(pinned), std::move(root), merge_resources});
     return true;
 }
 

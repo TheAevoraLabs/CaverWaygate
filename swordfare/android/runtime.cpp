@@ -124,6 +124,7 @@ AssetRead find_asset(const AssetRoot& root,const std::filesystem::path& rel,
 struct Runtime::State {
     GuestMemory memory; Layout layout;
     AssetRoot asset_root, global_assets, selected_mod_assets;
+    std::vector<std::unique_ptr<AssetRoot>> instance_assets;
     bool resource_directory;
     std::size_t used=0, overlay_hits=0;
     AssetIoStats io;
@@ -145,6 +146,13 @@ struct Runtime::State {
         if((!overlays.global_root.empty() && global_assets.fd<0) ||
            (!overlays.selected_mod_root.empty() && selected_mod_assets.fd<0))
             throw std::invalid_argument("invalid Android asset overlay root");
+        if (overlays.instance_roots.size() > AssetOverlays::max_instance_roots)
+            throw std::invalid_argument("too many instance asset roots");
+        for (const auto& path : overlays.instance_roots) {
+            auto root=std::make_unique<AssetRoot>(path);
+            if (root->fd<0) throw std::invalid_argument("invalid instance asset root");
+            instance_assets.push_back(std::move(root));
+        }
         manager=make(Kind::Manager);
     }
     Result fail(std::string text){error=std::move(text);return {};}
@@ -409,12 +417,16 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
         if(rel.empty()||rel.is_absolute()||n->find('\\')!=std::string::npos)return Word{0};
         for(const auto& part:rel)if(part.empty() || part==".." || part==".")return Word{0};
         const bool overlay_eligible=*rel.begin()=="resources" && std::next(rel.begin())!=rel.end();
-        const std::array<const AssetRoot*,3> candidates{{
-            overlay_eligible?&s.global_assets:nullptr,
-            overlay_eligible?&s.selected_mod_assets:nullptr,
-            &s.asset_root}};
-        for(const auto* root:candidates) {
-            if(!root)continue;
+        std::array<const AssetRoot*,AssetOverlays::max_instance_roots+3> candidates{};
+        std::size_t count=0;
+        if (overlay_eligible) {
+            candidates[count++]=&s.global_assets;
+            candidates[count++]=&s.selected_mod_assets;
+            for (const auto& root:s.instance_assets) candidates[count++]=root.get();
+        }
+        candidates[count++]=&s.asset_root;
+        for (std::size_t i=0;i<count;++i) {
+            const auto* root=candidates[i];
             ScopedFd file;
             std::size_t size=0;
             std::filesystem::path physical = rel;

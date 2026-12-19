@@ -3,7 +3,9 @@
 Reference: [Kiwi Launcher 10.0 source, 2ce3a7e](https://github.com/lw-kizii/launcher/tree/2ce3a7e3c437c506b6045f6705954375d7bd3015).
 The reference launcher is GPL-3.0; the separately listed Lua and GlossHook
 notices are MIT. Swordfare implements its own package and guest lifecycle
-code; it does not vendor or execute the launcher.
+code; it does not vendor or execute the launcher. This page records the
+standalone preview. The regular [Waygate instance route](KIWI-INSTANCES.md)
+is now available on Linux for the compatible subset.
 
 ## Implemented
 
@@ -77,11 +79,9 @@ resource lookup paths); `api/files/PathParser.c` and related Lua adapters
 (Android input and frame pacing). This is an interoperability reference,
 not an import of upstream host hooks.
 
-Next: register engine/ABI compatibility once in Waygate; stage enabled ZIP
-overlays in explicit order; make resource reads, existence checks and audio
-agree on that order; add confined Lua file aliases and mod-profile saves.
-Only compatible Android ARM64 native modules belong in Legacy’s guest
-loader, not in the ReCaver host process. Existing arbitrary Kiwi hooks,
-Lua/VFS parity, and one-click mod execution in the normal Waygate UI
-remain unimplemented. A ZIP that is readable by both does not imply that
-its native binaries work in both.
+The regular Waygate route now checks enabled installed packages for Legacy,
+passes their distinct resource/music roots in profile order, and does not
+reuse this preview's development variables. Native hooks outside the existing
+SRE API, the Kiwi Lua file aliases, and full directory-merge parity remain
+unimplemented. A ZIP readable by both loaders is not evidence that its
+native binaries work in both.

@@ -223,6 +223,18 @@ int main(int argc, char** argv) {
     CHECK(call(fo, path((ext / "scene").native()), text(buf, "wb")) == 0 && err() == EACCES);
     CHECK(call(rem, path((ext / "scene").native())) == -1 && err() == EACCES);
     CHECK(fs::file_size(ext / "scene") == 5);
+    CHECK(files.allow_asset_overlay(ext,32,true) && files.allow_asset_overlay(second,32,true));
+    auto layered = call(op,path("resources/scene"),0);
+    CHECK(layered==3 && call(rd,layered,buf,5)==5);
+    CHECK(g.read(buf,out,5) && std::memcmp(out,"kiwi!",5)==0);
+    CHECK(call(cl,layered)==0);
+    CHECK(call(op,path((assets/"scene").native()),0101,0600)==-1 && err()==EROFS);
+    CHECK(call(st,path("resources/symlink"),buf)==-1 && err()==EACCES);
+    std::ofstream(second/"secondary-only") << "other";
+    layered=call(op,path((assets/"secondary-only").native()),0);
+    CHECK(layered==3 && call(rd,layered,buf,5)==5);
+    CHECK(g.read(buf,out,5) && std::memcmp(out,"other",5)==0);
+    CHECK(call(cl,layered)==0);
     const auto documents = base / "shared-docs";
     CHECK(fs::create_directory(documents));
     CHECK(!files.use_shared_documents(base) && !files.use_shared_documents(state));

@@ -45,12 +45,10 @@ Mesa-compatible OpenGL ES 1.x context; lack of such a context is an actionable
 startup error, not a renderer fallback. No native Windows build or gameplay
 has been qualified yet.
 
-For the Waygate profile UI, use `waygate register-swordfare PACKAGE ASSETS_ROOT`.
-This adds or refreshes a distinct Swordfare card without selecting it or
-affecting existing ReCaver profiles. Select that card and press Play;
-the launcher passes a separate `profile-N/swordfare` state directory to
-the runner. Stop requests go to the child and ask it to use the stock
-shutdown path. The GUI route does not accept or start native mods yet.
+Waygate's Legacy backend now uses the selected instance and retained original
+ARM64 library, rather than a separate Swordfare card. See
+[Kiwi mods in Waygate Legacy](../../docs/swordfare/KIWI-INSTANCES.md) for the
+normal Store and local ZIP paths, save warnings, and compatibility limits.
 
 For a direct terminal launch that survives development-build cleanup, run
 `bash swordfare/runner/play-local.sh PACKAGE [PROFILE_NAME]` from the repo.
