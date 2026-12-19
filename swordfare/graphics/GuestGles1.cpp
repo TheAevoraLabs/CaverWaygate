@@ -287,6 +287,10 @@ struct GuestGles1::Impl {
             }
             return true;
         }
+        if(n=="glIsEnabled") {
+            auto fn=proc<decltype(&glIsEnabled)>(name);
+            return fn && g.write_register(0,fn(U(0)));
+        }
         if(n=="glGetError") {
             auto fn=proc<decltype(&glGetError)>(name);
             return fn && g.write_register(0,fn());

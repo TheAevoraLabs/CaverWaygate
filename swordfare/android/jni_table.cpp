@@ -266,8 +266,8 @@ bool env_supported(unsigned index) noexcept {
     if (index >= 34 && index <= 63) return scalar_call_slot(index,34);
     if (index >= 114 && index <= 143) return scalar_call_slot(index,114);
     switch (index) {
-    case 4: case 6: case 21: case 22: case 23: case 24: case 25:
-    case 31: case 33: case 113: case 167: case 168: case 169: case 170:
+    case 4: case 6: case 17: case 21: case 22: case 23: case 24: case 25:
+    case 31: case 33: case 113: case 144: case 145: case 150: case 167: case 168: case 169: case 170:
     case 171: case 176: case 200: case 208: case 219: case 228:
         return true;
     default: return false;

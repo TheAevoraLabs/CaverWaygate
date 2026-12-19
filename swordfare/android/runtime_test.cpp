@@ -128,6 +128,13 @@ int main(int argc,char** argv){
     copy(0x600,"../outside");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);
     copy(0x600,"escaped");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);
     assert(!rt.jni(2000,{env}) && !rt.diagnostic().empty());
+    const auto native_klass=rt.register_class("com/touchfoo/swordigo/Native");
+    assert(rt.register_null_static_object(native_klass,"mainActivity","Ljava/lang/Object;"));
+    assert(!rt.register_null_static_object(native_klass,"mainActivity","Ljava/lang/Object;"));
+    copy(0x600,"mainActivity");copy(0x680,"Ljava/lang/Object;");
+    const auto activity=rt.jni(144,{env,native_klass,0x600,0x680}).value();
+    assert(rt.jni(145,{env,native_klass,activity})==0);
+    assert(!rt.jni(150,{env,native_klass,activity}));
     assert(rt.register_device_profile());
     copy(0x600,"android/os/Build$VERSION");
     const auto version=rt.jni(6,{env,0x600}).value();

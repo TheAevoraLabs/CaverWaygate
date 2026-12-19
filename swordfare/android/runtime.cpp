@@ -133,10 +133,11 @@ struct Runtime::State {
     std::map<Word,std::shared_ptr<Object>> handles;
     std::map<std::string,Word> classes;
     std::map<Word,MethodEntry> methods;
-    struct Field { Word klass; std::string name, descriptor, text; int integer=0; };
+    struct Field { Word klass; std::string name, descriptor, text; int integer=0; bool null_object=false; };
     std::map<Word,Field> fields;
     std::map<Word,std::pair<Word,bool>> pins;
     Word manager=0;
+    bool device_profile_registered=false;
     std::function<std::optional<int>(const std::filesystem::path&)> open_asset_fd;
     std::string error;
 
@@ -315,7 +316,7 @@ std::optional<std::string> Runtime::string_value(Word ref) const {
 }
 bool Runtime::register_device_profile() {
     auto& s=*state_;
-    if (!s.fields.empty()) return true;
+    if (s.device_profile_registered) return true;
     const auto build=register_class("android/os/Build");
     const auto version=register_class("android/os/Build$VERSION");
     if (!build || !version) return false;
@@ -332,6 +333,16 @@ bool Runtime::register_device_profile() {
     string_field(version,"RELEASE",device::release);
     string_field(version,"CODENAME","REL");
     s.fields.emplace(++s.id,State::Field{version,"SDK_INT","I",{},device::sdk});
+    s.device_profile_registered=true;
+    return true;
+}
+bool Runtime::register_null_static_object(Word klass,std::string name,std::string descriptor) {
+    auto& s=*state_; const auto cls=s.lookup(klass,Kind::Class);
+    if (!cls || name.empty() || descriptor.size()<3 || descriptor.front()!='L' ||
+        descriptor.back()!=';' || s.fields.size()>=65536) return false;
+    for (const auto& [id,field]:s.fields)
+        if (field.klass==cls->id && field.name==name && field.descriptor==descriptor) return false;
+    s.fields.emplace(++s.id,State::Field{cls->id,std::move(name),std::move(descriptor),{},0,true});
     return true;
 }
 bool Runtime::register_method(Word klass,std::string name,std::string d,bool is_static,Method callback){
@@ -416,10 +427,13 @@ Result Runtime::jni(unsigned index,const Arguments& a){
         const auto cls=s.lookup(a[1],Kind::Class);
         const auto it=s.fields.find(a[2]);
         const bool object=index==145;
-        if (!cls || it==s.fields.end() || cls->id!=it->second.klass ||
-            it->second.descriptor!=(object?"Ljava/lang/String;":"I"))
+        if (!cls || it==s.fields.end() || cls->id!=it->second.klass)
             return s.fail("invalid static field access");
-        if (!object) return static_cast<Word>(it->second.integer);
+        const auto& field=it->second;
+        if (object && field.null_object) return 0;
+        if (field.descriptor!=(object?"Ljava/lang/String;":"I"))
+            return s.fail("invalid static field accessor type");
+        if (!object) return static_cast<Word>(field.integer);
         const auto value=make_string(it->second.text);
         return value ? Result{value} : s.fail("JNI string limit");
     }
@@ -466,7 +480,7 @@ Result Runtime::jni(unsigned index,const Arguments& a){
             (a[4] && a[4]<=std::numeric_limits<Word>::max()-a[3] && s.memory.read(a[4],ptr,a[3]));
         return ok?Result{0}:s.fail("invalid JNI byte region address");
     }
-    case 228:return 0; // Invalid guest calls terminate at the import bridge; no pending Java exceptions.
+    case 17:case 228:return 0; // Unsupported JNI calls terminate at the bridge; there is no pending Java exception.
     case 219:return s.layout.vm && s.put(a[1],s.layout.vm)?Result{0}:s.fail("invalid GetJavaVM output");
     default:return s.fail("unsupported JNI slot "+std::to_string(index));
     }

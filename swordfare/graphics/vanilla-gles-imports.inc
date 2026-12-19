@@ -28,6 +28,7 @@
     "glGenBuffers",
     "glGenTextures",
     "glGetError",
+    "glIsEnabled",
     "glGetIntegerv",
     "glGetString",
     "glLightModelfv",

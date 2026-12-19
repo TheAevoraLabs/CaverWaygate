@@ -32,7 +32,7 @@ fn main() -> Result<()> {
     }
     let mut swordfare_args = std::env::args_os().skip(1);
     if let Some(switch) = swordfare_args.next()
-        && let Some(switch @ ("--swordfare" | "--swordfare-smoke")) = switch.to_str()
+        && let Some(switch @ ("--swordfare" | "--swordfare-smoke" | "--swordfare-experimental" | "--swordfare-experimental-smoke")) = switch.to_str()
     {
         return swordfare::launch(switch, swordfare_args);
     }

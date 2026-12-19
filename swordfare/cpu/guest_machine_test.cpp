@@ -20,6 +20,69 @@ bool check(bool pass, const char* label) {
     return pass;
 }
 
+bool virtual_memory(bool accelerated) {
+    using E=GuestMachine::VmError;
+    constexpr auto n=GuestMachine::vm_page_size;
+    GuestMachine guest(accelerated);
+    constexpr std::array<std::uint32_t,6> machine_code{
+        0xf9400000,0xd65f03c0, // ldr x0,[x0]; ret
+        0xaa1e03f3,0xd63f0020,0xaa1303fe,0xd65f03c0 // call import, restore LR, return
+    };
+    if (!check(guest.map_region(code,sizeof machine_code,{true,false,true},
+                               reinterpret_cast<const std::uint8_t*>(machine_code.data()),sizeof machine_code) &&
+               guest.map_region(stack,n,{true,true,false}) && guest.configure_thread(stack+n),
+               "VM test mappings")) return false;
+    const auto p=guest.map_anonymous(0,n+1,{true,true,false});
+    std::uint64_t value=99,out=1;
+    if (!check(p.address && p.error==E::none && guest.anonymous_bytes()==2*n &&
+               guest.read(p.address,&out,sizeof out) && out==0 &&
+               guest.write(p.address+n-4,&value,sizeof value) &&
+               guest.call(code,{p.address+n-4}).value==99 &&
+               guest.map_anonymous(p.address,n,{},true).error==E::exists &&
+               guest.map_anonymous(p.address+1,n,{},true).error==E::invalid &&
+               guest.map_anonymous(0,n,{true,true,true}).error==E::protection &&
+               guest.unmap_anonymous(code,n)==E::invalid &&
+               guest.protect_anonymous(stack,n,{})==E::invalid,"VM zero/page/guard/collision")) return false;
+    if (!check(guest.protect_anonymous(p.address+n,n,{})==E::none &&
+               !guest.write(p.address+n-4,&value,sizeof value) &&
+               guest.call(code,{p.address+n}).status==CallStatus::memory_fault &&
+               guest.protect_anonymous(p.address+n,n,{true,true,false})==E::none &&
+               guest.call(code,{p.address+n-4}).value==99,"VM permissions and cross-page atomicity")) return false;
+    const auto block=guest.map_anonymous(p.address+2*n,n,{},true);
+    if (!check(block.address && guest.remap_anonymous(p.address,2*n,3*n,false).error==E::no_memory,
+               "VM growth without MAYMOVE")) return false;
+    const auto moved=guest.remap_anonymous(p.address,2*n,3*n,true);
+    if (!check(moved.address && moved.address!=p.address && guest.anonymous_bytes()==4*n &&
+               !guest.read(p.address,&out,sizeof out) &&
+               guest.call(code,{moved.address+n-4}).value==99 &&
+               guest.remap_anonymous(moved.address,3*n,n,false).address==moved.address &&
+               guest.anonymous_bytes()==2*n && guest.unmap_anonymous(block.address,n)==E::none &&
+               guest.unmap_anonymous(block.address,n)==E::none,"VM MAYMOVE/shrink/hole lifetime")) return false;
+
+    std::array<std::uint8_t,8> stub{0x20,0x00,0x80,0xd2,0xc0,0x03,0x5f,0xd6}; // mov x0,#1; ret
+    if (!check(guest.write(moved.address,stub.data(),stub.size()) &&
+               guest.protect_anonymous(moved.address,n,{true,false,true})==E::none &&
+               !guest.write(moved.address,stub.data(),stub.size()) &&
+               !guest.install_guest_detour(code,moved.address) &&
+               !guest.install_guest_detour(moved.address,code) &&
+               guest.call(moved.address).value==1,"VM executable publication")) return false;
+    stub[0]=0x40; // mov x0,#2
+    if (!check(guest.bind_import(import,[&](GuestMachine& m) {
+            return m.protect_anonymous(moved.address,n,{true,true,false})==E::none &&
+                   m.write(moved.address,stub.data(),stub.size()) &&
+                   m.protect_anonymous(moved.address,n,{true,false,true})==E::none &&
+                   m.schedule_callback(moved.address,{},[](GuestMachine&){return true;});
+        }) && guest.call(code+8,{0,import}).value==2,"VM W^X and translated code coherence in an import")) return false;
+    if (!check(guest.unmap_anonymous(moved.address,n)==E::none &&
+               guest.call(moved.address).status==CallStatus::invalid_entry && guest.anonymous_bytes()==0,
+               "VM final cleanup and revoked execute")) return false;
+    const auto reuse=guest.map_anonymous(moved.address,n,{true,true,false},true);
+    return check(reuse.address==moved.address && guest.read(reuse.address,&out,sizeof out) && out==0 &&
+                 guest.unmap_anonymous(reuse.address,n)==E::none &&
+                 guest.map_anonymous(0,GuestMachine::vm_budget+n,{}).error==E::no_memory,
+                 "VM zeroed reuse, accounting and resource cap");
+}
+
 bool detour_capacity(bool accelerated) {
     static_assert(GuestMachine::max_guest_detours >= 1024);
     GuestMachine guest(accelerated);
@@ -75,7 +138,7 @@ bool detour_capacity(bool accelerated) {
 int main(int argc, char** argv) {
     const bool accelerated = argc == 2 && std::string_view(argv[1]) == "--rw-page-table";
     if (argc > 1 && !accelerated) return 2;
-    if (!detour_capacity(accelerated)) return 1;
+    if (!virtual_memory(accelerated) || !detour_capacity(accelerated)) return 1;
     GuestMachine guest(accelerated);
     const std::array<std::uint32_t, 37> words{
         0xaa1e03f3, // mov x19, x30

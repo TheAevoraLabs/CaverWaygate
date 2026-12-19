@@ -73,10 +73,12 @@ Plan read_plan(std::istream& input) {
     std::array<char, 8> magic{};
     read_exact(input, magic.data(), magic.size());
     const bool plugin=std::memcmp(magic.data(),"SWFPLAN2",magic.size())==0;
+    const bool experimental=std::memcmp(magic.data(),"SWFPLAN4",magic.size())==0;
     const bool indexed_stock=std::memcmp(magic.data(),"SWFPLAN3",magic.size())==0;
-    if (!plugin && !indexed_stock && std::memcmp(magic.data(), "SWFPLAN1", magic.size()) != 0)
+    if (!plugin && !indexed_stock && !experimental && std::memcmp(magic.data(), "SWFPLAN1", magic.size()) != 0)
         throw std::runtime_error("invalid Swordfare runner plan version");
     Plan plan;
+    plan.experimental=experimental;
     plan.base = integer(input);
     if (plan.base == 0 || plan.base > std::numeric_limits<std::uint64_t>::max() - max_image)
         throw std::runtime_error("invalid guest image base");
@@ -130,7 +132,7 @@ Plan read_plan(std::istream& input) {
             throw std::runtime_error("initializer is outside guest executable memory");
         plan.initializers.push_back(address);
     }
-    if (plugin || indexed_stock) {
+    if (plugin || indexed_stock || experimental) {
         plan.basename=name(input);
         plan.soname=name(input);
         const auto deps=limit(input,128,"too many guest dependencies");
@@ -141,7 +143,7 @@ Plan read_plan(std::istream& input) {
             const auto address=integer(input),size=integer(input);
             const auto type=static_cast<std::uint8_t>(limit(input,2,"invalid guest export type"));
             if(type!=1 && type!=2) throw std::runtime_error("invalid guest export type");
-            if (indexed_stock && ((type==2 && address%4) ||
+            if ((indexed_stock || experimental) && ((type==2 && address%4) ||
                 std::none_of(plan.regions.begin(),plan.regions.end(),[&](const auto& r){
                     return (type!=2 || (r.flags&exec_flag)) && (r.flags&4) &&
                            contains(r,address,std::max<std::uint64_t>(size,type==2?4:1));
@@ -160,6 +162,8 @@ Plan read_plan(std::istream& input) {
             plan.stock_build_id.size()%2 || !hex(plan.stock_build_id) ||
             plan.exports.empty()) throw std::runtime_error("invalid stock export inventory");
     }
+    if (experimental && (plan.base!=0x01000000 || plan.basename!="experimental.so" || plan.exports.empty()))
+        throw std::runtime_error("invalid experimental guest inventory");
     if (input.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("trailing data in Swordfare runner plan");
     return plan;

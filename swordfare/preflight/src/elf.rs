@@ -139,17 +139,21 @@ impl Image {
     /// Internal little-endian protocol for the isolated Swordfare runner.
     /// Guest memory addresses are never interpreted as host pointers.
     pub(crate) fn write_stock_plan(&self,output:&mut impl std::io::Write,sha:&str,build:&str,file_size:u64) -> Result<()> {
-        self.write(output,Some("libswordigo.so"),Some((sha,build,file_size)))
+        self.write(output,Some("libswordigo.so"),Some((sha,build,file_size)),false)
+    }
+
+    pub(crate) fn write_experimental_plan(&self,output:&mut impl std::io::Write) -> Result<()> {
+        self.write(output,Some("experimental.so"),None,true)
     }
 
     pub(crate) fn write_plugin_plan(&self,output:&mut impl std::io::Write,name:&str) -> Result<()> {
         if name.is_empty() || name.len()>240 || name.contains(['/', '\\', '\0']) {
             return Err("Invalid guest plugin basename".into());
         }
-        self.write(output,Some(name),None)
+        self.write(output,Some(name),None,false)
     }
 
-    fn write(&self,output:&mut impl std::io::Write,plugin:Option<&str>, stock:Option<(&str,&str,u64)>) -> Result<()> {
+    fn write(&self,output:&mut impl std::io::Write,plugin:Option<&str>, stock:Option<(&str,&str,u64)>, experimental:bool) -> Result<()> {
         fn integer(out: &mut impl std::io::Write, value: u64) -> Result<()> {
             out.write_all(&value.to_le_bytes())?;
             Ok(())
@@ -160,7 +164,7 @@ impl Image {
             Ok(())
         }
 
-        output.write_all(if stock.is_some(){b"SWFPLAN3"}else{b"SWFPLAN2"})?;
+        output.write_all(if experimental {b"SWFPLAN4"} else if stock.is_some(){b"SWFPLAN3"}else{b"SWFPLAN2"})?;
         integer(output, self.base)?;
         integer(output, self.loads.len() as u64)?;
         integer(output, self.fixups.len() as u64)?;

@@ -105,8 +105,26 @@ fn validate_elf(image: &[u8]) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan | --dump-stock-symbols | --write-stock-index | --verify-stock-index | --extract-stock-engine] <libswordigo.so|game.apk|apks|apkm|xapk>";
+    const USAGE: &str = "Usage: swordfare-preflight [--write-experimental-plan | --vector2-probe-bytes | --list-imports | --write-runner-plan | --dump-stock-symbols | --write-stock-index | --verify-stock-index | --extract-stock-engine] <libswordigo.so|game.apk|apks|apkm|xapk>";
     let first = args.next().ok_or(USAGE)?;
+    if first == "--write-experimental-plan" {
+        let input = args.next().ok_or("Expected a local ARM64 shared object")?;
+        let path = Path::new(&input);
+        if args.next().is_some() || path.extension().and_then(|e| e.to_str()) != Some("so") ||
+            !path.is_file() {
+            return Err("Experimental guest mode requires one local ARM64 .so".into());
+        }
+        let inventory = inspect(path)?;
+        let bytes = inventory.engine.ok_or("Missing experimental ELF")?;
+        validate_elf(&bytes)?;
+        let mut image = elf::load(&bytes, 0x0100_0000)?;
+        image.collect_exports(&bytes, true)?; // ELF exports only, no plugin initializers or stock index.
+        eprintln!("Warning: experimental Android ARM64 guest (SHA-256 {:x}). Stock layouts, mods and shared saves are disabled.", Sha256::digest(&bytes));
+        let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+        image.write_experimental_plan(&mut output)?;
+        output.flush()?;
+        return Ok(());
+    }
     if first == "--write-plugin-plan" {
         let plugin = args.next().ok_or("Expected selected ARM64 plugin .so")?;
         let slot=match args.next(){Some(value)=>value.to_str().ok_or("Invalid plugin slot")?.parse::<u64>()?,None=>0};

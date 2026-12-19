@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <type_traits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -51,10 +52,11 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     struct Region {
         Permissions permissions;
         std::vector<std::uint8_t> bytes;
+        std::uint64_t allocation=0; // zero means immutable runner/ELF mapping.
     };
 
-    // Mappings are never resized, removed or reprotected. Cache only a
-    // permission-checked view, separately for read, write and execute.
+    // Cached permission-checked views. Dynamic mutation drops all views
+    // before any backing page can be destroyed or moved.
     struct View {
         VAddr begin = 0;
         VAddr end = 0;
@@ -63,6 +65,50 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     };
     std::map<VAddr, std::unique_ptr<Region>> regions;
     mutable std::array<View, 3> views{};
+    std::size_t anonymous_size=0;
+    std::uint64_t next_allocation=1;
+
+    void vm_changed() {
+        views={};
+        monitor.Clear();
+        jit->ClearExclusiveState();
+        // A compiled block can span adjoining pages; discard translations
+        // before resuming a guest after permission, lifetime or address changes.
+        jit->ClearCache();
+        cache_pending=true;
+    }
+
+    static std::optional<VAddr> rounded(VAddr size) {
+        if (!size || size>vm_end-vm_begin) return {};
+        return (size+page_size-1)&~(page_size-1);
+    }
+
+    static bool vm_range(VAddr base,VAddr size) {
+        return base>=vm_begin && base<vm_end && !(base&(page_size-1)) && size<=vm_end-base;
+    }
+
+    VAddr first_fit(VAddr length) const {
+        auto cursor=vm_begin;
+        for (auto it=regions.lower_bound(vm_begin);it!=regions.end() && it->first<vm_end;++it) {
+            if (cursor<=it->first && length<=it->first-cursor) return cursor;
+            cursor=std::max(cursor,it->first+it->second->bytes.size());
+        }
+        return vm_range(cursor,length) ? cursor : 0;
+    }
+
+    bool vacant(VAddr base,VAddr length) const {
+        const auto next=regions.lower_bound(base);
+        return next==regions.end() || next->first>=base+length;
+    }
+
+    bool stage_pages(std::map<VAddr,std::unique_ptr<Region>>& staged,VAddr base,VAddr size,
+                     Permissions perms,std::uint64_t id) {
+        try {
+            for (VAddr page=base;page<base+size;page+=page_size)
+                staged.emplace(page,std::make_unique<Region>(Region{perms,std::vector<std::uint8_t>(page_size),id}));
+        } catch (const std::bad_alloc&) { return false; }
+        return true;
+    }
     std::map<VAddr, Import> imports;
     struct Detour { VAddr original, replacement; bool enabled=true; };
     std::map<VAddr,std::vector<Detour>> detours;
@@ -114,6 +160,16 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
         Import on_exit;
     };
     std::map<VAddr,Thread> workers;
+    std::map<VAddr,std::optional<GuestMachine::WaitClock::time_point>> parked;
+
+    void expire_waits() {
+        if (parked.empty()) return;
+        const auto now=GuestMachine::WaitClock::now();
+        for (auto it=parked.begin();it!=parked.end();) {
+            if (it->second && *it->second<=now) it=parked.erase(it);
+            else ++it;
+        }
+    }
 
     void save(Thread& state) {
         state.pc=jit->GetPC(); state.sp=jit->GetSP();
@@ -132,10 +188,11 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
         monitor.Clear(); jit->ClearExclusiveState();
     }
     auto next_worker() {
+        expire_waits();
         auto it=workers.upper_bound(last_worker);
         for (std::size_t count=0;count<workers.size();++count,++it) {
             if (it==workers.end()) it=workers.begin();
-            if (!it->second.result) return it;
+            if (!it->second.result && !parked.count(it->first)) return it;
         }
         return workers.end();
     }
@@ -434,6 +491,7 @@ bool GuestMachine::map_region(Address base, std::size_t size, Permissions permis
     if (impl_->running || !size || !range_valid(base, size) ||
         (permissions.write && permissions.execute) ||
         (base < reserved_end && base + size > return_address) ||
+        (base < vm_end && base + size > vm_begin) ||
         byte_count > size || (byte_count && !bytes))
         return false;
     auto next = impl_->regions.lower_bound(base);
@@ -454,6 +512,98 @@ bool GuestMachine::map_region(Address base, std::size_t size, Permissions permis
     return true;
 }
 
+GuestMachine::VmResult GuestMachine::map_anonymous(Address hint,Address size,Permissions p,bool fixed) {
+    auto& m=*impl_;
+    if (m.running && !m.dispatching) return {0,VmError::busy};
+    if (p.write && p.execute) return {0,VmError::protection};
+    const auto n=m.rounded(size);
+    if (!n) return {0,VmError::invalid};
+    if (fixed) {
+        if (!m.vm_range(hint,*n)) return {0,VmError::invalid};
+        if (!m.vacant(hint,*n)) return {0,VmError::exists};
+    } else {
+        hint&=~(page_size-1);
+        if (!m.vm_range(hint,*n) || !m.vacant(hint,*n)) hint=m.first_fit(*n);
+    }
+    if (!hint || *n>vm_budget-m.anonymous_size || !m.next_allocation) return {0,VmError::no_memory};
+    decltype(m.regions) staged;
+    if (!m.stage_pages(staged,hint,*n,p,m.next_allocation)) return {0,VmError::no_memory};
+    ++m.next_allocation;
+    m.regions.merge(staged); // non-overlapping; node transfer can't allocate
+    m.anonymous_size+=*n;
+    m.vm_changed();
+    return {hint,VmError::none};
+}
+
+GuestMachine::VmError GuestMachine::unmap_anonymous(Address base,Address size) {
+    auto& m=*impl_;
+    if (m.running && !m.dispatching) return VmError::busy;
+    const auto n=m.rounded(size);
+    if (!n || !m.vm_range(base,*n)) return VmError::invalid;
+    auto first=m.regions.lower_bound(base),last=m.regions.lower_bound(base+*n);
+    if (first==last) return VmError::none; // Linux munmap tolerates holes.
+    m.vm_changed();
+    for (auto it=first;it!=last;++it) m.anonymous_size-=it->second->bytes.size();
+    m.regions.erase(first,last);
+    return VmError::none;
+}
+
+GuestMachine::VmError GuestMachine::protect_anonymous(Address base,Address size,Permissions p) {
+    auto& m=*impl_;
+    if (m.running && !m.dispatching) return VmError::busy;
+    if (p.write && p.execute) return VmError::protection;
+    if (!size) return m.vm_range(base,0) ? VmError::none : VmError::invalid;
+    const auto n=m.rounded(size);
+    if (!n || !m.vm_range(base,*n)) return VmError::invalid;
+    auto first=m.regions.lower_bound(base),it=first;
+    for (Address page=base;page<base+*n;++it,page+=page_size)
+        if (it==m.regions.end() || it->first!=page) return VmError::no_memory;
+    for (auto pos=first;pos!=it;++pos) pos->second->permissions=p;
+    m.vm_changed();
+    return VmError::none;
+}
+
+GuestMachine::VmResult GuestMachine::remap_anonymous(Address base,Address old_size,Address new_size,bool may_move) {
+    auto& m=*impl_;
+    if (m.running && !m.dispatching) return {0,VmError::busy};
+    const auto old_n=m.rounded(old_size),new_n=m.rounded(new_size);
+    if (!old_n || !new_n || !m.vm_range(base,*old_n)) return {0,VmError::invalid};
+    const auto first=m.regions.find(base);
+    if (first==m.regions.end()) return {0,VmError::no_memory};
+    const auto id=first->second->allocation;
+    const auto perm=first->second->permissions;
+    auto end=first;
+    for (Address page=base;page<base+*old_n;++end,page+=page_size) {
+        if (end==m.regions.end() || end->first!=page || end->second->allocation!=id)
+            return {0,VmError::no_memory};
+        const auto p=end->second->permissions;
+        if (p.read!=perm.read || p.write!=perm.write || p.execute!=perm.execute)
+            return {0,VmError::invalid};
+    }
+    if (*new_n<=*old_n)
+        return {base,*new_n==*old_n?VmError::none:unmap_anonymous(base+*new_n,*old_n-*new_n)};
+    const auto delta=*new_n-*old_n;
+    if (delta>vm_budget-m.anonymous_size) return {0,VmError::no_memory};
+    const bool inplace=m.vm_range(base,*new_n) && m.vacant(base+*old_n,delta);
+    const auto target=inplace?base:may_move?m.first_fit(*new_n):0;
+    if (!target) return {0,VmError::no_memory};
+    decltype(m.regions) staged;
+    if (!m.stage_pages(staged,target+*old_n,delta,perm,id)) return {0,VmError::no_memory};
+    m.vm_changed();
+    if (!inplace) {
+        for (Address page=0;page<*old_n;page+=page_size) {
+            auto node=m.regions.extract(base+page);
+            node.key()=target+page;
+            staged.insert(std::move(node));
+        }
+    }
+    m.regions.merge(staged);
+    m.anonymous_size+=delta;
+    return {target,VmError::none};
+}
+
+std::size_t GuestMachine::anonymous_bytes() const noexcept {return impl_->anonymous_size;}
+
 bool GuestMachine::read(Address address, void* bytes, std::size_t size) const {
     return impl_->read_bytes(address, bytes, size);
 }
@@ -465,6 +615,10 @@ bool GuestMachine::write(Address address, const void* bytes, std::size_t size) {
 bool GuestMachine::can_write(Address address, std::size_t size) const {
     return impl_->allowed(address, size, Access::write);
 }
+bool GuestMachine::can_execute(Address address,std::size_t size) const {
+    return address%4==0 && impl_->allowed(address,size,Access::execute);
+}
+
 
 bool GuestMachine::configure_thread(Address stack_top, Address tls) {
     if (impl_->running || stack_top < 16 || stack_top % 16 ||
@@ -503,6 +657,16 @@ bool GuestMachine::retry_import_after_yield() {
     m.retry=true;
     return true;
 }
+bool GuestMachine::park_import(std::optional<WaitClock::time_point> deadline) {
+    auto& m=*impl_;
+    if (!m.running || !m.dispatching || m.retry || m.scheduled) return false;
+    if (!m.parked.emplace(m.active_id,deadline).second) return false;
+    m.retry=true;
+    return true;
+}
+void GuestMachine::wake_thread(Address id) {
+    impl_->parked.erase(id);
+}
 bool GuestMachine::thread_pending(Address id) const noexcept {
     const auto it=impl_->workers.find(id);
     return it!=impl_->workers.end() && !it->second.result;
@@ -513,6 +677,7 @@ std::optional<GuestMachine::Address> GuestMachine::thread_result(Address id) con
 }
 bool GuestMachine::release_thread(Address id) {
     if (id==impl_->active_id || !thread_result(id)) return false;
+    impl_->parked.erase(id);
     return impl_->workers.erase(id)!=0;
 }
 
@@ -528,7 +693,12 @@ bool GuestMachine::bind_import(Address address, Import fn) {
 
 std::optional<GuestMachine::Address> GuestMachine::install_guest_detour(Address target, Address replacement) {
     auto& m=*impl_;
+    // Detour continuation tokens outlive individual hooks. Only immutable
+    // runner/ELF mappings may be endpoints; a recycled VM address must not
+    // inherit a token referring to its previous contents.
+    const auto dynamic=[](Address address){return address>=vm_begin && address<vm_end;};
     if ((m.running && !m.dispatching) || target%4 || replacement%4 || target==replacement ||
+        dynamic(target) || dynamic(replacement) ||
         m.original_entries.size()>=max_guest_detours ||
         !m.allowed(target,4,Access::execute) || !m.allowed(replacement,4,Access::execute))
         return {};
@@ -707,25 +877,47 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
         m.slice_left=(m.active_id!=1 || m.next_worker()!=m.workers.end()) ? Impl::quantum : UINT64_MAX;
     };
     const auto switch_thread=[&]() {
-        if (m.active_id!=1 && !main_return) {
-            m.save(m.workers.at(m.active_id));
-            m.restore(1,main);
-            reset_slice();
-            return true;
+        if (m.active_id!=1 && main_return) return false; // maintain the frame's worker quantum limit
+        for (;;) {
+            m.expire_waits();
+            if (m.active_id!=1 && !m.parked.count(1)) {
+                m.save(m.workers.at(m.active_id));
+                m.restore(1,main);
+                reset_slice();
+                return true;
+            }
+            const auto next=m.next_worker();
+            if (next!=m.workers.end()) {
+                if (next->first!=m.active_id) {
+                    if (m.active_id==1) m.save(main);
+                    else m.save(m.workers.at(m.active_id));
+                    m.last_worker=next->first;
+                    m.restore(next->first,next->second);
+                }
+                reset_slice();
+                return true;
+            }
+            const bool resumable=m.active_id==1 ? !main_return :
+                !m.workers.at(m.active_id).result;
+            if (!m.parked.count(m.active_id) && resumable) return false;
+            if (main_return) return false;
+            std::optional<WaitClock::time_point> earliest;
+            for (const auto& entry:m.parked)
+                if (entry.second && (!earliest || *entry.second<*earliest)) earliest=entry.second;
+            if (!earliest) return false; // no runnable guest and no external guest event source
+            std::this_thread::sleep_until(*earliest);
+            m.expire_waits();
+            if (m.active_id==1 && !m.parked.count(1)) {
+                reset_slice();
+                return true;
+            }
         }
-        if (m.active_id!=1) return false; // one worker quantum after foreground return
-        const auto next=m.next_worker();
-        if (next==m.workers.end()) return false;
-        m.save(main);
-        m.last_worker=next->first;
-        m.restore(next->first,next->second);
-        reset_slice();
-        return true;
     };
     const auto finish=[&](CallResult result) {
         if (m.active_id!=1) {
             m.restore(1,main);
         }
+        m.parked.erase(1);
         m.retry=false; m.slice_left=UINT64_MAX;
         return result;
     };
@@ -769,8 +961,7 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
                 }
                 worker.result=*worker.exit_value;
                 if (main_return) return finish({CallStatus::returned,*main_return,return_address});
-                m.restore(1,main);
-                reset_slice();
+                if (!switch_thread()) return finish({CallStatus::thread_deadlock,0,return_address});
             }
             continue;
         }

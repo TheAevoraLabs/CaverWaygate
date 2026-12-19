@@ -99,9 +99,13 @@ pub(crate) fn launch(switch: &str, mut args: impl Iterator<Item = OsString>) -> 
     if args.next().is_some() { return Err(USAGE.into()); }
     let profile = validated_profile(package, assets)?;
     let (_keep_open, control) = std::sync::mpsc::channel();
-    launch_registered(&profile, &state, None, &InstanceMods::default(), |event| {
+    let experimental = matches!(switch, "--swordfare-experimental" | "--swordfare-experimental-smoke");
+    if experimental && !profile.package.extension().is_some_and(|e| e == "so") {
+        return Err("Experimental guest mode requires a local ARM64 .so".into());
+    }
+    launch_profile(&profile, &state, None, &InstanceMods::default(), |event| {
         if let LaunchStatus::Message(text) = event { println!("{text}"); }
-    }, control, switch == "--swordfare-smoke")?;
+    }, control, matches!(switch, "--swordfare-smoke" | "--swordfare-experimental-smoke"), experimental)?;
     Ok(())
 }
 
@@ -311,8 +315,15 @@ impl InstanceMods {
 }
 
 pub(crate) fn launch_registered(
-    profile: &Profile, state: &Path, shared_saves: Option<&Path>, mods: &InstanceMods, mut status: impl FnMut(LaunchStatus),
+    profile: &Profile, state: &Path, shared_saves: Option<&Path>, mods: &InstanceMods, status: impl FnMut(LaunchStatus),
     control: std::sync::mpsc::Receiver<SessionCommand>, smoke: bool,
+) -> Result<LaunchOutcome> {
+    launch_profile(profile, state, shared_saves, mods, status, control, smoke, false)
+}
+
+fn launch_profile(
+    profile: &Profile, state: &Path, shared_saves: Option<&Path>, mods: &InstanceMods, mut status: impl FnMut(LaunchStatus),
+    control: std::sync::mpsc::Receiver<SessionCommand>, smoke: bool, experimental: bool,
 ) -> Result<LaunchOutcome> {
     if !cfg!(target_os = "linux") {
         return Err("Swordfare’s native runner is currently qualified on Linux only".into());
@@ -328,14 +339,15 @@ pub(crate) fn launch_registered(
     let directory = here.parent().ok_or("No Waygate executable directory")?;
     let preflight = sidecar(directory, "swordfare-preflight")?;
     let runner = sidecar(directory, "swordfare-runner")?;
+    let marker_name = if experimental { ".swordfare-experimental-v1" } else { ".swordfare-profile-v1" };
     if state.exists() {
-        let marker = state.join(".swordfare-profile-v1");
+        let marker = state.join(marker_name);
         if state.is_symlink() || !state.is_dir() || marker.is_symlink() || !marker.is_file() {
-            return Err("Existing state directory is not a dedicated Swordfare profile".into());
+            return Err("Existing state directory is not a dedicated profile for this Swordfare mode".into());
         }
     } else {
         fs::create_dir(&state)?;
-        fs::write(state.join(".swordfare-profile-v1"), b"Swordfare profile v1\n")?;
+        fs::write(state.join(marker_name), b"Swordfare profile v1\n")?;
     }
     for name in ["files", "cache"] {
         let path = state.join(name);
@@ -359,7 +371,9 @@ pub(crate) fn launch_registered(
     let display_file = StopFile(stop_file.0.with_extension("display"));
     let display_pending = StopFile(stop_file.0.with_extension("display-next"));
     let _display_claimed = StopFile(stop_file.0.with_extension("display-active"));
-    let mode = if smoke && shared_saves.is_some() { "--menu-smoke" }
+    let mode = if experimental {
+        if smoke { "--experimental-smoke" } else { "--experimental-play" }
+    } else if smoke && shared_saves.is_some() { "--menu-smoke" }
         else if smoke { "--abi-smoke" } else { "--play" };
     let mut command = Command::new(runner);
     command.arg(mode).arg(assets).arg(state)
@@ -370,6 +384,10 @@ pub(crate) fn launch_registered(
         .env_remove("SWORDF_SHARED_RESOURCES")
         .env_remove("SWORDF_SHARED_DOCUMENTS")
         .env_remove("SWORDF_RCSP_EVENTS").env_remove("SWORDF_DISPLAY_CONTROL");
+    if experimental {
+        command.env_remove("SWORDF_DEV_PLUGIN_DIR").env_remove("SWORDF_DEV_PLUGIN_PLAN")
+            .env_remove("SWORDF_DEV_GLOBAL_ASSETS").env_remove("SWORDF_DEV_SELECTED_ASSETS");
+    }
     let instance_plans = mods.prepare(state, &preflight)?;
     if let Some(plans) = &instance_plans {
         command.arg("--instance-mods").arg(&plans.0);
@@ -423,7 +441,7 @@ pub(crate) fn launch_registered(
         log = Some(output);
     }
     let mut loader = Command::new(preflight)
-        .arg("--write-runner-plan")
+        .arg(if experimental { "--write-experimental-plan" } else { "--write-runner-plan" })
         .arg(&package)
         .stdout(Stdio::piped())
         .spawn()?;
@@ -433,7 +451,9 @@ pub(crate) fn launch_registered(
         Ok(game) => game,
         Err(err) => { let _ = loader.kill(); let _ = loader.wait(); return Err(err.into()); }
     };
-    status(LaunchStatus::Message("Starting Legacy · original ARM64".into()));
+    status(LaunchStatus::Message(if experimental {
+        "Starting experimental Legacy guest · non-stock ARM64"
+    } else { "Starting Legacy · original ARM64" }.into()));
     let (notify, notices) = std::sync::mpsc::channel();
     let reader = game.stdout.take().zip(log).map(|(pipe, mut log)| {
         std::thread::spawn(move || {

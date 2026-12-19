@@ -29,6 +29,29 @@ Legacy does not turn UI mouse clicks into attacks. No shared rebinding
 configuration, ReCaver 3D movement/console, mod-specific buttons, or full
 desktop modal navigation is claimed. Slots 5 and 6 remain reserved.
 
+## Touch HUD
+
+Legacy starts in desktop mode. During live gameplay, only the six touch
+button sprites are hidden. A gameplay pointer/touch press switches back
+to the game's own visibility. A mapped desktop action switches back to
+desktop mode after all pointers are released. Menu clicks, focus, text entry,
+modal screens, and cinematics do not force a visibility change.
+
+This uses the narrow stock setter identified by Gesty, not its engine
+detours or its broader overlay setter. The runner resolves the current
+overlay from the active stock scene view, checks its controller delegate
+and all six button types, and calls the setter around the draw only. The
+original button state is restored after drawing when the same overlay
+is still live. Incomplete or already-customized HUD state is left alone.
+Health, mana, the skill picker, and context prompts stay stock. No Gesty
+dependency, guest code patch, save change, or C ABI behavior change.
+
+Build 49 references: `GameSceneView::InitWithSceneController` (0x429b30),
+`GameViewController::BackgroundLoad` (0x42d998),
+`GameOverlayView::SetControlButtonsInvisible` (0x48cf58), and
+`GUIButton::DrawRect` (0x51e240). The setter affects the six button
+draw flags; it does not replace the game's hit testing.
+
 ## Guest evidence
 
 Only the verified ARM64 build 49 layout is enabled. Entry addresses and

@@ -1,4 +1,5 @@
 #include "stock_controls.h"
+#include <sys/random.h>
 #include "text_entry.h"
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../abi/backend.hpp"
@@ -35,6 +36,7 @@
 #include <unistd.h>
 #include <iostream>
 #include <map>
+#include <list>
 #include <random>
 #include <sstream>
 #include <set>
@@ -63,6 +65,12 @@ constexpr Word jni_gates = GuestMachine::import_begin + 0x4000;
 constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
 constexpr Word io_base = 0x29001000;
+constexpr Word environment_base = 0x29002000;
+// Guest configuration only. These values never come from the launcher or
+// host process environment; TMPDIR resolves through the private guest VFS.
+constexpr std::array<std::pair<std::string_view,std::string_view>,2> guest_environment{{
+    {"LANG","C.UTF-8"}, {"TMPDIR","/data/user/0/com.touchfoo.swordigo/cache"}
+}};
 constexpr Word thread_area=0x56000000;
 constexpr Word thread_stride=0x200000;
 constexpr Word thread_stack_limit=0x100000, thread_tls_offset=0x1ff000;
@@ -72,8 +80,12 @@ constexpr std::string_view plugin_platform_functions[]{
     "__android_log_print","__register_atfork","__cxa_atexit","__cxa_finalize",
     "clock_gettime","dlopen","dlsym","dlclose","dladdr","__system_property_get","android_get_device_api_level",
     "__stack_chk_fail","__assert2","abort","android_set_abort_message",
-    "getpid","getauxval","time","syscall","dl_iterate_phdr",
+    "getpid","getauxval","getenv","time","syscall","dl_iterate_phdr",
     "pthread_mutex_init","pthread_mutex_destroy","pthread_mutex_lock","pthread_mutex_unlock",
+    "pthread_mutexattr_init","pthread_mutexattr_destroy","pthread_mutexattr_settype","pthread_mutexattr_gettype",
+    "pthread_cond_init","pthread_cond_destroy","pthread_cond_wait","pthread_cond_timedwait",
+    "pthread_cond_signal","pthread_cond_broadcast","pthread_condattr_init","pthread_condattr_destroy",
+    "pthread_condattr_getclock","pthread_condattr_setclock",
     "pthread_key_create","pthread_key_delete","pthread_setspecific","pthread_getspecific","pthread_once",
     "pthread_create","pthread_join","pthread_detach","pthread_self",
     "eglGetProcAddress"
@@ -84,6 +96,34 @@ constexpr Word file_slots = io_base + 32;
 constexpr std::size_t file_stride = 152;
 
 struct Cleanup { Word fn, arg, dso; };
+
+// Android exposes these as pointer objects, not as character arrays. Keep
+// both the slot and the bytes in guest memory. Media decoding is intentionally
+// unavailable in this desktop harness (no claim of successful decode).
+constexpr Word media_keys_base=0x29900000;
+constexpr std::array<std::pair<std::string_view,std::string_view>,6> media_keys{{
+    {"AMEDIAFORMAT_KEY_COLOR_FORMAT","color-format"}, {"AMEDIAFORMAT_KEY_FRAME_RATE","frame-rate"},
+    {"AMEDIAFORMAT_KEY_HEIGHT","height"}, {"AMEDIAFORMAT_KEY_MIME","mime"},
+    {"AMEDIAFORMAT_KEY_STRIDE","stride"}, {"AMEDIAFORMAT_KEY_WIDTH","width"}
+}};
+
+std::optional<Word> unavailable_media_result(std::string_view name) {
+    constexpr Word unsupported=static_cast<Word>(-10002); // AMEDIA_ERROR_UNSUPPORTED
+    if (name=="AMediaExtractor_setDataSourceFd" || name=="AMediaExtractor_selectTrack" ||
+        name=="AMediaExtractor_seekTo" || name=="AMediaCodec_configure" ||
+        name=="AMediaCodec_start" || name=="AMediaCodec_stop" || name=="AMediaCodec_flush" ||
+        name=="AMediaCodec_queueInputBuffer" || name=="AMediaCodec_releaseOutputBuffer" ||
+        name=="AMediaCodec_delete" || name=="AMediaFormat_delete" || name=="AMediaExtractor_delete")
+        return unsupported;
+    if (name=="AMediaExtractor_readSampleData" || name=="AMediaExtractor_getSampleTime") return Word(-1);
+    if (name=="AMediaCodec_dequeueInputBuffer" || name=="AMediaCodec_dequeueOutputBuffer") return unsupported;
+    if (name=="AMediaExtractor_new" || name=="AMediaCodec_createDecoderByType" ||
+        name=="AMediaExtractor_getTrackCount" || name=="AMediaExtractor_getTrackFormat" ||
+        name=="AMediaCodec_getOutputFormat" || name=="AMediaCodec_getInputBuffer" ||
+        name=="AMediaCodec_getOutputBuffer" || name=="AMediaExtractor_advance" ||
+        name=="AMediaFormat_getString" || name=="AMediaFormat_getInt32") return Word(0);
+    return std::nullopt;
+}
 
 bool store_word(GuestMachine& guest, Word address, Word value) {
     std::array<unsigned char, 8> bytes{};
@@ -111,7 +151,13 @@ public:
               libc(guest, heap_base, heap_size) {}
 
     bool initialize_memory() {
-        if (!guest.map_region(heap_base, heap_size, {true, true, false}) ||
+        std::array<std::uint8_t,4096> env{};
+        for (std::size_t i=0;i<guest_environment.size();++i) {
+            if (guest_environment[i].second.size()>=256) return false;
+            std::memcpy(env.data()+i*256,guest_environment[i].second.data(),guest_environment[i].second.size());
+        }
+        if (!guest.map_region(environment_base,env.size(),{true,false,false},env.data(),env.size()) ||
+            !guest.map_region(heap_base, heap_size, {true, true, false}) ||
             !guest.map_region(stack_base, stack_size, {true, true, false}) ||
             !guest.map_region(tls_base, 4096, {true, true, false}) ||
             !guest.map_region(io_base, 4096, {true, true, false}) ||
@@ -249,6 +295,10 @@ public:
             if (!resolve(Import{0,0,1026,2,false,name})) return false;
         if (!android->register_device_profile()) return false;
         native_class = android->register_class("com/touchfoo/swordigo/Native");
+        // The SDL host has no Android Activity. Represent that as a real
+        // nullable JNI field, not a fake launcher/activity object.
+        if (!android->register_null_static_object(native_class,"mainActivity","Ljava/lang/Object;"))
+            return false;
         stock_controls.set_jni(jni_base,native_class);
         using TextOutcome=swordfare::android::Result;
         if (!android->register_method(native_class,"startTextInput","(Ljava/lang/String;)V",true,
@@ -459,6 +509,7 @@ public:
     bool view_and_frame(Word base, bool interactive, std::size_t frames) {
         constexpr Word env = jni_base;
         if (!begin_view(base)) return false;
+        stock_controls.enable_touch_hud_policy();
         if (std::getenv("SWORDF_RCSP_EVENTS"))
             std::cout << "RCSP/1 ready" << std::endl;
         if (interactive && !input_and_draw_loop(base)) return false;
@@ -586,6 +637,10 @@ public:
                 report_timings(samples,0,samples.size(),"all");
                 report_timings(samples,low,samples.size(),"after_frame_300");
             }
+            std::cout<<"stock_death_ads_skipped="<<stock_controls.death_skipped_ads()
+                     <<" stock_death_auto_continues="<<stock_controls.death_auto_continues()<<'\n';
+            if (!touches.empty() || !keys_replay.empty())
+                std::cout<<"desktop_touch_hud_hidden_frames="<<stock_controls.hud_hidden_frames()<<'\n';
             if (!touches.empty())
                 std::cout<<"stock_touch_events="<<next<<" max_concurrent_touches="<<max_touches<<'\n';
             if (!keys_replay.empty()) {
@@ -608,6 +663,15 @@ public:
             if (!clear_desktop_inputs()) return false;
             std::cout << "stock_frames_returned=" << frames << '\n';
         }
+        if (!capture_frame()) return false;
+        std::string error;
+        if (!context->Swap(error)) { std::cerr << "display swap: " << error << '\n'; return false; }
+        if (!call("Native.handleApplicationQuit", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleApplicationQuit"), {env,native_class}))
+            return false;
+        return true;
+    }
+
+    bool capture_frame() {
         // Read the host framebuffer before swap: reaching draw() alone
         // does not establish that the guest produced anything visible.
         using ReadPixels = void (*)(int,int,int,int,unsigned,unsigned,void*);
@@ -637,10 +701,6 @@ public:
                 return false;
             }
         }
-        std::string error;
-        if (!context->Swap(error)) { std::cerr << "display swap: " << error << '\n'; return false; }
-        if (!call("Native.handleApplicationQuit", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleApplicationQuit"), {env,native_class}))
-            return false;
         return true;
     }
 
@@ -650,9 +710,29 @@ public:
             if (entry.name == "stdout") return io_base + 8;
             if (entry.name == "stderr") return io_base + 16;
             if (entry.name == "__sF") return file_slots;
+            for (std::size_t i=0;i<media_keys.size();++i) {
+                if (entry.name!=media_keys[i].first) continue;
+                if (!media_keys_ready) {
+                    std::array<std::uint8_t,4096> page{};
+                    for (std::size_t j=0;j<media_keys.size();++j) {
+                        const Word offset=64+32*j;
+                        const Word address=media_keys_base+offset;
+                        for (unsigned b=0;b<8;++b) page[j*8+b]=address>>(8*b);
+                        std::memcpy(page.data()+offset,media_keys[j].second.data(),media_keys[j].second.size());
+                    }
+                    if (!guest.map_region(media_keys_base,page.size(),{true,false,false},page.data(),page.size()))
+                        return std::nullopt;
+                    media_keys_ready=true;
+                }
+                return media_keys_base+i*8;
+            }
             return std::nullopt;
         }
-        if (entry.type != 2) return std::nullopt; // STT_FUNC
+        // Some NDK links leave this weak callable as STT_NOTYPE in both the
+        // GOT and PLT. Accept only this named ABI entry, not arbitrary NOTYPE.
+        const bool tls_registration=entry.type==0 && entry.name=="__cxa_thread_atexit_impl" &&
+            (entry.kind==1025 || entry.kind==1026);
+        if (entry.type != 2 && !tls_registration) return std::nullopt; // STT_FUNC
         const auto it = bound.find(entry.name);
         if (it != bound.end()) return it->second;
         const Word gate = GuestMachine::import_begin + 4 * bound.size();
@@ -682,7 +762,118 @@ public:
         });
     }
 
+    bool memory_call(std::string_view name,GuestMachine& m,unsigned first=0) {
+        using E=GuestMachine::VmError;
+        const auto arg=[&](unsigned i) {return m.read_register(first+i);};
+        const auto error=[&](std::uint32_t value) {
+            return m.write(m.errno_address(heap_base),&value,sizeof value) &&
+                m.write_register(0,Word(-1));
+        };
+        const auto reply=[&](GuestMachine::VmResult result) {
+            switch (result.error) {
+            case E::none:return m.write_register(0,result.address);
+            case E::invalid:return error(EINVAL);
+            case E::no_memory:return error(ENOMEM);
+            case E::busy:return error(EBUSY);
+            case E::exists:return error(EEXIST);
+            case E::protection:return error(EACCES);
+            }
+            return false;
+        };
+        const auto permissions=[](Word prot) {
+            // Linux/Bionic PROT_READ, PROT_WRITE, PROT_EXEC (not host flags).
+            return swordfare::cpu::Permissions{bool(prot&1),bool(prot&2),bool(prot&4)};
+        };
+        if (name=="mmap" || name=="mmap64") {
+            constexpr Word private_anon=0x22, no_replace=0x100000;
+            const Word prot=arg(2),flags=arg(3);
+            if (prot&~Word{7} || !arg(1) || arg(5)%GuestMachine::vm_page_size) return error(EINVAL);
+            if ((flags&~no_replace)!=private_anon) return error(ENOTSUP);
+            return reply(m.map_anonymous(arg(0),arg(1),permissions(prot),bool(flags&no_replace)));
+        }
+        if (name=="munmap") return reply({0,m.unmap_anonymous(arg(0),arg(1))});
+        if (name=="mprotect") {
+            if (arg(2)&~Word{7}) return error(EINVAL);
+            return reply({0,m.protect_anonymous(arg(0),arg(1),permissions(arg(2)))});
+        }
+        if (name=="mremap") {
+            if (arg(3)&~Word{1}) return error(ENOTSUP); // Only MREMAP_MAYMOVE.
+            return reply(m.remap_anonymous(arg(0),arg(1),arg(2),bool(arg(3))));
+        }
+        return false;
+    }
+
     bool dispatch(const std::string& name, GuestMachine& m) {
+        if (name=="strerror_r") {
+            // Bionic imports the POSIX int-returning symbol, never glibc's
+            // pointer-returning GNU overload. Copy into guest storage.
+            const auto code=static_cast<int>(m.read_register(0));
+            const Word dest=m.read_register(1),capacity=m.read_register(2);
+            if (!capacity) return m.write_register(0,ERANGE);
+            const auto message=std::error_code(code,std::generic_category()).message();
+            const auto count=std::min<Word>(capacity-1,message.size());
+            if (!m.can_write(dest,count+1)) return m.write_register(0,EFAULT);
+            const char nul=0;
+            return (!count || m.write(dest,message.data(),count)) &&
+                m.write(dest+count,&nul,1) && m.write_register(0,count<message.size()?ERANGE:0);
+        }
+        if (name=="socket") {
+            // This guest backend is offline. Do not create host sockets
+            // or let guest debug services bind host loopback ports.
+            constexpr std::uint32_t denied=EAFNOSUPPORT;
+            return m.write(m.errno_address(heap_base),&denied,sizeof denied) &&
+                m.write_register(0,Word(-1));
+        }
+        if (name=="sigemptyset" || name=="sigfillset" ||
+            name=="sigaltstack" || name=="sigaction" || name=="raise") {
+            const auto error=[&](std::uint32_t value) {
+                return m.write(m.errno_address(heap_base),&value,sizeof value) &&
+                    m.write_register(0,Word(-1));
+            };
+            if (name=="sigemptyset" || name=="sigfillset") {
+                // Bionic AArch64 sigset_t holds all 64 signal bits.
+                const auto dest=m.read_register(0);
+                if (!m.can_write(dest,8)) return error(EFAULT);
+                return store_word(m,dest,name=="sigfillset"?UINT64_MAX:0) && m.write_register(0,0);
+            }
+            // Optional guest crash capture may continue without a signal
+            // handler. Never register guest addresses with host sigaction,
+            // replace the host's stack, or report a fake installation.
+            if (!signals_unavailable_reported) {
+                std::cerr<<"Android guest signals are unavailable; Swordfare retains crash reporting\n";
+                signals_unavailable_reported=true;
+            }
+            return error(ENOSYS);
+        }
+        if (name=="getenv") {
+            std::string key;
+            if (!get_string(m,m.read_register(0),key,4096)) {
+                failure="invalid guest getenv name";
+                return false;
+            }
+            for (std::size_t i=0;i<guest_environment.size();++i)
+                if (key==guest_environment[i].first) return m.write_register(0,environment_base+i*256);
+            return m.write_register(0,0); // Unset inside this guest, regardless of the host.
+        }
+        if (name=="mmap" || name=="mmap64" || name=="munmap" || name=="mprotect" || name=="mremap")
+            return memory_call(name,m);
+        if (const auto unavailable=unavailable_media_result(name)) {
+            if (!media_unavailable_reported) {
+                std::cerr<<"MediaNDK decoding is unavailable in the desktop guest\n";
+                media_unavailable_reported=true;
+            }
+            return m.write_register(0,*unavailable);
+        }
+        if (name=="__cxa_thread_atexit_impl") {
+            const Word fn=m.read_register(0), id=m.current_thread();
+            if (!id || !m.can_execute(fn,4)) return m.write_register(0,Word(-1));
+            auto& list=thread_atexit_[id];
+            if (list.size()>=4096) return m.write_register(0,Word(-1));
+            // Guest DSOs stay mapped until process exit; callbacks always
+            // execute on the guest thread that owns the thread-local object.
+            list.push_back({fn,m.read_register(1),m.read_register(2)});
+            return m.write_register(0,0);
+        }
         if (name=="dlopen") {
             std::string lib;
             if (!get_string(m,m.read_register(0),lib,256)) return m.write_register(0,0);
@@ -766,6 +957,23 @@ public:
         if (auto service=pthreads.dispatch(name)) return (*service)(m);
         if (name=="pthread_create" || name=="pthread_join" || name=="pthread_detach" || name=="pthread_self")
             return thread_call(name,m);
+        if (name=="pthread_mutexattr_init" || name=="pthread_mutexattr_destroy" ||
+            name=="pthread_mutexattr_settype" || name=="pthread_mutexattr_gettype") {
+            const Word attr=m.read_register(0),arg=m.read_register(1);
+            const auto result=[&](int value){return m.write_register(0,value);};
+            std::uint32_t type=0;
+            if (!attr || attr%4 || !m.can_write(attr,4)) return result(EINVAL);
+            if (name=="pthread_mutexattr_init") return m.write(attr,&type,4) && result(0);
+            if (!m.read(attr,&type,4) || type>2) return result(EINVAL);
+            if (name=="pthread_mutexattr_gettype")
+                return m.can_write(arg,4) ? m.write(arg,&type,4) && result(0) : result(EINVAL);
+            if (name=="pthread_mutexattr_destroy") type=UINT32_MAX;
+            else {
+                if (arg>2) return result(EINVAL);
+                type=static_cast<std::uint32_t>(arg);
+            }
+            return m.write(attr,&type,4) && result(0);
+        }
         if (name == "pthread_mutex_init" || name == "pthread_mutex_lock" ||
             name == "pthread_mutex_unlock" || name == "pthread_mutex_destroy") {
             return mutex(name, m);
@@ -809,17 +1017,11 @@ public:
             else it->second.values[m.current_thread()]=m.read_register(1);
             return m.write_register(0,0);
         }
-        if (name == "pthread_cond_broadcast") {
-            // Bionic LP64 returns immediately if the waiter count is zero.
-            // A blocking wait is not admitted by this single-thread probe.
-            const auto address = m.read_register(0);
-            std::array<std::uint32_t,2> condition{};
-            if (!address || address % 4 || !m.read(address,condition.data(),sizeof condition))
-                return m.write_register(0,EINVAL);
-            if (condition[0] == 0xdeadc04d) return m.write_register(0,EINVAL);
-            if (condition[1] != 0) { failure = "condition has unsupported guest waiters"; return false; }
-            return m.write_register(0,0);
-        }
+        if (name=="pthread_cond_init" || name=="pthread_cond_destroy" || name=="pthread_cond_wait" ||
+            name=="pthread_cond_timedwait" || name=="pthread_cond_signal" || name=="pthread_cond_broadcast" ||
+            name=="pthread_condattr_init" || name=="pthread_condattr_destroy" ||
+            name=="pthread_condattr_setclock" || name=="pthread_condattr_getclock")
+            return condition(name,m);
         if (name == "pthread_once") {
             const Word control = m.read_register(0);
             const Word fn = m.read_register(1);
@@ -870,6 +1072,9 @@ public:
             std::cerr << "guest errno " << code << '\n';
             return true;
         }
+        if (name=="srand") {
+            return ::srandom_r(static_cast<unsigned>(m.read_register(0)),&rng)==0;
+        }
         if (name == "rand") {
             std::int32_t value = 0;
             return ::random_r(&rng,&value) == 0 && m.write_register(0,static_cast<Word>(value));
@@ -882,6 +1087,27 @@ public:
                 // have distinct virtual IDs and never create host threads.
                 const Word id=m.current_thread();
                 return m.write_register(0,id==1 ? static_cast<Word>(::getpid()) : id);
+            }
+            if (nr==222) return memory_call("mmap",m,1);
+            if (nr==215) return memory_call("munmap",m,1);
+            if (nr==226) return memory_call("mprotect",m,1);
+            if (nr==216) return memory_call("mremap",m,1);
+            if (nr==278) { // Android AArch64 __NR_getrandom, not a general syscall passthrough.
+                const Word dest=m.read_register(1), requested=m.read_register(2), flags=m.read_register(3);
+                const auto fail=[&](std::uint32_t code) {
+                    return m.write(m.errno_address(heap_base),&code,sizeof code) &&
+                        m.write_register(0,Word(-1));
+                };
+                if (flags & ~Word{GRND_NONBLOCK|GRND_RANDOM}) return fail(EINVAL);
+                std::array<std::uint8_t,4096> buffer{};
+                const auto size=std::min<Word>(requested,buffer.size());
+                if (size && !m.can_write(dest,size)) return fail(EFAULT);
+                // Linux permits short reads. Return the actual count so the
+                // guest can retry, and never substitute deterministic data.
+                const auto count=::getrandom(buffer.data(),size,static_cast<unsigned>(flags));
+                if (count<0) return fail(errno);
+                return (!count || m.write(dest,buffer.data(),static_cast<std::size_t>(count))) &&
+                    m.write_register(0,count);
             }
             failure = "unsupported Android syscall " + std::to_string(nr);
             return false;
@@ -897,7 +1123,7 @@ public:
             return m.write_register(0, static_cast<Word>(
                 static_cast<long double>(ticks) * 1'000'000 / CLOCKS_PER_SEC));
         }
-        if (name == "localtime") {
+        if (name=="localtime" || name=="localtime_r") {
             static_assert(sizeof(std::time_t) == 8, "Linux runner requires 64-bit time_t");
             struct GuestTm {
                 std::int32_t second, minute, hour, day, month, year, weekday, yearday, daylight;
@@ -913,8 +1139,13 @@ public:
                 const auto code = static_cast<std::uint32_t>(errno);
                 return m.write(m.errno_address(heap_base), &code, sizeof code) && m.write_register(0, 0);
             }
-            constexpr Word result = io_base + 1024;
-            constexpr Word zone = result + sizeof(GuestTm);
+            constexpr Word local_result=io_base+1024;
+            constexpr Word zone=local_result+sizeof(GuestTm);
+            const Word result=name=="localtime_r"?m.read_register(1):local_result;
+            if (!m.can_write(result,sizeof(GuestTm))) {
+                const std::uint32_t fault=EFAULT;
+                return m.write(m.errno_address(heap_base),&fault,sizeof fault) && m.write_register(0,0);
+            }
             GuestTm converted{tm.tm_sec, tm.tm_min, tm.tm_hour, tm.tm_mday, tm.tm_mon,
                 tm.tm_year, tm.tm_wday, tm.tm_yday, tm.tm_isdst, 0, tm.tm_gmtoff,
                 tm.tm_zone ? zone : 0};
@@ -965,6 +1196,7 @@ public:
     }
 
     bool prepare_guest_threads() {
+        if (threads_ready) return true;
         for (std::size_t i=0;i<thread_slots;++i) {
             const Word slot=thread_area+i*thread_stride;
             // The page below each stack is unmapped. TLS is a separate mapping.
@@ -979,6 +1211,7 @@ public:
         const Word id=threads[slot].id;
         if (id && guest.release_thread(id)) {
             for (auto& key:keys) key.second.values.erase(id);
+            thread_atexit_.erase(id);
             threads[slot]={};
         }
     }
@@ -1007,7 +1240,7 @@ public:
                     return result(0);
                 }
                 thread.joiner=m.current_thread();
-                return m.retry_import_after_yield();
+                return m.park_import();
             }
             return result(ESRCH);
         }
@@ -1035,7 +1268,7 @@ public:
             if (!m.start_thread(id,fn,arg,top,tls,tls+errno_offset,
                     [this,i](GuestMachine& cpu) {return run_worker_destructor(i,cpu);}))
                 return result(EINVAL);
-            threads[i]={id,0,attr->detached,{},{},0};
+            threads[i]={id,0,attr->detached,{},{},0,0};
             return store_word(m,first,id) && result(0);
         }
         return result(EAGAIN);
@@ -1043,9 +1276,18 @@ public:
 
     bool run_worker_destructor(std::size_t slot,GuestMachine& m) {
         auto& thread=threads[slot];
+        if (auto it=thread_atexit_.find(thread.id);it!=thread_atexit_.end() && !it->second.empty()) {
+            if (++thread.tls_cleanup_count>4096) return false;
+            const auto entry=it->second.back();
+            it->second.pop_back();
+            return m.schedule_callback(entry.fn,{entry.arg},[](GuestMachine&){return true;});
+        }
         for (;;) {
             if (thread.cleanup_next==thread.cleanup_keys.size()) {
-                if (thread.cleanup_pass==4) return true;
+                if (thread.cleanup_pass==4) {
+                    if (thread.joiner) m.wake_thread(thread.joiner);
+                    return true;
+                }
                 ++thread.cleanup_pass;
                 thread.cleanup_next=0;
                 thread.cleanup_keys.clear();
@@ -1054,7 +1296,10 @@ public:
                     if (state.destructor && value!=state.values.end() && value->second)
                         thread.cleanup_keys.push_back(key);
                 }
-                if (thread.cleanup_keys.empty()) return true;
+                if (thread.cleanup_keys.empty()) {
+                    if (thread.joiner) m.wake_thread(thread.joiner);
+                    return true;
+                }
             }
             const auto it=keys.find(thread.cleanup_keys[thread.cleanup_next++]);
             if (it==keys.end() || !it->second.destructor) continue;
@@ -1066,8 +1311,135 @@ public:
         }
     }
 
-    bool mutex(const std::string& name, GuestMachine& m) {
-        const Word address = m.read_register(0);
+    bool wait_mutex(Word address,GuestMachine& m) {
+        mutex_waiters[address].insert(m.current_thread());
+        return m.park_import();
+    }
+    void notify_mutex(Word address,GuestMachine& m) {
+        const auto it=mutex_waiters.find(address);
+        if (it==mutex_waiters.end()) return;
+        for (const auto id:it->second) m.wake_thread(id);
+        mutex_waiters.erase(it);
+    }
+
+    bool condition(std::string_view name,GuestMachine& m) {
+        using Clock=GuestMachine::WaitClock;
+        const Word cond=m.read_register(0),arg=m.read_register(1),tid=m.current_thread();
+        const auto result=[&](int value){return m.write_register(0,value);};
+        if (name.compare(0,16,"pthread_condattr")==0) {
+            Word flags=0;
+            if (!cond || cond%8 || !m.can_write(cond,8)) return result(EINVAL);
+            if (name=="pthread_condattr_init") return store_word(m,cond,0) && result(0);
+            if (!m.read(cond,&flags,sizeof flags) || flags>3) return result(EINVAL);
+            if (name=="pthread_condattr_destroy") return store_word(m,cond,0xdeada11d) && result(0);
+            if (name=="pthread_condattr_setclock") {
+                if (arg>1) return result(EINVAL);
+                return store_word(m,cond,(flags&1)|(arg<<1)) && result(0);
+            }
+            const std::uint32_t clock=(flags>>1)&1;
+            return m.can_write(arg,4) ? m.write(arg,&clock,4) && result(0) : result(EINVAL);
+        }
+
+        // Bionic LP64 pthread_cond_t: 32-bit sequence/flags, 32-bit
+        // waiter count and 40 reserved bytes. Track waiters in the guest
+        // scheduler, not via a native futex or pthread object.
+        std::array<std::uint32_t,2> image{};
+        if (!cond || cond%4 || !m.can_write(cond,48) || !m.read(cond,image.data(),sizeof image))
+            return result(EINVAL);
+        const auto queued=[&] {
+            return std::count_if(condition_waiters.begin(),condition_waiters.end(),
+                                 [&](const auto& w){return w.condition==cond;});
+        };
+        const auto publish=[&] {
+            image[1]=static_cast<std::uint32_t>(queued());
+            return m.write(cond,image.data(),sizeof image);
+        };
+        if (name=="pthread_cond_init") {
+            if (queued()) return result(EBUSY);
+            Word attr=0;
+            if (arg && (arg%8 || !m.read(arg,&attr,8) || attr>3)) return result(EINVAL);
+            if (attr&1) return result(ENOTSUP); // no process-shared guest address spaces
+            image[0]=static_cast<std::uint32_t>(attr&2);
+            return publish() && result(0);
+        }
+        if (image[0]==0xdeadc04d) return result(EINVAL);
+        if (image[0]&1) return result(ENOTSUP);
+        if (name=="pthread_cond_destroy") {
+            if (queued()) return result(EBUSY);
+            image[0]=0xdeadc04d;
+            return publish() && result(0);
+        }
+        if (name=="pthread_cond_signal" || name=="pthread_cond_broadcast") {
+            bool signalled=false;
+            const auto now=Clock::now();
+            for (auto& waiter:condition_waiters) {
+                if (waiter.condition!=cond || waiter.outcome) continue;
+                if (waiter.deadline && *waiter.deadline<=now) {
+                    waiter.outcome=ETIMEDOUT;
+                    m.wake_thread(waiter.thread);
+                } else if (!signalled || name=="pthread_cond_broadcast") {
+                    waiter.outcome=0;
+                    m.wake_thread(waiter.thread);
+                    signalled=true;
+                }
+            }
+            if (signalled) image[0]+=4; // preserve the low flag bits
+            return publish() && result(0);
+        }
+
+        auto waiter=std::find_if(condition_waiters.begin(),condition_waiters.end(),
+                                 [&](const auto& w){return w.thread==tid;});
+        const auto owner=locks.find(arg);
+        if (waiter!=condition_waiters.end()) {
+            if (waiter->condition!=cond || waiter->mutex!=arg) return result(EINVAL);
+            if (!waiter->outcome) {
+                if (!waiter->deadline || *waiter->deadline>Clock::now())
+                    return m.park_import(waiter->deadline);
+                waiter->outcome=ETIMEDOUT;
+            }
+            if (owner!=locks.end()) return wait_mutex(arg,m);
+            const int outcome=*waiter->outcome;
+            // The caller must own its original mutex again before either a
+            // normal wake or timeout is published to the guest.
+            if (!mutex("pthread_mutex_lock",m,arg) || m.read_register(0)) return false;
+            condition_waiters.erase(waiter);
+            return publish() && result(outcome);
+        }
+        if (owner==locks.end() || owner->second.owner!=tid) return result(EPERM);
+        if (owner->second.depth!=1) return result(EINVAL);
+
+        std::optional<Clock::time_point> deadline;
+        if (name=="pthread_cond_timedwait") {
+            std::array<std::int64_t,2> abs{};
+            const Word ptr=m.read_register(2);
+            if (!ptr || !m.read(ptr,abs.data(),sizeof abs) || abs[1]<0 || abs[1]>=1'000'000'000)
+                return result(EINVAL);
+            const auto now=Clock::now();
+            timespec guest_now{};
+            if (::clock_gettime((image[0]&2)?CLOCK_MONOTONIC:CLOCK_REALTIME,&guest_now)!=0)
+                return result(errno);
+            if (abs[0]<guest_now.tv_sec || (abs[0]==guest_now.tv_sec && abs[1]<=guest_now.tv_nsec)) {
+                deadline=now;
+            } else {
+                // Convert the two guest ABI clocks explicitly; do not assume
+                // steady_clock shares the host CLOCK_MONOTONIC epoch.
+                using Seconds=std::chrono::duration<long double>;
+                const Seconds delay((static_cast<long double>(abs[0])-guest_now.tv_sec) +
+                                    (abs[1]-guest_now.tv_nsec)/1'000'000'000.L);
+                deadline=delay>=Clock::time_point::max()-now?Clock::time_point::max():
+                    now+std::chrono::ceil<Clock::duration>(delay);
+            }
+        }
+        condition_waiters.push_back({tid,cond,arg,deadline,{}});
+        // Cooperative dispatch is atomic: publish the waiter and release
+        // the mutex before another guest thread is allowed to signal.
+        if (!publish() || !mutex("pthread_mutex_unlock",m,arg) || m.read_register(0))
+            return false;
+        return m.write_register(0,cond) && m.park_import(deadline);
+    }
+
+    bool mutex(std::string_view name, GuestMachine& m,Word explicit_address=0) {
+        const Word address = explicit_address?explicit_address:m.read_register(0);
         std::uint16_t state;
         if (address % 4 || !m.read(address, &state, sizeof state))
             return m.write_register(0, EINVAL);
@@ -1089,7 +1461,7 @@ public:
         const auto depth = it == locks.end() ? 0u : it->second.depth;
         const Word owner=it == locks.end()?0:it->second.owner;
         if (name == "pthread_mutex_lock") {
-            if (owner && owner!=m.current_thread()) return m.retry_import_after_yield();
+            if (owner && owner!=m.current_thread()) return wait_mutex(address,m);
             if (depth && type == 0) { failure = "mutex would block single guest thread"; return false; }
             if (depth && type == 0x8000) return m.write_register(0, EDEADLK);
             if (depth >= 2048) return m.write_register(0, EAGAIN);
@@ -1101,8 +1473,10 @@ public:
             const auto unlocked = static_cast<std::uint16_t>(
                 type | (depth > 1 ? 1 | ((depth - 2) << 2) : 0));
             if (!m.write(address, &unlocked, sizeof unlocked)) return false;
-            if (depth == 1) locks.erase(address);
-            else --it->second.depth;
+            if (depth == 1) {
+                locks.erase(address);
+                notify_mutex(address,m);
+            } else --it->second.depth;
         } else {
             if (depth) return m.write_register(0, EBUSY);
             const std::uint16_t destroyed = 0xffff;
@@ -1124,7 +1498,7 @@ public:
     Word jni_entry(Word base,std::string_view name) const {
         const auto it=stock_jni.find(name);
         if (base!=jni_stock_base || it==stock_jni.end())
-            throw std::runtime_error("Missing verified stock JNI export: "+std::string(name));
+            throw std::runtime_error("Missing guest JNI export: "+std::string(name));
         return it->second;
     }
 
@@ -1136,8 +1510,14 @@ public:
             if (!context->SetCanvas(100,100,error)) return false;
         }
         if (!context->RenderSize(width,height)) return false;
+        // Experimental engines can rasterize fonts and build caches on the
+        // first resize. Keep a finite startup budget; leave stock and later
+        // interactive resizes on the existing limit.
+        const Word budget=experimental_guest ? (first_viewport?1'600'000'000:400'000'000) : 40'000'000;
+        first_viewport=false;
         return call("Native.setApplicationViewSize", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setApplicationViewSize"),
-                    {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),tablet_hud?1ull:0ull,0,0});
+                    {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),tablet_hud?1ull:0ull,0,0},
+                    {},budget);
     }
 
     using Clock=std::chrono::steady_clock;
@@ -1204,8 +1584,10 @@ public:
             }
         }
         if (!game_update_callbacks(SWORDF_SRE_AFTER_UPDATE_V1,bits)) return false;
-        if (!call("Native.drawApplication", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_drawApplication"), {jni_base,native_class}))
-            return false;
+        if (!stock_controls.draw_with_touch_hud(control_invoke(),[&] {
+            return call("Native.drawApplication",0,
+                jni_entry(base,"Java_com_touchfoo_swordigo_Native_drawApplication"),{jni_base,native_class});
+        })) return false;
         if (profile) {
             profile->update=elapsed_ms(start,after_update);
             profile->draw=elapsed_ms(after_update,Clock::now());
@@ -1224,10 +1606,24 @@ public:
             std::memcpy(&result, &value, sizeof value);
             return result;
         };
+        if (!stock_controls.pointer(phase,id,control_invoke())) return false;
         const double time = static_cast<double>(SDL_GetTicksNS()) / 1e9;
+        Word taps=0;
+        if (id && id<=tap_candidates.size()) {
+            auto& tap=tap_candidates[id-1];
+            // Stock Android GameView keeps tapCount on release, unless the
+            // pointer moved more than 70 px or stayed down over two seconds.
+            if (phase==1) tap={x,y,time,true};
+            if (tap.eligible &&
+                (std::hypot(x-tap.x,y-tap.y)>70.f || time-tap.start>2.0))
+                tap.eligible=false;
+            if (phase!=3 && tap.eligible) taps=1;
+            if (phase==2 || phase==3) tap={};
+        }
         return call("Native.handleTouchEvent", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleTouchEvent"),
-                    {jni_base,native_class,phase,id,phase==1 ? 1u:0u},
-                    {bits(time),bits(x),bits(y),bits(previous_x),bits(previous_y)});
+                    {jni_base,native_class,phase,id,taps},
+                    {bits(time),bits(x),bits(y),bits(previous_x),bits(previous_y)},
+                    experimental_guest ? 400'000'000 : 40'000'000);
     }
 
     bool notify_text(Word base,const std::string& value) {
@@ -1630,6 +2026,8 @@ public:
     GuestMachine guest;
     swordfare::desktop::StockControls stock_controls{guest};
     swordfare::desktop::DesktopBindings desktop_bindings;
+    struct TapCandidate {float x=0,y=0;double start=0;bool eligible=false;};
+    std::array<TapCandidate,64> tap_candidates{};
     swordfare::platform::GuestDladdr guest_dladdr{guest};
     swordfare::sre::Lifecycle sre_hooks;
     swordfare::sre::GameplayHooks gameplay_hooks{guest};
@@ -1646,7 +2044,7 @@ public:
         bool detached=false;
         std::vector<std::uint32_t> cleanup_keys;
         std::size_t cleanup_next=0;
-        unsigned cleanup_pass=0;
+        unsigned cleanup_pass=0,tls_cleanup_count=0;
     };
     std::array<Worker,thread_slots> threads{};
     Word next_thread=2,thread_guard=0;
@@ -1656,9 +2054,18 @@ public:
     std::map<std::string_view,Word,std::less<>> stock_jni;
     Word jni_stock_base=0;
     std::vector<Cleanup> atexit_;
+    std::map<Word,std::vector<Cleanup>> thread_atexit_;
+    bool media_keys_ready=false,media_unavailable_reported=false;
     std::vector<std::array<Word,4>> fork_callbacks_;
     struct MutexOwner { Word owner;unsigned depth; };
     std::map<Word,MutexOwner> locks;
+    std::map<Word,std::set<Word>> mutex_waiters;
+    struct ConditionWaiter {
+        Word thread,condition,mutex;
+        std::optional<GuestMachine::WaitClock::time_point> deadline;
+        std::optional<int> outcome;
+    };
+    std::list<ConditionWaiter> condition_waiters;
     alignas(std::int32_t) std::array<char,128> rng_state{};
     ::random_data rng{};
     std::unique_ptr<swordfare::android::Runtime> android;
@@ -1672,12 +2079,13 @@ public:
     Word music_object = 0, native_class = 0, image_base = 0;
     bool offline_snapshot_reported = false, offline_achievement_reported = false;
     bool offline_interstitial_reported = false;
+    bool signals_unavailable_reported = false;
     unsigned entered_age = 0;
     bool privacy_consent = false, explicit_consent = false;
     std::filesystem::path preference_file;
     std::string failure, guest_abort_message;
     std::string display_resolution = "auto";
-    bool tablet_hud = true;
+    bool tablet_hud = true,experimental_guest=false,first_viewport=true;
     swordfare::runner::TextEntry text_entry;
     Word text_opened=0,text_changed=0,text_finished=0;
 };
@@ -1687,9 +2095,10 @@ using swordfare::loader::Plan;
 bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
                             const std::filesystem::path& assets = {},
                             const std::filesystem::path& state = {}, bool visible = false) {
-    if (!runtime.initialize_memory()) throw std::runtime_error("could not map runner memory");
+    runtime.experimental_guest=image.experimental;
+    if (!runtime.initialize_memory() || (with_jni && !runtime.prepare_guest_threads())) throw std::runtime_error("could not map runner memory");
     if (with_jni && (!runtime.retain_stock_jni(image) || !runtime.prepare_android(assets,state,visible)))
-        throw std::runtime_error("could not build Android JNI tables from verified stock exports");
+        throw std::runtime_error("could not build Android JNI tables from guest ELF exports");
     const auto missing = swordfare::loader::relocate_imports(image,[&](const Import& import) {
         return runtime.resolve(import);
     });
@@ -1706,12 +2115,12 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
     if (!runtime.guest_dladdr.add_mapped_module(image, "libswordigo.so"))
         throw std::runtime_error("could not catalog loaded stock guest image");
     runtime.image_base=image.base;
-    if (with_jni && !runtime.stock_controls.configure(image))
+    if (with_jni && !image.experimental && !runtime.stock_controls.configure(image))
         std::cerr<<"Legacy: desktop gameplay bindings unavailable for this stock image; touch still works\n";
     std::size_t i = 0;
     for (const auto pc : image.initializers)
         if (!runtime.call("initializer",i++,pc)) return false;
-    std::cout << "stock_dynamic_initializers=" << i << '\n';
+    std::cout << (image.experimental ? "experimental_dynamic_initializers=" : "stock_dynamic_initializers=") << i << '\n';
     return true;
 }
 
@@ -1807,6 +2216,16 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
 }
 
 bool run_registered_cleanup(Probe& runtime) {
+    // Bionic finalizes main-thread TLS before process-wide atexit handlers.
+    // Pop first so destructors that register more TLS cleanup work in LIFO order.
+    auto& main_tls=runtime.thread_atexit_[1];
+    for (std::size_t i=0;!main_tls.empty();++i) {
+        if (i==4096) return false;
+        const auto entry=main_tls.back();
+        main_tls.pop_back();
+        if (!runtime.call("main TLS destructor",i,entry.fn,{entry.arg})) return false;
+    }
+    runtime.thread_atexit_.erase(1);
     for (unsigned iteration=0;iteration<4;++iteration) {
         std::vector<std::uint32_t> pending;
         for (const auto& [id,key] : runtime.keys)
@@ -1844,7 +2263,7 @@ public:
         if (!prepare_and_initialize(image_,runtime_,true,config_.assets_directory,config_.state_directory) ||
             !runtime_.try_android_start(image_.base)) {
             faulted_ = true;
-            return {1,"Stock engine setup did not finish"};
+            return {1,"Guest engine setup did not finish"};
         }
         initialized_ = true;
         if (!runtime_.begin_view(image_.base)) {
@@ -1859,6 +2278,8 @@ public:
             return {3,"Stock update/draw call failed"};
         }
         ++metrics_.engine_ticks;
+        if (image_.experimental && metrics_.engine_ticks==120 && std::getenv("SWORDF_SMOKE_FRAME") &&
+            !runtime_.capture_frame()) return {4,"Guest frame capture failed"};
         std::string error;
         if (!runtime_.context->Swap(error)) return {4,error};
         ++metrics_.presented_frames;
@@ -1888,7 +2309,7 @@ public:
     swordfare::abi::Outcome stop() override {
         if (faulted_ || !initialized_) return {}; // The process owns and releases host resources.
         if (!runtime_.call("Native.handleApplicationQuit",0,runtime_.jni_entry(image_.base,"Java_com_touchfoo_swordigo_Native_handleApplicationQuit"),{jni_base,runtime_.native_class}) ||
-            !run_registered_cleanup(runtime_)) return {7,"Stock shutdown did not finish"};
+            !run_registered_cleanup(runtime_)) return {7,"Guest shutdown did not finish"};
         initialized_=false;
         return {};
     }
@@ -1904,6 +2325,7 @@ private:
 
 int run_abi_smoke(Plan image, const char* assets, const char* state) {
     using namespace swordfare::abi;
+    const bool experimental=image.experimental;
     auto prepared=std::make_shared<std::optional<Plan>>(std::move(image));
     Runtime runtime([prepared](Config config,Outcome& error)->std::unique_ptr<Backend> {
         if (!*prepared) { error={8,"Prepared image already consumed"}; return {}; }
@@ -1917,7 +2339,7 @@ int run_abi_smoke(Plan image, const char* assets, const char* state) {
     };
     // The subprocess receives a fingerprinted plan on stdin; no game ELF path
     // needs to be opened afresh on the native side.
-    SwordfareConfigV1 config{sizeof(config),0,text("prepared-stock-build49"),text(assets),
+    SwordfareConfigV1 config{sizeof(config),0,text(experimental ? "experimental-android-guest" : "prepared-stock-build49"),text(assets),
         text(state),SWORDFARE_CAP_STEP|SWORDFARE_CAP_TOUCH|SWORDFARE_CAP_VIDEO};
     SwordfareErrorV1 error{};
     error.struct_size=sizeof error;
@@ -1934,8 +2356,8 @@ int run_abi_smoke(Plan image, const char* assets, const char* state) {
     status.struct_size=sizeof status;
     if (ok) ok=check(api->get_status(session,&status,&error));
     if (ok) {
-        std::cout << "stock_abi_ticks=" << status.engine_ticks
-                  << " stock_abi_presented_frames=" << status.presented_frames << '\n';
+        std::cout << (experimental ? "experimental_abi_ticks=" : "stock_abi_ticks=") << status.engine_ticks
+                  << (experimental ? " experimental_abi_presented_frames=" : " stock_abi_presented_frames=") << status.presented_frames << '\n';
         ok=check(api->stop(session,&error));
     }
     const bool destroyed=check(api->destroy(session,&error));
@@ -1947,10 +2369,12 @@ int run_abi_smoke(Plan image, const char* assets, const char* state) {
 int main(int argc, char** argv) {
     try {
         const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
+        const bool experimental=argc==4 &&
+            (mode=="--experimental-play" || mode=="--experimental-smoke");
         const bool stock_session=mode=="--play" || mode=="--menu-smoke";
         const bool instance=argc>=6 && stock_session && std::string_view(argv[4])=="--instance-mods";
-        const bool abi = argc == 4 && mode == "--abi-smoke";
-        const bool play = (argc == 4 || instance) && mode == "--play";
+        const bool abi = argc == 4 && (mode == "--abi-smoke" || mode=="--experimental-smoke");
+        const bool play = (argc == 4 || instance) && (mode == "--play" || mode=="--experimental-play");
         const bool smoke = (argc == 4 || instance) && mode == "--menu-smoke";
         const bool draw = play || smoke || (argc == 4 && mode == "--first-frame");
         if (argc != 1 && !instance && (argc != 4 || (mode != "--through-jni" && !draw && !abi)))
@@ -1984,6 +2408,14 @@ int main(int argc, char** argv) {
             }
         }
         auto image = swordfare::loader::read_plan(std::cin);
+        if (image.experimental!=experimental)
+            throw std::runtime_error("Experimental guest plans require the isolated experimental runner mode");
+        if (experimental && (std::getenv("SWORDF_SHARED_DOCUMENTS") || std::getenv("SWORDF_SHARED_RESOURCES") ||
+            std::getenv("SWORDF_RCSP_EVENTS") || std::getenv("SWORDF_DEV_PLUGIN_DIR") ||
+            std::getenv("SWORDF_DEV_PLUGIN_PLAN") || std::getenv("SWORDF_DEV_GLOBAL_ASSETS") ||
+            std::getenv("SWORDF_DEV_SELECTED_ASSETS") ||
+            !std::filesystem::is_regular_file(std::filesystem::path(argv[3])/".swordfare-experimental-v1")))
+            throw std::runtime_error("Experimental guests require a dedicated profile without shared assets overlays, mods or saves");
         const bool rcsp = std::getenv("SWORDF_RCSP_EVENTS") != nullptr;
         if (rcsp) {
             std::cout << "RCSP/1 hello\n"

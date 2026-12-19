@@ -44,7 +44,7 @@ constexpr Word stderr_cookie = stdout_cookie + 152;
 constexpr size_t transfer_limit = 1024 * 1024;
 constexpr size_t stream_transfer_limit = 16 * transfer_limit;
 constexpr std::string_view stdio_names[] = {
-    "fopen", "fopen64", "freopen", "fclose", "fflush", "fread", "fwrite", "fgets",
+    "fopen", "fopen64", "freopen", "fclose", "fileno", "fflush", "fread", "fwrite", "fgets",
     "feof", "ferror", "clearerr", "fseek", "fseeko", "fseeko64", "ftell",
     "ftello", "ftello64", "rewind", "fputs", "fputc", "putc", "getc", "fgetc", "ungetc",
 };
@@ -406,6 +406,7 @@ struct GuestFiles::State {
             const int status = close_stream(i);
             return status ? fail(status) : result(0);
         }
+        if (name == "fileno") return result(i->second.fd); // only tracked guest streams reach here
         if (name == "fflush") return std::fflush(stream) == EOF ? fail(errno) : result(0);
         if (name == "feof") return result(std::feof(stream));
         if (name == "ferror") return result(std::ferror(stream));
@@ -583,6 +584,21 @@ struct GuestFiles::State {
         if (name == "gzdopen" || name == "gzclose" || name == "gzread" || name == "gzwrite")
             return gzip_call(name, a, b, c);
         if (is_stdio(name)) return stdio_call(name, a, b, c, g.read_register(3));
+        if (name=="fsync" || name=="fdatasync") {
+            const auto entry=descriptors.find(static_cast<int>(a));
+            if (entry==descriptors.end()) return fail(EBADF);
+            int host=entry->second.get();
+            if (host<0) {
+                const auto stream=std::find_if(streams.begin(),streams.end(),[&](const auto& item) {
+                    return item.second.fd==entry->first;
+                });
+                if (stream==streams.end()) return fail(EBADF);
+                host=::fileno(stream->second.stream);
+            }
+            if (host<0) return fail(EBADF);
+            const int status=name=="fsync"? ::fsync(host) : ::fdatasync(host);
+            return status<0?fail(errno):result(0);
+        }
         if (name == "read" || name == "write" || name == "close" || name == "lseek" ||
             name == "lseek64" || name == "fstat" || name == "fstat64") {
             const auto fd = descriptors.find(static_cast<int>(a));
@@ -705,7 +721,7 @@ GuestFiles::GuestFiles(Guest& guest, Word errno_cell, std::filesystem::path stat
 
 std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
     constexpr std::string_view names[] = {"stat", "stat64", "access", "chmod", "mkdir", "rename", "remove", "open", "open64", "__open_2",
-                                          "close", "read", "write", "lseek", "lseek64", "fstat", "fstat64",
+                                          "close", "read", "write", "lseek", "lseek64", "fstat", "fstat64", "fsync", "fdatasync",
                                           "gzdopen", "gzclose", "gzread", "gzwrite",
                                           "opendir", "readdir", "readdir64", "closedir"};
     if (std::find(std::begin(names), std::end(names), name) == std::end(names) && !is_stdio(name))

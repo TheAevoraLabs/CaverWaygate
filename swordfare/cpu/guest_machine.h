@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -65,9 +66,22 @@ public:
     // W+X mappings are rejected; use a separate staging buffer for relocations.
     bool map_region(Address base, std::size_t size, Permissions,
                     const std::uint8_t* bytes = nullptr, std::size_t byte_count = 0);
+    // Page-granular, anonymous private virtual memory. Dynamic pages never
+    // use the static RW fast table. All changes are on a paused executor.
+    enum class VmError { none, invalid, no_memory, busy, exists, protection };
+    struct VmResult { Address address=0; VmError error=VmError::none; };
+    static constexpr std::size_t vm_page_size=4096;
+    static constexpr std::size_t vm_budget=128ull<<20;
+    static constexpr Address vm_begin=0x60000000,vm_end=0xa0000000;
+    VmResult map_anonymous(Address hint,Address size,Permissions,bool no_replace=false);
+    VmError unmap_anonymous(Address base,Address size);
+    VmError protect_anonymous(Address base,Address size,Permissions);
+    VmResult remap_anonymous(Address base,Address old_size,Address new_size,bool may_move);
+    std::size_t anonymous_bytes() const noexcept;
     bool read(Address, void*, std::size_t) const;
     bool write(Address, const void*, std::size_t);
     bool can_write(Address, std::size_t) const;
+    bool can_execute(Address, std::size_t) const;
     bool configure_thread(Address stack_top, Address tls = 0);
     bool bind_import(Address, Import);
     // Cooperative guest threads share the guest address space, never host
@@ -77,6 +91,11 @@ public:
     Address current_thread() const noexcept;
     Address errno_address(Address fallback) const noexcept;
     bool retry_import_after_yield();
+    using WaitClock=std::chrono::steady_clock;
+    // Park the current import until explicit wake or a host-monotonic
+    // deadline. The same guest import is resumed with its original registers.
+    bool park_import(std::optional<WaitClock::time_point> deadline={});
+    void wake_thread(Address id);
     bool thread_pending(Address id) const noexcept;
     std::optional<Address> thread_result(Address id) const noexcept;
     bool release_thread(Address id);

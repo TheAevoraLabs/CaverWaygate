@@ -49,6 +49,7 @@ public:
     Word register_class(std::string binary_name);
     Word register_object(Word class_handle);
     bool register_device_profile();
+    bool register_null_static_object(Word class_handle,std::string name,std::string descriptor);
     using Method = std::function<Result(Word receiver, const std::vector<Word>& arguments)>;
     bool register_method(Word class_handle, std::string name, std::string descriptor,
                          bool is_static, Method call);
