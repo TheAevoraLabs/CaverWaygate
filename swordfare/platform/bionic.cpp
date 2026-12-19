@@ -22,6 +22,17 @@ constexpr std::uint32_t kInvalid = 22; // Linux/Android UAPI EINVAL.
 bool valid_range(Word start, Word n) { return n == 0 || n - 1 <= kMax - start; }
 bool power_of_two(Word value) { return value != 0 && !(value & (value - 1)); }
 
+// Use Android-style small allocation classes for naturally aligned guest
+// objects. Reserving only the requested byte count leaves a different
+// physical object stride from Bionic's jemalloc-style 64-bit heap. Keep
+// the existing exact-size policy above this deliberately bounded range.
+constexpr Word small_allocation_capacity(Word bytes) {
+    if (bytes<=128) return (bytes+15)&~Word{15};
+    if (bytes<=256) return (bytes+31)&~Word{31};
+    if (bytes<=512) return (bytes+63)&~Word{63};
+    return bytes;
+}
+
 template <std::size_t N> bool write_le(Machine& m, Word address, Word value) {
     std::array<std::uint8_t, N> bytes{};
     for (std::size_t i = 0; i < N; ++i) bytes[i] = static_cast<std::uint8_t>(value >> (8 * i));
@@ -110,6 +121,7 @@ struct Bionic::State {
         if (!initialized() || !power_of_two(alignment)) return 0;
         bytes = std::max<Word>(1, bytes);
         if (alignment==natural_alignment) {
+            bytes=small_allocation_capacity(bytes);
             const auto fit=natural_fit.lower_bound({bytes,0});
             if (fit!=natural_fit.end()) return take_free(free_ranges.find(fit->second),bytes,alignment);
         } else {
@@ -174,7 +186,7 @@ struct Bionic::State {
             const Word size = calloc ? a * b : posix ? c : aligned ? b : a;
             const Word addr = allocate(size, alignment);
             if (!addr) return posix ? result(kNoMemory) : errno_result(kNoMemory);
-            if (calloc && !fill(m, addr, 0, size)) { release(addr); return false; }
+            if (calloc && !fill(m, addr, 0, blocks.at(addr))) { release(addr); return false; }
             if (!posix) return result(addr);
             if (!write_le<8>(m, a, addr)) { release(addr); return false; }
             return result(0);

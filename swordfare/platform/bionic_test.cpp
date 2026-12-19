@@ -78,8 +78,21 @@ int main() {
     assert(try_call("memset", arena - 16, 0, 4).status == cpu::CallStatus::import_failed);
     call("free", aligned);
     call("free", again);
-    // Narrow odd-sized holes leave misaligned padding; alternating live
-    // neighbors prevent coalescing until we deliberately release them.
+    // The reported usable capacity matches the live allocation extent.
+    // Exercise the full valid extent without altering a neighboring object.
+    const Word small=call("malloc",456);
+    const Word guard=call("malloc",32);
+    assert(call("malloc_usable_size",small)==512 && guard>=small+512);
+    assert(call("memset",guard,0x5a,32)==guard);
+    assert(call("memset",small,0x29,call("malloc_usable_size",small))==small);
+    assert(call("memchr",guard,0x29,32)==0);
+    call("free",small);
+    const Word recycled=call("calloc",1,456);
+    assert(recycled==small && call("malloc_usable_size",recycled)==512);
+    assert(call("memchr",recycled,0x29,512)==0);
+    call("free",recycled);
+    call("free",guard);
+    // Alternating live neighbors prevent coalescing until their release.
     std::vector<Word> narrow, anchors;
     for (unsigned i=0;i<64;++i) {
         narrow.push_back(call("malloc",3));
