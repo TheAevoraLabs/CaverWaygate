@@ -51,3 +51,8 @@ affecting existing ReCaver profiles. Select that card and press Play;
 the launcher passes a separate `profile-N/swordfare` state directory to
 the runner. Stop requests go to the child and ask it to use the stock
 shutdown path. The GUI route does not accept or start native mods yet.
+
+For a direct terminal launch that survives development-build cleanup, run
+`bash swordfare/runner/play-local.sh PACKAGE [PROFILE_NAME]` from the repo.
+The runner and staged original assets are temporary; only the dedicated
+developer save under the current user's XDG data directory persists.

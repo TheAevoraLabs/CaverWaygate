@@ -132,5 +132,11 @@ and a magic projectile through JNI touch input. Both runs completed 427
 frames and invoked original shutdown. Debug and Release Waygate also
 exercised the registered Swordfare profile's launch route, with an actual
 120-frame C ABI sidecar run in each profile and the default ReCaver
-selection unchanged. GTK/Wayland UI clicking was not part of that isolated
+selection unchanged. The native Waygate UI clicking was not part of that isolated
 registration test.
+
+A further fresh runner reloaded the saved house state, walked through the
+exit, and wrote `town_part1` with `spawn_from_town_herohouse`, completing
+the round trip. The out-of-process Stop marker was tested with an active
+offscreen `--play` session: it reached original quit, wrote options, and
+completed the registered destructors without a forced process kill.
