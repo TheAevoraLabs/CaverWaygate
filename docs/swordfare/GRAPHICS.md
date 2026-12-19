@@ -72,32 +72,35 @@ routing and real pixels, not guest graphics, production boot, or gameplay.
 
 ## Legacy presentation and Plains portal check
 
-Legacy remains a stock fixed-function renderer: the Android ARM64 binary
-submits its original OpenGL ES 1.1 draws to a native EGL context. ReCaver
-Light uses the same fixed-function style on desktop OpenGL compatibility,
-not the same renderer implementation or game build. GLES 2 is not a
-drop-in replacement for GLES 1.1 matrices, lighting and texture combiners.
-No SwordfareNeo shader, ReCaver GL3 code, or Vulkan post-processing is
-loaded on the Legacy path.
+The original Android ARM64 binary still submits its OpenGL ES 1.1
+fixed-function commands. On Linux desktop, Waygate now executes those
+commands on desktop OpenGL compatibility, matching the fixed-function
+lighting path used by ReCaver Light. Native GLES is the fallback when a
+compatibility context cannot be created. No shader, saturation filter,
+brightness multiplier, or change to shared assets is involved. The guest
+still sees its GLES API contract. On desktop GL the bridge decodes ETC1 to
+RGBA8 instead of forwarding the unsupported Android-specific compressed
+format enum; on GLES it preserves the native ETC1 path.
 
-The reported portal was reproduced in `plains_part3` with the original
-87-gem save copied into disposable state. At 960×540, stock rendering before
-and after the change was pixel-identical for the captured frame. Optional
-4× MSAA softened rasterized geometry edges without changing stock lighting;
-the Yoga driver actually returned four samples and the legacy frame rendered
-550 frames in all three runs. MSAA affects the default framebuffer, not
-arbitrary guest FBOs, and falls back to a single sample path if unavailable.
-Light was also captured in `plains_part3` on its compatibility backend;
-its camera position and HUD differed, so it was not a pixel-equivalence
-reference.
+**Matched scene:** the user’s Plains portal was reproduced from a disposable
+copy of the same save, at 960×540 on Mesa 26.2.6 / Intel ARL. ReCaver Light
+in fixed-function `es1` mode and the old Legacy GLES path submitted very
+similar directional light and material values. Forcing the same CPU ETC1
+decode while keeping the GLES host did not change the captured frame.
+Changing only the host API (with required ETC1 decoding on desktop GL)
+matched the darker response. An identical synthetic texture/normal/light
+test produced RGB 192 on GLES and RGB 64 on desktop GL, with both reporting
+no GL error. This isolates a host fixed-function response difference, not
+missing textures or an old shader. At the same Legacy grass pixel, the old
+GLES value was (99,255,0) and the corrected value was (47,130,0). Light's
+camera and desktop HUD still differ, so do not claim pixel parity across
+engines. Tablet framing uses the original Android JNI flag and is the
+default, not a camera rewrite.
 
-Waygate's Legacy settings save the window mode, size preset and optional
-MSAA per instance. Auto fits the logical window to the display; SDL
-uses actual drawable pixels for the guest viewport and pointer input.
-Fullscreen occupies the current monitor mode, rather than switching
-exclusive display mode. F11 toggles fullscreen. F4 requests a separate
-GPUI Fast settings window in the Waygate process. Its Apply sends a
-session-only display update to SDL; this is not an in-game compositor or
-a GPU context-sharing implementation. Confirmed on Fedora GNOME Wayland:
-3000×1876 fullscreen, 1280×720 drawable at the 640×360 windowed preset on
-the HiDPI display, and a return to fullscreen in the same running session.
+The tested compatibility and explicit GLES fallback runs each completed
+550 frames and shut down cleanly. `SWORDF_FFP_CONTEXT=gles` explicitly
+requests native GLES for comparison; `SWORDF_HUD_LAYOUT=phone` restores
+the original phone presentation for developer runs. Window presets,
+fullscreen and F4 remain separate from the fixed-function host choice.
+F4 opens the Waygate GPUI popup; F11 toggles fullscreen. The popup
+applies live display options and does not draw over the game.

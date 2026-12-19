@@ -1137,7 +1137,7 @@ impl Render for Home {
                     .child(section("Engine", "Choose the runtime for this instance."))
                     .child(self.engine_choices(choice, cx))
                     .child(row("Runtime", "Swordigo 1.4.13 · Android AArch64 · Dynarmic JIT"))
-                    .child(row("Graphics", "Original fixed-function OpenGL ES 1.1"))
+                    .child(row("Graphics", "Desktop OpenGL fixed-function · stock GLES commands"))
                     .child(row("Display mode", "F11 switches mode; F4 opens a Waygate settings window.")
                         .child(self.button("Windowed", LegacyPresentation(Presentation::Windowed),
                             presentation == Presentation::Windowed, cx))

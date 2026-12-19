@@ -1,4 +1,5 @@
 #include "GuestGles1.h"
+#include "Etc1.h"
 #include "Gles1Context.h"
 #include "../cpu/guest_machine.h"
 #include <GLES/gl.h>
@@ -159,7 +160,12 @@ struct GuestGles1::Impl {
 #define P(i) g.read_register(i)
 #define GL(name_,...) if(n==#name_) return call<decltype(&name_)>(name, __VA_ARGS__)
         GL(glActiveTexture,U(0)); GL(glBindTexture,U(0),U(1)); GL(glBlendFunc,U(0),U(1));
-        GL(glClear,U(0)); GL(glClearColor,F(0),F(1),F(2),F(3)); GL(glClearDepthf,F(0));
+        GL(glClear,U(0)); GL(glClearColor,F(0),F(1),F(2),F(3));
+        if (n=="glClearDepthf") {
+            if (ctx.DesktopCompatibility())
+                return call<void(GL_APIENTRY*)(double)>("glClearDepth",static_cast<double>(F(0)));
+            return call<decltype(&glClearDepthf)>(name,F(0));
+        }
         GL(glClearStencil,I(0)); GL(glColor4f,F(0),F(1),F(2),F(3));
         GL(glColor4ub,B(0),B(1),B(2),B(3)); GL(glColorMask,B(0),B(1),B(2),B(3));
         GL(glCullFace,U(0)); GL(glDepthFunc,U(0)); GL(glDepthMask,B(0));
@@ -355,6 +361,21 @@ struct GuestGles1::Impl {
             if(bytes>limit || (compressed && bytes && !src)) return false;
             std::vector<unsigned char> pixels(bytes);
             if(!read(g,src,pixels.data(),bytes)) return false;
+            // Core desktop OpenGL does not accept the Android ETC1
+            // OES format enum. Decode the exact source pixels, like Light,
+            // rather than dropping texture uploads or recoloring the image.
+            if (compressed && ctx.DesktopCompatibility() && U(2)==0x8d64) {
+                std::vector<unsigned char> rgba;
+                if (!DecodeEtc1Rgba(pixels.data(),pixels.size(),I(3),I(4),rgba)) return false;
+                const bool change=unpack!=1;
+                if (change && !call<decltype(&glPixelStorei)>("glPixelStorei",GL_UNPACK_ALIGNMENT,1))
+                    return false;
+                const bool uploaded=call<decltype(&glTexImage2D)>(
+                    "glTexImage2D",U(0),I(1),GL_RGBA,I(3),I(4),I(5),GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+                const bool restored=!change || call<decltype(&glPixelStorei)>(
+                    "glPixelStorei",GL_UNPACK_ALIGNMENT,static_cast<GLint>(unpack));
+                return uploaded && restored;
+            }
             if(compressed) return call<decltype(&glCompressedTexImage2D)>(name,U(0),I(1),U(2),
                I(3),I(4),I(5),I(6),src ? pixels.data() : nullptr);
             return call<decltype(&glTexImage2D)>(name,U(0),I(1),I(2),I(3),I(4),I(5),U(6),U(7),
@@ -380,7 +401,10 @@ bool GuestGles1::Initialize(GuestMachine& g) {
     for(auto name : {GL_VENDOR,GL_RENDERER,GL_VERSION,GL_EXTENSIONS}) {
         const auto* s=fn(name);
         if(!s) return false;
-        // Do not advertise extensions until their guest-facing calls are routed.
+        // The Android guest gets its GLES contract, not the desktop
+        // driver's feature level. Advertise no unmapped extensions.
+        if (name==GL_VERSION && impl_->ctx.DesktopCompatibility())
+            s=reinterpret_cast<const GLubyte*>("OpenGL ES-CM 1.1 Swordfare");
         const auto len=name==GL_EXTENSIONS ? 0 : std::strlen(reinterpret_cast<const char*>(s));
         if(len>=stringSpace-data.size()) return false;
         built.emplace(name,impl_->str+data.size());

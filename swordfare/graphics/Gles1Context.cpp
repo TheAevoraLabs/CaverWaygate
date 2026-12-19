@@ -1,6 +1,7 @@
 #include "Gles1Context.h"
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 
 namespace swordfare {
 namespace {
@@ -30,23 +31,30 @@ bool FitWindowSize(Gles1Context::DisplayMode mode, SDL_DisplayID display,
 
 std::unique_ptr<Gles1Context> Gles1Context::Create(int width, int height, bool visible,
                                                    std::string& error) {
-    return CreateImpl(width, height, visible, nullptr, error, 0);
+    return CreateImpl(width, height, visible, nullptr, error, 0, FixedFunctionApi::NativeGles);
 }
 
 std::unique_ptr<Gles1Context> Gles1Context::Create(DisplayMode mode, int width, int height,
-                                                   bool visible, std::string& error, unsigned samples) {
+                                                   bool visible, std::string& error, unsigned samples,
+                                                   FixedFunctionApi preferred) {
     if (samples != 0 && samples != 4) {
-        error = "Only 0 or 4 GLES surface samples may be requested";
+        error = "Expected zero or four requested samples";
         return {};
     }
-    auto result = CreateImpl(width, height, visible, &mode, error, samples);
-    if (!result && samples == 4)
-        return CreateImpl(width, height, visible, &mode, error, 0);
-    return result;
+    const auto attempt = [&](FixedFunctionApi api) {
+        auto context=CreateImpl(width, height, visible, &mode, error, samples, api);
+        if (!context && samples) context=CreateImpl(width, height, visible, &mode, error, 0, api);
+        return context;
+    };
+    auto context=attempt(preferred);
+    if (!context && preferred==FixedFunctionApi::DesktopCompatibility)
+        context=attempt(FixedFunctionApi::NativeGles);
+    return context;
 }
 
 std::unique_ptr<Gles1Context> Gles1Context::CreateImpl(int width, int height, bool visible,
-                                                       const DisplayMode* mode, std::string& error, unsigned samples) {
+                                                       const DisplayMode* mode, std::string& error,
+                                                       unsigned samples, FixedFunctionApi api) {
     error.clear();
     if (width <= 0 || height <= 0) {
         error = "Invalid GLES surface size";
@@ -67,9 +75,11 @@ std::unique_ptr<Gles1Context> Gles1Context::CreateImpl(int width, int height, bo
         !FitWindowSize(*mode, SDL_GetPrimaryDisplay(), width, height, error))
         return {};
 
-    // SDL's defaults may select a desktop GL profile instead of native GLES.
-    if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES) ||
-        !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 1) ||
+    const bool desktop=api==FixedFunctionApi::DesktopCompatibility;
+    result->desktop_compatibility_=desktop;
+    if (!SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, desktop ?
+            SDL_GL_CONTEXT_PROFILE_COMPATIBILITY : SDL_GL_CONTEXT_PROFILE_ES) ||
+        !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, desktop ? 2 : 1) ||
         !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1) ||
         !SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16) ||
         !SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8) ||
@@ -93,7 +103,7 @@ std::unique_ptr<Gles1Context> Gles1Context::CreateImpl(int width, int height, bo
         return {};
     }
 
-    if (!SDL_EGL_GetCurrentDisplay()) {
+    if (!desktop && !SDL_EGL_GetCurrentDisplay()) {
         error = "SDL did not create an EGL-backed context";
         return {};
     }
@@ -106,7 +116,24 @@ std::unique_ptr<Gles1Context> Gles1Context::CreateImpl(int width, int height, bo
         return {};
     }
     result->version_ = reinterpret_cast<const char*>(version);
-    if (result->version_.compare(0, 16, "OpenGL ES-CM 1.1") != 0) {
+    if (desktop) {
+        int major=0,minor=0;
+        if (std::sscanf(result->version_.c_str(),"%d.%d",&major,&minor)!=2 ||
+            !(major>2 || (major==2 && minor>=1)) || !result->GetProcAddress("glMatrixMode")) {
+            error = "Expected desktop OpenGL 2.1+ fixed-function compatibility, obtained "+result->version_;
+            return {};
+        }
+        if (major>3 || (major==3 && minor>=2)) {
+            using GetInt = void (*)(unsigned,int*);
+            auto get_int=reinterpret_cast<GetInt>(result->GetProcAddress("glGetIntegerv"));
+            int profile=0;
+            if (get_int) get_int(0x9126,&profile); // GL_CONTEXT_PROFILE_MASK
+            if ((profile & 2)==0) {
+                error="Driver did not supply a fixed-function compatibility profile";
+                return {};
+            }
+        }
+    } else if (result->version_.compare(0, 16, "OpenGL ES-CM 1.1") != 0) {
         error = "Expected native OpenGL ES-CM 1.1, obtained " + result->version_;
         return {};
     }

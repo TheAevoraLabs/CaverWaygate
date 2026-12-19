@@ -166,13 +166,28 @@ public:
             if (std::strcmp(value,"4")==0) samples=4;
             else if (std::strcmp(value,"0")!=0) throw std::runtime_error("Invalid Legacy edge sample request");
         }
-        context = swordfare::Gles1Context::Create(display_mode,width,height,visible,graphics_error,samples);
+        using FixedFunctionApi=swordfare::Gles1Context::FixedFunctionApi;
+        auto requested=(visible || shared_resources) ? FixedFunctionApi::DesktopCompatibility :
+                                                       FixedFunctionApi::NativeGles;
+        if (const auto api=std::getenv("SWORDF_FFP_CONTEXT")) {
+            if (std::strcmp(api,"gles")==0) requested=FixedFunctionApi::NativeGles;
+            else if (std::strcmp(api,"compat")==0) requested=FixedFunctionApi::DesktopCompatibility;
+            else throw std::runtime_error("Invalid Legacy fixed-function context preference");
+        }
+        if (const auto layout=std::getenv("SWORDF_HUD_LAYOUT")) {
+            if (std::strcmp(layout,"phone")==0) tablet_hud=false;
+            else if (std::strcmp(layout,"tablet")!=0) throw std::runtime_error("Invalid Legacy HUD layout");
+        }
+        context = swordfare::Gles1Context::Create(display_mode,width,height,visible,graphics_error,samples,requested);
         if (context) {
             int px=0,py=0;
             context->DrawableSize(px,py);
             std::cout<<"legacy_renderer="<<context->Version()<<" device="<<context->Renderer()
                      <<" drawable="<<px<<'x'<<py<<" fullscreen="<<context->IsFullscreen()
-                     <<" samples="<<context->Samples()<<std::endl;
+                     <<" samples="<<context->Samples()
+                     <<" layout="<<(tablet_hud ? "tablet" : "phone")<<std::endl;
+            if (requested==FixedFunctionApi::DesktopCompatibility && !context->DesktopCompatibility())
+                std::cerr<<"Legacy: desktop fixed-function context unavailable; using native GLES 1.1\n";
         }
         if (!context) throw std::runtime_error("SDL3/GLES context: " + graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
@@ -753,7 +768,7 @@ public:
         int width = 0, height = 0;
         if (!context->DrawableSize(width,height)) return false;
         return call("Native.setApplicationViewSize", 0, base + 0x508764,
-                    {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),0,0,0});
+                    {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),tablet_hud?1ull:0ull,0,0});
     }
 
     using Clock=std::chrono::steady_clock;
@@ -1063,6 +1078,7 @@ public:
     std::filesystem::path preference_file;
     std::string failure;
     std::string display_resolution = "auto";
+    bool tablet_hud = true;
 };
 
 using swordfare::loader::Plan;

@@ -11,11 +11,14 @@ public:
     static std::unique_ptr<Gles1Context> Create(int width, int height, bool visible,
                                                std::string& error);
     enum class DisplayMode { Auto, WindowedNative, WindowedPreset, Fullscreen };
+    enum class FixedFunctionApi { NativeGles, DesktopCompatibility };
     // Hints are logical dimensions. Fullscreen is desktop/borderless, not exclusive.
     static std::unique_ptr<Gles1Context> Create(DisplayMode mode, int width, int height,
-                                               bool visible, std::string& error, unsigned samples = 0);
+                                               bool visible, std::string& error, unsigned samples = 0,
+                                               FixedFunctionApi preferred = FixedFunctionApi::NativeGles);
     // Actual default-framebuffer GL_SAMPLES at creation, including fallback.
     int Samples() const { return samples_; }
+    bool DesktopCompatibility() const { return desktop_compatibility_; }
     bool SetFullscreen(bool enabled, std::string& error);
     bool IsFullscreen() const;
     bool SetDisplayMode(DisplayMode mode, int width, int height, std::string& error);
@@ -33,10 +36,11 @@ public:
 private:
     Gles1Context() = default;
     static std::unique_ptr<Gles1Context> CreateImpl(int width, int height, bool visible,
-                                                   const DisplayMode* mode, std::string& error, unsigned samples);
+                                                   const DisplayMode* mode, std::string& error, unsigned samples, FixedFunctionApi);
     SDL_Window* window_ = nullptr;
     SDL_GLContext context_ = nullptr;
     int samples_ = 0;
+    bool desktop_compatibility_ = false;
     bool initialized_ = false;
     mutable std::map<std::string, SDL_FunctionPointer, std::less<>> procs_;
     std::string version_, renderer_;

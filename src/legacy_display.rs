@@ -149,7 +149,7 @@ impl Render for LegacyDisplay {
                     .text_sm()
                     .text_color(white(0.68))
                     .child(format!("Current drawable: {}", self.drawable))
-                    .child("Original OpenGL ES 1.1 renderer. No ReCaver shaders or post-processing."),
+                    .child("Stock fixed-function graphics. No ReCaver shaders or post-processing."),
             )
             .child(
                 div()

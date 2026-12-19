@@ -175,7 +175,7 @@ impl Handshake {
             }
             LegacyEvent::Ready if self.accepted && !self.ready => {
                 self.ready = true;
-                return Ok(Some(LaunchStatus::Message("Legacy ready · Swordigo 1.4.13 · OpenGL ES".into())));
+                return Ok(Some(LaunchStatus::Message("Legacy ready · Swordigo 1.4.13 · fixed-function GL".into())));
             }
             LegacyEvent::Display(request) if self.ready && !self.closed => {
                 return Ok(Some(LaunchStatus::LegacyDisplay(request)));
