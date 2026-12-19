@@ -248,9 +248,10 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
     const bool stream = name == "fprintf" || name == "vfprintf";
     const bool list = name == "vsnprintf" || name == "vfprintf" ||
                       name == "__vsprintf_chk" || name == "__vsnprintf_chk";
-    if (!sized && !checked && !stream && name != "printf") return std::nullopt;
+    const bool android_log = name == "__android_log_print";
+    if (!sized && !checked && !stream && !android_log && name != "printf") return std::nullopt;
     return Guest::Import([owner=guest_, e=errno_cell_, sink=output_, sized, sized_checked,
-                          checked, stream, list](Guest& g) {
+                          checked, stream, list, android_log](Guest& g) {
         if (&g != owner) return false;
         auto fail = [&](int code) {
             const std::array<uint8_t, 4> bytes{{static_cast<uint8_t>(code), static_cast<uint8_t>(code >> 8), 0, 0}};
@@ -259,7 +260,7 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
         // Bionic ignores the fortify flag itself, but checks the compiler's
         // byte-size bound. A known overflow stops guest execution rather than
         // returning success or leaving behind a truncated string.
-        const unsigned fmt_lane = sized_checked ? 4 : checked ? 3 : sized ? 2 : stream ? 1 : 0;
+        const unsigned fmt_lane = sized_checked ? 4 : checked ? 3 : (sized || android_log) ? 2 : stream ? 1 : 0;
         if (sized_checked && g.read_register(1) > g.read_register(3)) return false;
         std::string format, rendered;
         if (const int error = text(g, g.read_register(fmt_lane), format_limit, true, format)) return fail(error);
@@ -278,6 +279,14 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
                 // Return the intended length even if the destination truncates.
                 if (!g.write(g.read_register(0), rendered.c_str(), rendered.size() + 1)) return fail(EFAULT);
             }
+        } else if (android_log) {
+            std::string tag;
+            if (const int error=text(g,g.read_register(1),128,true,tag)) return fail(error);
+            // Keep terminal control bytes from crossing the guest log bridge.
+            auto clean=[](char c){return static_cast<unsigned char>(c)<32 || c==127 ? ' ' : c;};
+            for (auto& c:tag) c=clean(c);
+            for (auto& c:rendered) c=clean(c);
+            if (!sink || !sink(0,"[Android/"+tag+"] "+rendered+"\n")) return fail(EBADF);
         } else {
             if (!sink || (stream && !g.read_register(0)) ||
                 !sink(stream ? g.read_register(0) : 0, rendered)) return fail(EBADF);

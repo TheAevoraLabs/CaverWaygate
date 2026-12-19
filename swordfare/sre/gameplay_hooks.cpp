@@ -24,6 +24,18 @@ constexpr Symbol targets[]{
     {"_ZN5Caver19GameSceneController12UpdateTargetEv",0x426dac,0xb0},
     {"_ZN5Caver19GameSceneController12BeginCastingERKN5boost10shared_ptrINS_5SkillEEE",0x4281fc,0xc90},
     {"_ZN5Caver19GameSceneController12CanCastSkillERKN5boost10shared_ptrINS_5SkillEEE",0x429034,0x2c},
+    {"_ZN5Caver10CaverShell10TouchBeganERKNS_7FWTouchE",0x323cb0,0xdc},
+    {"_ZN5Caver10CaverShell10TouchMovedERKNS_7FWTouchE",0x323d8c,0xd8},
+    {"_ZN5Caver10CaverShell10TouchEndedERKNS_7FWTouchE",0x323e64,0xd8},
+    {"_ZN5Caver10CaverShell14TouchCancelledERKNS_7FWTouchE",0x323f3c,0xd8},
+    {"_ZN5Caver13GameSceneView23InitWithSceneControllerERKN5boost10shared_ptrINS_19GameSceneControllerEEE",0x429b30,0x660},
+    {"_ZN5Caver15GameOverlayView17InitWithGameStateERKN5boost10shared_ptrINS_9GameStateEEE",0x48a0c4,0x57c},
+    {"_ZN5Caver15GameOverlayView17SetControlsHiddenEb",0x48b6f0,0x258},
+    {"_ZN5Caver15GameOverlayView26SetControlButtonsInvisibleEb",0x48cf58,0x48},
+    {"_ZN5Caver15GameOverlayViewD2Ev",0x48af44,0x730},
+    {"_ZN5Caver19GameSceneController19GameControlButtonUpENS_17GameControlButtonE",0x428e8c,0x38},
+    {"_ZN5Caver19GameSceneController21GameControlButtonDownENS_17GameControlButtonE",0x427d70,0x48c},
+    {"_ZN5Caver19GameSceneControllerD2Ev",0x439888,0x22c},
 };
 bool word(cpu::GuestMachine& guest,Word pointer,Word value) {
     std::array<std::uint8_t,8> data{};
@@ -88,6 +100,11 @@ std::optional<GameplayHooks::Word> GameplayHooks::resolve(std::string_view name)
     for (std::size_t i=0;i<std::size(entries_);++i)
         if (entries_[i].name==name) return gate_base+4*i;
     return {};
+}
+std::optional<GameplayHooks::Word> GameplayHooks::stock_symbol(std::string_view name) const {
+    const auto value=named(name);
+    if (!base_ || !value) return {};
+    return base_+value->offset;
 }
 bool GameplayHooks::configure(const loader::Plan& stock,const std::vector<loader::Plan>& modules) {
     if (base_ || stock.base!=0x01000000 || modules.empty()) return false;

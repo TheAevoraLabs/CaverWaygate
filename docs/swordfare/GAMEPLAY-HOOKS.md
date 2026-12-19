@@ -16,7 +16,8 @@ stack in registration order. An old-function pointer calls the nearest
 earlier enabled hook, and the pristine pointer bypasses the stack.
 Unsupported imports fail at load time; unsupported targets return failure.
 The current table covers Vector2 angle and GameSceneController update,
-target update, begin casting, and casting eligibility. Module handles are guest tokens, not
+target update, begin casting, casting eligibility, and verified touch,
+overlay, scene-view and controller lifecycle entry points used by Gesty. Module handles are guest tokens, not
 host pointers, and the stock module stays resident until exit.
 
 The guest CPU intercepts the approved entry without rewriting instruction
@@ -41,3 +42,17 @@ Legacy-launch paths on Fedora. It rendered 120 stock frames and shut down
 cleanly with disposable saves. The included
 shim fixture exists only to create the ELF dependency and traps if called.
 No original game files are embedded in the tests.
+
+
+## Gesty compatibility
+
+The guest supplies the required Android library identities and resolves
+approved imports individually. Gesty's dynamic lookup of libGlossHook.so
+uses an in-guest token and never loads a host library. Missing third-party
+dependencies and incompatible relocations still fail normally.
+
+The installed Gesty v2 ARM64 mod was tested through normal Waygate package
+import and the Legacy smoke launch in Debug and Release on Fedora. The
+mod reported both the UI-hide and gesture hooks ready, rendered 120 frames
+and shut down using disposable saves. Individual in-game gestures were not
+play-tested.

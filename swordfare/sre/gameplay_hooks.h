@@ -18,6 +18,7 @@ public:
     void begin_module(std::size_t id) { active_=id; }
     void end_module() { active_.reset(); }
     std::optional<Word> resolve(std::string_view name) const;
+    std::optional<Word> stock_symbol(std::string_view name) const;
     static bool runtime_library(std::string_view);
     std::size_t installed() const;
 

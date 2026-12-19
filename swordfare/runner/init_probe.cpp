@@ -55,6 +55,11 @@ constexpr Word jni_gates = GuestMachine::import_begin + 0x4000;
 constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
 constexpr Word io_base = 0x29001000;
+constexpr Word dl_hook_token=0x7ffffff30000, dl_stock_token=0x7ffffff30010;
+constexpr std::array<std::string_view,8> plugin_platform_functions{
+    "__android_log_print","__register_atfork","__cxa_atexit","__cxa_finalize",
+    "clock_gettime","dlopen","dlsym","dlclose"
+};
 // Bionic's NDK bits/struct_file.h: LP64 legacy FILE is 152 bytes.
 // These are guest stream identities, dispatched by the host, not host FILE*.
 constexpr Word file_slots = io_base + 32;
@@ -521,7 +526,64 @@ public:
         return gate;
     }
 
+    bool finalize_guest(GuestMachine& m,Word dso) {
+        const auto it=std::find_if(atexit_.rbegin(),atexit_.rend(),[dso](const auto& entry){
+            return !dso || entry.dso==dso;
+        });
+        if (it==atexit_.rend()) {
+            fork_callbacks_.erase(std::remove_if(fork_callbacks_.begin(),fork_callbacks_.end(),
+                [dso](const auto& record){return !dso || record[3]==dso;}),fork_callbacks_.end());
+            return m.write_register(0,0);
+        }
+        const auto entry=*it;
+        atexit_.erase(std::next(it).base());
+        return m.schedule_callback(entry.fn,{entry.arg},[this,dso](auto& guest){
+            return finalize_guest(guest,dso);
+        });
+    }
+
     bool dispatch(const std::string& name, GuestMachine& m) {
+        if (name=="dlopen") {
+            std::string lib;
+            if (!get_string(m,m.read_register(0),lib,256)) return m.write_register(0,0);
+            if (swordfare::sre::GameplayHooks::runtime_library(lib) ||
+                lib=="/data/data/net.kiwi.launcher/cache/libGlossHook.so")
+                return m.write_register(0,dl_hook_token);
+            return m.write_register(0,lib=="libswordigo.so"?dl_stock_token:0);
+        }
+        if (name=="dlsym") {
+            const auto handle=m.read_register(0);
+            std::string symbol;
+            if (!get_string(m,m.read_register(1),symbol,256)) return m.write_register(0,0);
+            const auto addr=(handle==dl_hook_token || !handle) ? gameplay_hooks.resolve(symbol) :
+                handle==dl_stock_token ? gameplay_hooks.stock_symbol(symbol) : std::optional<Word>{};
+            return m.write_register(0,addr.value_or(0));
+        }
+        if (name=="dlclose") {
+            const auto handle=m.read_register(0);
+            return m.write_register(0,(handle==dl_hook_token || handle==dl_stock_token)?0:UINT64_MAX);
+        }
+        if (name=="clock_gettime") {
+            const auto id=static_cast<std::int32_t>(m.read_register(0));
+            const Word out=m.read_register(1);
+            const auto fail=[&](std::uint32_t error){
+                return m.write(heap_base,&error,sizeof error) && m.write_register(0,UINT64_MAX);
+            };
+            if (id!=CLOCK_REALTIME && id!=CLOCK_MONOTONIC && id!=CLOCK_BOOTTIME &&
+                id!=CLOCK_PROCESS_CPUTIME_ID && id!=CLOCK_THREAD_CPUTIME_ID) return fail(EINVAL);
+            if (!m.can_write(out,16)) return fail(EFAULT);
+            timespec now{};
+            if (::clock_gettime(id,&now)!=0) return fail(errno);
+            return store_word(m,out,now.tv_sec) && store_word(m,out+8,now.tv_nsec) && m.write_register(0,0);
+        }
+        if (name=="__register_atfork") {
+            // The guest has no fork service. Registrations are scoped to the
+            // guest DSO and never forwarded to the launcher's pthread runtime.
+            if (fork_callbacks_.size()>=4096) return m.write_register(0,ENOMEM);
+            fork_callbacks_.push_back({m.read_register(0),m.read_register(1),m.read_register(2),m.read_register(3)});
+            return m.write_register(0,0);
+        }
+        if (name=="__cxa_finalize") return finalize_guest(m,m.read_register(0));
         if (swordfare::platform::GuestLocale::has_import(name)) {
             if (locale->dispatch(name)) return true;
             failure = "guest locale call failed: " + name;
@@ -1074,6 +1136,7 @@ public:
     std::map<std::uint32_t,ThreadKey> keys;
     std::uint32_t next_key = 1;
     std::vector<Cleanup> atexit_;
+    std::vector<std::array<Word,4>> fork_callbacks_;
     std::map<Word, unsigned> locks;
     alignas(std::int32_t) std::array<char,128> rng_state{};
     ::random_data rng{};
@@ -1160,6 +1223,7 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
     const auto order=swordfare::loader::link_modules(modules,
         [](std::string_view name) {
             return name=="libc.so" || name=="libm.so" || name=="libdl.so" || name=="libswordigo.so" ||
+                   name=="libandroid.so" || name=="liblog.so" ||
                    swordfare::sre::GameplayHooks::runtime_library(name);
         },
         [&](const Import& imp)->std::optional<Word> {
@@ -1170,6 +1234,7 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
             if(imp.name=="_ZNK5Caver7Vector25AngleEv") return runtime.image_base+0x539bb4;
             const auto& libc=swordfare::platform::Bionic::supported_imports();
             const bool allowed=std::find(libc.begin(),libc.end(),imp.name)!=libc.end() ||
+                std::find(plugin_platform_functions.begin(),plugin_platform_functions.end(),imp.name)!=plugin_platform_functions.end() ||
                 swordfare::platform::has_guest_math_import(imp.name) ||
                 swordfare::platform::has_guest_numeric_import(imp.name);
             return allowed ? runtime.resolve(imp) : std::nullopt;
