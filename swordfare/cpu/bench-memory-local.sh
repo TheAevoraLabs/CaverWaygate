@@ -10,4 +10,7 @@ trap 'rm -rf -- "$out"' EXIT
     "${CPU_IMPL:-$here/guest_machine.cpp}" "$here/guest_memory_bench.cpp" \
     "$libs/libdynarmic.a" "$libs/libZydis.a" "$libs/libZycore.a" \
     "$libs/libmcl.a" "$libs/libfmt.a" -pthread -o "$out/guest_memory_bench"
-for (( i=0; i<${RUNS:-3}; ++i )); do "$out/guest_memory_bench"; done
+for (( i=0; i<${RUNS:-3}; ++i )); do
+    "$out/guest_memory_bench" "$@"
+    "$out/guest_memory_bench" --rw-page-table "$@"
+done

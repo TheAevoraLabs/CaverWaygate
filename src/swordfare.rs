@@ -18,17 +18,38 @@ fn sidecar(directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(executable)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Resolution {
+    Compact,
+    #[default]
+    Default,
+    Sharp,
+}
+
+impl Resolution {
+    fn window_size(self) -> &'static str {
+        match self {
+            Self::Compact => "640x360",
+            Self::Default => "960x540",
+            Self::Sharp => "1280x720",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) package: PathBuf,
     pub(crate) assets: PathBuf,
+    #[serde(default)]
+    pub(crate) resolution: Resolution,
 }
 
 pub(crate) fn validated_profile(package: PathBuf, assets: PathBuf) -> Result<Profile> {
     if !package.is_file() || !assets.join("resources/menu.scene").is_file() {
         return Err("Select a stock Android package and an APK-style staged asset directory".into());
     }
-    Ok(Profile { package: package.canonicalize()?, assets: assets.canonicalize()? })
+    Ok(Profile { package: package.canonicalize()?, assets: assets.canonicalize()?, resolution: Resolution::default() })
 }
 
 pub(crate) fn launch(switch: &str, mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -96,6 +117,7 @@ pub(crate) fn launch_registered(
     let mode = if smoke { "--abi-smoke" } else { "--play" };
     let launched = Command::new(runner).arg(mode).arg(assets).arg(state)
         .env("SWORDF_SESSION_STOP_FILE", &stop_file.0)
+        .env("SWORDF_WINDOW_SIZE", profile.resolution.window_size())
         .stdin(Stdio::from(input))
         .spawn();
     let mut game = match launched {

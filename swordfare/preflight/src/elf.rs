@@ -32,6 +32,15 @@ pub(crate) struct Image {
     pub(crate) initializers: Vec<u64>,
     pub(crate) base: u64,
     pub(crate) needed: Vec<String>,
+    soname: String,
+    exports: Vec<PluginExport>,
+}
+
+struct PluginExport {
+    name: String,
+    address: u64,
+    size: u64,
+    kind: u8,
 }
 
 pub(crate) struct Fixup {
@@ -46,7 +55,7 @@ pub(crate) struct Fixup {
 impl Image {
     /// Resolve a named, defined ELF dynamic function without using host dlopen.
     /// Only called for the explicit guest mod_init lifecycle export.
-    pub(crate) fn add_plugin_entrypoint(&mut self, file: &[u8]) -> Result<()> {
+    pub(crate) fn collect_plugin_exports(&mut self, file: &[u8]) -> Result<()> {
         let shoff = u64_at(file,40)?;
         let shnum = u64::from(u16_at(file,60)?);
         if u16_at(file,58)? != 64 || !(1..=4096).contains(&shnum) {
@@ -66,17 +75,31 @@ impl Image {
             for symbol in symbols.chunks_exact(24) {
                 let index = u64::from(u32_at(symbol,0)?);
                 let tail = names.get(usize::try_from(index)?..).ok_or("Bad plugin symbol name")?;
-                if !tail.starts_with(b"mod_init\0") || u16_at(symbol,6)? == 0 { continue; }
-                if seen || !matches!(symbol[4] >> 4, 1 | 2) || symbol[4]&0xf != 2 {
-                    return Err("Invalid or ambiguous plugin mod_init symbol".into());
+                let end=tail.iter().position(|b| *b==0).ok_or("Unterminated plugin export")?;
+                let name=std::str::from_utf8(&tail[..end])?;
+                let section=u16_at(symbol,6)?;
+                let kind=symbol[4]&0xf;
+                let binding=symbol[4]>>4;
+                if name.is_empty() || section==0 || !matches!(binding,1|2) ||
+                    !matches!(kind,1|2) || !matches!(symbol[5]&3,0|3) { continue; }
+                let offset=u64_at(symbol,8)?;
+                let length=u64_at(symbol,16)?;
+                if section>=0xff00 || name.len()>1024 || self.exports.len()>=32768 {
+                    return Err("Unsupported plugin dynamic export".into());
                 }
-                let offset = u64_at(symbol,8)?;
-                if offset%4!=0 || !self.loads.iter().any(|s|
-                    s.flags&PF_X!=0 && includes(s.address,s.file_len,offset,4)) {
-                    return Err("Plugin mod_init is not executable guest code".into());
+                if !self.loads.iter().any(|s|
+                    (s.flags&PF_X!=0)==(kind==2) && includes(s.address,s.mem_len,offset,length.max(1))) {
+                    return Err("Plugin export is outside the expected guest segment".into());
                 }
-                self.initializers.push(self.base.checked_add(offset).ok_or("Plugin entry overflow")?);
-                seen=true;
+                let address=self.base.checked_add(offset).ok_or("Plugin address overflow")?;
+                if name=="mod_init" {
+                    if seen || kind!=2 || offset%4!=0 {
+                        return Err("Invalid or ambiguous plugin mod_init symbol".into());
+                    }
+                    self.initializers.push(address);
+                    seen=true;
+                }
+                self.exports.push(PluginExport{name:name.to_owned(),address,size:length,kind});
             }
         }
         // Kiwi's mod_init callback is optional.
@@ -85,7 +108,18 @@ impl Image {
 
     /// Internal little-endian protocol for the isolated Swordfare runner.
     /// Guest memory addresses are never interpreted as host pointers.
-    pub(crate) fn write_plan(&self, output: &mut impl std::io::Write) -> Result<()> {
+    pub(crate) fn write_plan(&self,output:&mut impl std::io::Write) -> Result<()> {
+        self.write(output,None)
+    }
+
+    pub(crate) fn write_plugin_plan(&self,output:&mut impl std::io::Write,name:&str) -> Result<()> {
+        if name.is_empty() || name.len()>240 || name.contains(['/', '\\', '\0']) {
+            return Err("Invalid guest plugin basename".into());
+        }
+        self.write(output,Some(name))
+    }
+
+    fn write(&self,output:&mut impl std::io::Write,plugin:Option<&str>) -> Result<()> {
         fn integer(out: &mut impl std::io::Write, value: u64) -> Result<()> {
             out.write_all(&value.to_le_bytes())?;
             Ok(())
@@ -96,7 +130,7 @@ impl Image {
             Ok(())
         }
 
-        output.write_all(b"SWFPLAN1")?;
+        output.write_all(if plugin.is_some(){b"SWFPLAN2"}else{b"SWFPLAN1"})?;
         integer(output, self.base)?;
         integer(output, self.loads.len() as u64)?;
         integer(output, self.fixups.len() as u64)?;
@@ -117,6 +151,19 @@ impl Image {
         }
         for initializer in &self.initializers {
             integer(output, *initializer)?;
+        }
+        if let Some(basename)=plugin {
+            name(output,basename)?;
+            name(output,if self.soname.is_empty(){basename}else{&self.soname})?;
+            integer(output,self.needed.len() as u64)?;
+            for needed in &self.needed { name(output,needed)?; }
+            integer(output,self.exports.len() as u64)?;
+            for export in &self.exports {
+                name(output,&export.name)?;
+                integer(output,export.address)?;
+                integer(output,export.size)?;
+                integer(output,export.kind.into())?;
+            }
         }
         Ok(())
     }
@@ -229,7 +276,7 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
             1 => needed_offsets.push(val),
             0x6000_000f | 0x6000_0010 | 0x6000_0011 | 0x6000_0012 | 35 | 36 | 37 =>
                 return Err("Packed Android or RELR relocations are not supported".into()),
-            2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 20 | 23 | 25 | 27 => {
+            2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 14 | 20 | 23 | 25 | 27 => {
                 if tags.insert(tag, val).is_some() {
                     return Err("Duplicate ELF dynamic metadata".into());
                 }
@@ -248,6 +295,14 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
         let end = tail.iter().position(|b| *b == 0).ok_or("Unterminated DT_NEEDED")?;
         needed.push(std::str::from_utf8(&tail[..end])?.to_owned());
     }
+    let soname=match tags.get(&14) {
+        Some(&offset)=>{
+            let tail=strings.get(usize::try_from(offset)?..).ok_or("Bad DT_SONAME offset")?;
+            let end=tail.iter().position(|b| *b==0).ok_or("Unterminated DT_SONAME")?;
+            std::str::from_utf8(&tail[..end])?.to_owned()
+        }
+        None=>String::new(),
+    };
     let mut tables = Vec::new();
     for (address_key,size_key) in [(7,8),(23,2)] {
         match (tags.get(&address_key),tags.get(&size_key)) {
@@ -348,7 +403,7 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
         (None, None) => {}
         _ => return Err("Invalid ELF initializer array".into()),
     }
-    Ok(Image { bytes, load_segments: loads.len(), relatives, local_symbols, imports_pending, imports, needed, loads, fixups, initializers, base })
+    Ok(Image { bytes, load_segments: loads.len(), relatives, local_symbols, imports_pending, imports, needed, soname, exports: Vec::new(), loads, fixups, initializers, base })
 }
 
 #[cfg(test)]

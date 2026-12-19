@@ -4,12 +4,20 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 #include <vector>
 
 using swordfare::cpu::CallStatus;
 using swordfare::cpu::GuestMachine;
 
-int main() {
+int main(int argc, char** argv) {
+    bool accelerated = false, readonly_source = false;
+    for (int i = 1; i < argc; ++i) {
+        const auto arg = std::string_view(argv[i]);
+        if (arg == "--rw-page-table") accelerated = true;
+        else if (arg == "--readonly-source") readonly_source = true;
+        else return 2;
+    }
     using Clock = std::chrono::steady_clock;
     constexpr std::uint64_t code = 0x10000, stack = 0x20000;
     constexpr std::uint64_t src = 0x100000, dst = 0x1000000;
@@ -30,11 +38,11 @@ int main() {
     std::vector<std::uint8_t> input(length), result(length);
     for (std::size_t i = 0; i < input.size(); ++i)
         input[i] = static_cast<std::uint8_t>((i * 137) ^ (i >> 9));
-    GuestMachine guest;
+    GuestMachine guest(accelerated);
     if (!guest.map_region(code, code_bytes.size(), {true, false, true},
                           code_bytes.data(), code_bytes.size()) ||
         !guest.map_region(stack, 4096, {true, true, false}) ||
-        !guest.map_region(src, length, {true, false, false}, input.data(), input.size()) ||
+        !guest.map_region(src, length, {true, !readonly_source, false}, input.data(), input.size()) ||
         !guest.map_region(dst, length, {true, true, false}) ||
         !guest.configure_thread(stack + 4096))
         return 1;
@@ -48,6 +56,7 @@ int main() {
     const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     if (!guest.read(dst, result.data(), result.size()) || result != input) return 1;
     const auto mib = static_cast<double>(length * repeats) / (1024 * 1024);
-    std::printf("%.3f s, %.1f MiB/s (%u x %zu MiB; copied bytes verified)\n",
+    std::printf("%s / %s: %.3f s, %.1f MiB/s (%u x %zu MiB; copied bytes verified)\n",
+                accelerated ? "RW pages on" : "RW pages off", readonly_source ? "RO source" : "RW source",
                 elapsed, mib / elapsed, repeats, length / (1024 * 1024));
 }

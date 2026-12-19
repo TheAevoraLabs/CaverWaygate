@@ -19,6 +19,14 @@ constexpr Word kHandleBase = 0x7ff100000000ull;
 constexpr std::size_t kAssetLimit = 64 * 1024 * 1024;
 constexpr std::size_t kStringLimit = 1024 * 1024;
 enum class Kind { Class, Object, String, ByteArray, Asset, Manager };
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int value = -1) : fd(value) {}
+    ~ScopedFd(){if(fd>=0)::close(fd);}
+    ScopedFd(const ScopedFd&)=delete;
+    void reset(int value){if(fd>=0)::close(fd);fd=value;}
+    int release(){return std::exchange(fd,-1);}
+};
 struct Object {
     Kind kind;
     Word id = 0, class_id = 0;
@@ -26,6 +34,8 @@ struct Object {
     std::vector<std::uint8_t> data;
     std::size_t pos = 0;
     Word guest_buffer = 0;
+    ScopedFd asset_contents;
+    std::size_t asset_size=0;
 };
 struct MethodEntry {
     Word klass;
@@ -83,35 +93,30 @@ struct AssetRoot {
 };
 
 enum class AssetRead { Missing, Invalid, Found };
-AssetRead read_asset(const AssetRoot& root,const std::filesystem::path& rel,
-                     std::vector<std::uint8_t>& data) {
+AssetRead find_asset(const AssetRoot& root,const std::filesystem::path& rel,
+                     ScopedFd& inode,std::size_t& size) {
     if(root.fd<0)return AssetRead::Missing;
-    struct ScopedFd {
-        int fd;
-        ~ScopedFd(){if(fd>=0)::close(fd);}
-    } dir{::fcntl(root.fd,F_DUPFD_CLOEXEC,0)};
-    if(dir.fd<0)return AssetRead::Invalid;
+    // The root FD is already pinned. Start there, holding owned descriptors only
+    // for nested components, and validate the final inode before any content I/O.
+    ScopedFd current;
+    int parent=root.fd;
     for(auto i=rel.begin();i!=rel.end();++i) {
         const bool last=std::next(i)==rel.end();
-        const int flags=O_NOFOLLOW|O_CLOEXEC|(last?O_PATH:(O_RDONLY|O_DIRECTORY));
-        const int fd=::openat(dir.fd,i->c_str(),flags);
+        const int flags=O_PATH|O_NOFOLLOW|O_CLOEXEC|(last?0:O_DIRECTORY);
+        const int fd=::openat(parent,i->c_str(),flags);
         if(fd<0)return errno==ENOENT?AssetRead::Missing:AssetRead::Invalid;
-        ::close(dir.fd);
-        dir.fd=fd;
+        current.reset(fd);
+        parent=fd;
     }
     struct stat st{};
-    if(::fstat(dir.fd,&st)<0 || !S_ISREG(st.st_mode) || st.st_size<0 ||
+    if(::fstat(current.fd,&st)<0 || !S_ISREG(st.st_mode) || st.st_size<0 ||
        static_cast<std::uintmax_t>(st.st_size)>kAssetLimit)return AssetRead::Invalid;
-    const auto pinned="/proc/self/fd/"+std::to_string(dir.fd);
-    ScopedFd contents{::open(pinned.c_str(),O_RDONLY|O_CLOEXEC)};
-    if (contents.fd<0) return AssetRead::Invalid;
-    data.resize(static_cast<std::size_t>(st.st_size));
-    for(std::size_t off=0;off<data.size();) {
-        const auto n=::read(contents.fd,data.data()+off,data.size()-off);
-        if(n<0 && errno==EINTR)continue;
-        if(n<=0)return AssetRead::Invalid;
-        off+=static_cast<std::size_t>(n);
-    }
+    // Match eager-open permissions even for a metadata-only caller.
+    const auto pinned="/proc/self/fd/"+std::to_string(current.fd);
+    const int fd=::open(pinned.c_str(),O_RDONLY|O_CLOEXEC);
+    if(fd<0)return AssetRead::Invalid;
+    inode.reset(fd);
+    size=static_cast<std::size_t>(st.st_size);
     return AssetRead::Found;
 }
 } // namespace
@@ -120,6 +125,7 @@ struct Runtime::State {
     GuestMemory memory; Layout layout;
     AssetRoot asset_root, global_assets, selected_mod_assets;
     std::size_t used=0, overlay_hits=0;
+    AssetIoStats io;
     Word id=kHandleBase;
     std::map<Word,std::shared_ptr<Object>> handles;
     std::map<std::string,Word> classes;
@@ -254,6 +260,7 @@ Runtime::Runtime(GuestMemory g,Layout l,std::filesystem::path root,AssetOverlays
 Runtime::~Runtime()=default;
 const std::string& Runtime::diagnostic() const{return state_->error;}
 Word Runtime::asset_manager() const{return state_->manager;}
+AssetIoStats Runtime::asset_io_stats() const {return state_->io;}
 std::size_t Runtime::asset_overlay_hits() const{return state_->overlay_hits;}
 void Runtime::set_asset_fd_opener(std::function<std::optional<int>(const std::filesystem::path&)> opener) {
     state_->open_asset_fd=std::move(opener);
@@ -407,13 +414,16 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
             &s.asset_root}};
         for(const auto* root:candidates) {
             if(!root)continue;
-            std::vector<std::uint8_t> data;
-            const auto status=read_asset(*root,rel,data);
+            ScopedFd file;
+            std::size_t size=0;
+            const auto status=find_asset(*root,rel,file,size);
             if(status==AssetRead::Missing)continue;
             if(status==AssetRead::Invalid)return Word{0};
             Word ref=s.make(Kind::Asset);if(!ref)return s.fail("asset handle limit");
             auto object=s.lookup(ref);
-            object->data=std::move(data);object->text=(root->path/rel).string();
+            object->asset_contents.reset(file.release());object->asset_size=size;
+            object->text=(root->path/rel).string();
+            ++s.io.opens;
             if (root!=&s.asset_root) ++s.overlay_hits;
             return ref;
         }
@@ -424,31 +434,50 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
     if(name=="AAsset_close"){s.handles.erase(a[0]);return 0;}
     if(name=="AAsset_openFileDescriptor" || name=="AAsset_openFileDescriptor64"){
         if(!s.open_asset_fd)return s.fail("asset descriptor provider not configured");
-        if(!s.put(a[1],0) || !s.put(a[2],p->data.size()))return s.fail("bad asset descriptor outputs");
+        if(!s.put(a[1],0) || !s.put(a[2],p->asset_size))return s.fail("bad asset descriptor outputs");
         auto fd=s.open_asset_fd(p->text);
         if(!fd || *fd<0)return negative(-1);
         return static_cast<Word>(*fd);
     }
-    if(name=="AAsset_getLength"||name=="AAsset_getLength64")return p->data.size();
-    if(name=="AAsset_getRemainingLength"||name=="AAsset_getRemainingLength64")return p->data.size()-p->pos;
+    if(name=="AAsset_getLength"||name=="AAsset_getLength64")return p->asset_size;
+    if(name=="AAsset_getRemainingLength"||name=="AAsset_getRemainingLength64")return p->asset_size-p->pos;
+    auto load=[&](std::uint8_t* dst,std::size_t count,std::size_t offset) {
+        std::size_t done=0;
+        while(done<count) {
+            const auto n=::pread(p->asset_contents.fd,dst+done,count-done,
+                                 static_cast<off_t>(offset+done));
+            if(n<0 && errno==EINTR)continue;
+            if(n<=0)return false;
+            done+=static_cast<std::size_t>(n);
+            s.io.bytes_read+=static_cast<std::uint64_t>(n);
+        }
+        return true;
+    };
     if(name=="AAsset_getBuffer"){
         if(!p->guest_buffer){
-            Word out=s.alloc(p->data.size() ? p->data.size() : 1);
-            if(!out || !s.bytes_out(out,p->data.data(),p->data.size()))return s.fail("cannot map asset buffer");
+            // Materialize only on this explicit API; don't advance the cursor.
+            std::vector<std::uint8_t> bytes(p->asset_size);
+            if(!load(bytes.data(),bytes.size(),0))return s.fail("cannot read asset buffer");
+            Word out=s.alloc(p->asset_size ? p->asset_size : 1);
+            if(!out || !s.bytes_out(out,bytes.data(),bytes.size()))return s.fail("cannot map asset buffer");
             p->guest_buffer=out;
+            ++s.io.materializations;
         }
         return p->guest_buffer;
     }
     if(name=="AAsset_read"){
-        std::size_t n=std::min<std::size_t>(a[2],p->data.size()-p->pos);
-        if(n && !s.bytes_out(a[1],p->data.data()+p->pos,n))return s.fail("invalid asset read buffer");
+        const std::size_t n=std::min<std::size_t>(a[2],p->asset_size-p->pos);
+        if(!n)return 0;
+        std::vector<std::uint8_t> bytes(n);
+        if(!load(bytes.data(),n,p->pos))return negative(-1);
+        if(!s.bytes_out(a[1],bytes.data(),n))return s.fail("invalid asset read buffer");
         p->pos+=n;return n;
     }
     if(name=="AAsset_seek"||name=="AAsset_seek64"){
         const std::int64_t off=static_cast<std::int64_t>(a[1]);
         const std::int64_t base=a[2]==0?0:a[2]==1?static_cast<std::int64_t>(p->pos):
-                                a[2]==2?static_cast<std::int64_t>(p->data.size()):-1;
-        if(base<0 || off < -base || off > static_cast<std::int64_t>(p->data.size())-base)return negative(-1);
+                                a[2]==2?static_cast<std::int64_t>(p->asset_size):-1;
+        if(base<0 || off < -base || off > static_cast<std::int64_t>(p->asset_size)-base)return negative(-1);
         p->pos=static_cast<std::size_t>(base+off);return p->pos;
     }
     return s.fail("unsupported Android asset call: "+std::string(name));

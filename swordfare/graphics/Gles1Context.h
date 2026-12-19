@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #include <memory>
 #include <string>
+#include <map>
 
 namespace swordfare {
 class Gles1Context {
@@ -25,6 +26,7 @@ private:
     SDL_Window* window_ = nullptr;
     SDL_GLContext context_ = nullptr;
     bool initialized_ = false;
+    mutable std::map<std::string, SDL_FunctionPointer, std::less<>> procs_;
     std::string version_, renderer_;
 };
 }

@@ -383,13 +383,19 @@ impl Library {
     }
     /// Register the separate original-game backend without selecting it.
     pub fn register_swordfare(&mut self, registration: crate::swordfare::Profile) -> Result<()> {
-        let profile = Profile {
+        let mut profile = Profile {
             title: "Swordfare • Original Swordigo".into(),
             description: "Original Android engine via Swordfare; no ReCaver mods.".into(),
             swordfare: Some(registration),
             ..Default::default()
         };
         if let Some(index) = self.profiles.iter().position(|p| p.swordfare.is_some()) {
+            if let (Some(old), Some(new)) = (
+                self.profiles[index].swordfare.as_ref(),
+                profile.swordfare.as_mut(),
+            ) {
+                new.resolution = old.resolution;
+            }
             let old = std::mem::replace(&mut self.profiles[index], profile);
             if let Err(error) = self.save() {
                 self.profiles[index] = old;
@@ -405,6 +411,24 @@ impl Library {
                 self.profiles.pop();
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+    pub fn set_swordfare_resolution(&mut self, resolution: crate::swordfare::Resolution) -> Result<()> {
+        let index = self.selected;
+        let profile = self.profiles[index]
+            .swordfare
+            .as_mut()
+            .ok_or("Launch resolution only applies to Swordfare profiles")?;
+        if profile.resolution == resolution {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut profile.resolution, resolution);
+        if let Err(error) = self.save() {
+            if let Some(profile) = self.profiles[index].swordfare.as_mut() {
+                profile.resolution = old;
+            }
+            return Err(error);
         }
         Ok(())
     }

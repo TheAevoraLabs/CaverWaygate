@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 
 using swordfare::cpu::CallStatus;
 using swordfare::cpu::GuestMachine;
@@ -20,9 +21,11 @@ bool check(bool pass, const char* label) {
 }
 }
 
-int main() {
-    GuestMachine guest;
-    const std::array<std::uint32_t, 31> words{
+int main(int argc, char** argv) {
+    const bool accelerated = argc == 2 && std::string_view(argv[1]) == "--rw-page-table";
+    if (argc > 1 && !accelerated) return 2;
+    GuestMachine guest(accelerated);
+    const std::array<std::uint32_t, 33> words{
         0xaa1e03f3, // mov x19, x30
         0xd63f0020, // blr x1
         0xaa1303fe, // mov x30, x19
@@ -54,6 +57,8 @@ int main() {
         0xd65f03c0, // ret
         0x91000800, // add x0,x0,#2 (callback)
         0xd65f03c0, // ret to callback continuation gate
+        0x3d800000, // str q0, [x0]
+        0xd65f03c0, // ret
     };
     std::array<std::uint8_t, words.size() * 4> bytes{};
     for (std::size_t i = 0; i < words.size(); ++i)
@@ -155,5 +160,65 @@ int main() {
     if (!check(!guest.read(adjacent + 8, cross.data(), cross.size()) && cross == guard &&
                !guest.read(UINT64_MAX - 3, cross.data(), cross.size()) && cross == guard,
                "cross-region read rejection preserves result; no unsigned overflow")) return 1;
-    std::puts("A64 guest machine: mappings, host import/return, TLS, FP registers, budget, exclusives, fault PCs, and bounded import trace passed");
+    constexpr std::uint64_t low = 0x50000;
+    constexpr std::uint64_t high = 0x100050000;
+    constexpr std::uint64_t partial = 0x60010;
+    constexpr std::uint64_t edge = 0xfffff000;
+    if (!check(guest.map_region(low, 4096, {true, true, false}) &&
+               guest.map_region(low + 4096, 4096, {true, false, false}) &&
+               guest.map_region(high, 4096, {true, true, false}) &&
+               guest.map_region(partial, 4096 - 32, {true, true, false}) &&
+               guest.map_region(edge, 4096, {true, true, false}) &&
+               guest.map_region(edge + 4096, 4096, {true, false, false}),
+               "page-table page/edge/high mappings")) return 1;
+    if (!check(guest.call(code + 96, {low, 0x11223344}).status == CallStatus::returned &&
+               guest.call(code + 96, {high, 0x55667788}).status == CallStatus::returned &&
+               guest.call(code + 28, {low}).value == 0x11223344 &&
+               guest.call(code + 28, {high}).value == 0x55667788 &&
+               guest.call(code + 28, {high + 0x100000000}).status == CallStatus::memory_fault,
+               "mapped high addresses do not mirror low pages")) return 1;
+    if (!check(guest.call(code + 96, {partial, 9}).status == CallStatus::returned &&
+               guest.call(code + 28, {partial}).value == 9 &&
+               guest.call(code + 96, {partial - 4, 9}).status == CallStatus::memory_fault &&
+               guest.call(code + 96, {low + 4096, 9}).status == CallStatus::memory_fault,
+               "partial-page holes and read-only pages remain checked")) return 1;
+    for (auto boundary : {low + 4096, edge + 4096}) {
+        const auto cross8 = guest.call(code + 96, {boundary - 4, UINT64_MAX});
+        const auto cross16 = guest.call(code + 124, {boundary - 8}, 32, {UINT64_MAX});
+        if (!check(cross8.status == CallStatus::memory_fault && cross8.pc == code + 100 &&
+                   cross16.status == CallStatus::memory_fault && cross16.pc == code + 124 &&
+                   guest.call(code + 28, {boundary - 8}).value == 0,
+                   "unaligned 64-/128-bit cross-page store fault preserves writable prefix")) return 1;
+        if (!check(guest.call(code + 28, {boundary - 4}).status == CallStatus::returned,
+                   "cross-page load succeeds when both halves readable")) return 1;
+    }
+    if (!check(guest.recent_pc_profile().sites.empty() &&
+               guest.set_profile_slice(1), "profile starts disabled and can be enabled")) return 1;
+    const auto profiled_loop = guest.call(code + 24, {}, 700);
+    const auto loop_profile = guest.recent_pc_profile();
+    if (!check(profiled_loop.status == CallStatus::tick_limit && profiled_loop.pc == code + 24 &&
+               loop_profile.total_samples == 700 && loop_profile.retained_samples == 512 &&
+               loop_profile.sites.size() == 1 && loop_profile.sites[0].pc == code + 24 &&
+               loop_profile.sites[0].count == 512,
+               "profile respects overall tick budget and reports exact retained histogram")) return 1;
+    if (!check(guest.set_profile_slice(16), "change profile slice")) return 1;
+    const auto profiled_gates = guest.call(code + 60, {0, trace_start, 28});
+    const auto gates_profile = guest.recent_pc_profile();
+    if (!check(profiled_gates.status == CallStatus::import_failed &&
+               guest.recent_imports().size() == 24 &&
+               gates_profile.total_samples >= 2 &&
+               gates_profile.retained_samples == gates_profile.total_samples &&
+               !gates_profile.sites.empty(),
+               "sliced executions preserve gate dispatch and aggregate across short gate stops")) return 1;
+    for (const auto& site : gates_profile.sites)
+        if (!check(site.pc >= code + 60 && site.pc < code + 96 && site.count != 0,
+                   "samples are guest code addresses, not synthetic import gates")) return 1;
+    if (!check(guest.set_profile_slice(1) &&
+               guest.call(code, {40, import}).value == 42,
+               "profiled call preserves registers and guest return")) return 1;
+    if (!check(guest.set_profile_slice(0) &&
+               guest.call(code + 24, {}, 16).status == CallStatus::tick_limit &&
+               guest.recent_pc_profile().sites.empty(),
+               "disable sampling and reset last call histogram")) return 1;
+    std::printf("A64 guest machine (%s): mappings, host import/return, TLS, FP registers, budget, exclusives, fault PCs, bounded traces, and page boundaries passed\n", accelerated ? "RW pages on" : "RW pages off");
 }

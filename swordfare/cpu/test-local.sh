@@ -7,8 +7,10 @@ libs=${DYNARMIC_LIB_DIR:-"$neo/bin/libs"}
 out=$(mktemp -d "${TMPDIR:-/tmp}/swordfare-cpu.XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 sources=("$here/a64_smoke.cpp")
+guest_machine=0
 if [[ ${1:-} == --guest-machine ]]; then
     shift
+    guest_machine=1
     if (( $# )); then
         echo "Usage: $0 [--guest-machine | --vector2-probe-bytes]" >&2
         exit 2
@@ -20,3 +22,4 @@ fi
     "$libs/libdynarmic.a" "$libs/libZydis.a" "$libs/libZycore.a" \
     "$libs/libmcl.a" "$libs/libfmt.a" -pthread -o "$out/a64_smoke"
 "$out/a64_smoke" "$@"
+if (( guest_machine )); then "$out/a64_smoke" --rw-page-table; fi

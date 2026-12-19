@@ -27,6 +27,9 @@ struct AssetOverlays {
     // explicitly selected mod, then the stock AssetManager root.
     std::filesystem::path global_root, selected_mod_root;
 };
+struct AssetIoStats {
+    std::uint64_t opens=0, bytes_read=0, materializations=0;
+};
 class Runtime {
 public:
     Runtime(GuestMemory guest, Layout layout, std::filesystem::path asset_root,
@@ -50,6 +53,7 @@ public:
     void set_asset_fd_opener(std::function<std::optional<int>(const std::filesystem::path&)> opener);
     Word asset_manager() const;
     std::size_t asset_overlay_hits() const;
+    AssetIoStats asset_io_stats() const;
     Result jni(unsigned index, const Arguments& args);
     Result vm(unsigned index, const Arguments& args);
     Result asset(std::string_view name, const Arguments& args);

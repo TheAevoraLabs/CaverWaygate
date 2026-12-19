@@ -78,10 +78,10 @@ fn hands_off_checked_plans_and_isolates_state_and_assets() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     };
     executable(&parser, r#"#!/bin/sh
-test -z "$SWORDF_DEV_PLUGIN_PLAN$SWORDF_DEV_SELECTED_ASSETS" || exit 71
+test -z "$SWORDF_DEV_PLUGIN_PLAN$SWORDF_DEV_PLUGIN_DIR$SWORDF_DEV_SELECTED_ASSETS" || exit 71
 test -f "$2" || exit 72
 case "$1" in
---write-plugin-plan) printf 'plugin-plan\n';;
+--write-plugin-plan) printf 'plugin-plan %s %s\n' "$3" "${2##*/}";;
 --write-runner-plan) printf 'stock-plan\n';;
 *) exit 73;;
 esac
@@ -92,23 +92,32 @@ test -d "$2" && test -d "$3/files" && test -d "$3/cache" || exit 75
 test "$(cat "$3/.sre-kiwi-mod")" = synthetic || exit 76
 test "$(cat "$SWORDF_DEV_SELECTED_ASSETS/resources/fixture.txt")" = asset || exit 77
 if [ "$1" = "--play" ]; then
-    test "$(cat "$SWORDF_DEV_PLUGIN_PLAN")" = plugin-plan || exit 78
+    test -d "$SWORDF_DEV_PLUGIN_DIR" || exit 78
+    test "$(cat "$SWORDF_DEV_PLUGIN_DIR/0.plan")" = "plugin-plan 0 lib0.so" || exit 84
+    if [ -f "$SWORDF_DEV_PLUGIN_DIR/1.plan" ]; then
+        test -z "$SWORDF_DEV_PLUGIN_PLAN" || exit 85
+        test "$(cat "$SWORDF_DEV_PLUGIN_DIR/1.plan")" = "plugin-plan 1 lib1.so" || exit 86
+    else
+        test "$SWORDF_DEV_PLUGIN_PLAN" = "$SWORDF_DEV_PLUGIN_DIR/0.plan" || exit 87
+    fi
+    grep -q 'libraries/arm64-v8a/lib0.so' "$SWORDF_DEV_PLUGIN_DIR/slots.tsv" || exit 88
 elif [ "$1" = "--menu-smoke" ]; then
-    test -z "$SWORDF_DEV_PLUGIN_PLAN" || exit 79
+    test -z "$SWORDF_DEV_PLUGIN_PLAN$SWORDF_DEV_PLUGIN_DIR" || exit 79
 else
     exit 80
 fi
-printf '%s\n%s\n' "$SWORDF_DEV_SELECTED_ASSETS" "$SWORDF_DEV_PLUGIN_PLAN"
+printf '%s\n%s\n%s\n' "$SWORDF_DEV_SELECTED_ASSETS" "$SWORDF_DEV_PLUGIN_PLAN" "$SWORDF_DEV_PLUGIN_DIR"
 "#);
 
     let run = |mode, state: &Path| {
         Command::new(env!("CARGO_BIN_EXE_sre-package"))
             .args([mode]).arg(&parser).arg(&runner).arg(&archive).arg(&apk).arg(&assets).arg(state)
             .env("SWORDF_DEV_PLUGIN_PLAN", "must-not-leak")
+            .env("SWORDF_DEV_PLUGIN_DIR", "must-not-leak")
             .env("SWORDF_DEV_SELECTED_ASSETS", "must-not-leak")
             .output().unwrap()
     };
-    for (mode, count) in [("--run-kiwi", 1), ("--smoke-kiwi", 0)] {
+    for (mode, count) in [("--run-kiwi", 1), ("--run-kiwi", 2), ("--smoke-kiwi", 0)] {
         fixture(&archive, count);
         let state = t.path().join(format!("state-{count}"));
         let result = run(mode, &state);
@@ -120,6 +129,12 @@ printf '%s\n%s\n' "$SWORDF_DEV_SELECTED_ASSETS" "$SWORDF_DEV_PLUGIN_PLAN"
         assert_eq!(fs::read_to_string(state.join(".sre-kiwi-mod")).unwrap(), "synthetic\n");
         assert!(!run(mode, &state).status.success());
     }
+
+    fixture(&archive, 9);
+    let excess = t.path().join("state-excess");
+    let result = run("--run-kiwi", &excess);
+    assert!(!result.status.success() && !excess.exists());
+    assert!(String::from_utf8(result.stderr).unwrap().contains("at most eight"));
 
     fixture(&archive, 1);
     // A failing parser's partial stdout must not reach the runner.

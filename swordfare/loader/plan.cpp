@@ -72,7 +72,8 @@ std::uint64_t with_addend(std::uint64_t address, std::int64_t addend) {
 Plan read_plan(std::istream& input) {
     std::array<char, 8> magic{};
     read_exact(input, magic.data(), magic.size());
-    if (std::memcmp(magic.data(), "SWFPLAN1", magic.size()) != 0)
+    const bool plugin=std::memcmp(magic.data(),"SWFPLAN2",magic.size())==0;
+    if (!plugin && std::memcmp(magic.data(), "SWFPLAN1", magic.size()) != 0)
         throw std::runtime_error("invalid Swordfare runner plan version");
     Plan plan;
     plan.base = integer(input);
@@ -127,6 +128,20 @@ Plan read_plan(std::istream& input) {
             }))
             throw std::runtime_error("initializer is outside guest executable memory");
         plan.initializers.push_back(address);
+    }
+    if (plugin) {
+        plan.basename=name(input);
+        plan.soname=name(input);
+        const auto deps=limit(input,128,"too many guest dependencies");
+        for(std::uint64_t i=0;i<deps;++i) plan.needed.push_back(name(input));
+        const auto exports=limit(input,32768,"too many guest exports");
+        for(std::uint64_t i=0;i<exports;++i) {
+            auto symbol=name(input);
+            const auto address=integer(input),size=integer(input);
+            const auto type=static_cast<std::uint8_t>(limit(input,2,"invalid guest export type"));
+            if(type!=1 && type!=2) throw std::runtime_error("invalid guest export type");
+            plan.exports.push_back({std::move(symbol),address,size,type});
+        }
     }
     if (input.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("trailing data in Swordfare runner plan");

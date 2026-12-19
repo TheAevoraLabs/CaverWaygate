@@ -35,8 +35,13 @@ Opt-in developer previews for a trusted local parser and guest runner:
 Use an absent state directory under an existing parent, or an empty private
 directory (0700 on Unix). This writes a mod-ID marker and creates isolated
 files/ and cache/ directories; it will not reuse state from an earlier run.
-Zero selected ARM64 libraries gives an asset-only preview. One library is
-planned by preflight before running; multiple libraries are rejected.
+Zero selected ARM64 libraries gives an asset-only preview. Up to eight
+libraries can be planned by preflight before running. Slot order is
+deterministic from staged paths, not a declaration of dependency order.
+The runner receives SWORDF_DEV_PLUGIN_DIR with numeric .plan files and an
+advisory slots.tsv path inventory. For a single library it also receives the
+legacy SWORDF_DEV_PLUGIN_PLAN, which the runner must ignore if it understands
+the directory. Total plugin-plan bytes are capped at 128 MiB.
 The stock plan goes to runner stdin only after its parser succeeds.
 Both plans and staged resources live only until the runner exits.
 Preview passes package data to the supplied guest runner, so use only a

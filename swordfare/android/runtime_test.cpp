@@ -86,17 +86,26 @@ int main(int argc,char** argv){
     copy(0x600,"resources/sample");
     Word file=rt.asset("AAssetManager_open",{manager,0x600,2}).value();
     assert(file && rt.asset("AAsset_getLength64",{file})==6);
+    assert(rt.asset_io_stats().opens==1 && rt.asset_io_stats().bytes_read==0);
+    auto sample=dir/"resources"/"sample";
+    // Replace the path after open: reads still target the original pinned file.
+    std::filesystem::rename(sample,dir/"resources"/"previous");
+    std::ofstream(sample)<<"new!";
+    assert(rt.asset("AAsset_getRemainingLength64",{file})==6);
     assert(rt.asset("AAsset_read",{file,0x640,2})==2 && mem[0x640]=='a');
     assert(rt.asset("AAsset_seek64",{file,static_cast<Word>(-1),2})==5);
     assert(rt.asset("AAsset_read",{file,0x640,4})==1 && mem[0x640]=='3');
     Word assetCopy=rt.asset("AAsset_getBuffer",{file}).value();
     assert(rt.asset("AAsset_getBuffer",{file})==assetCopy && !std::memcmp(mem.data()+assetCopy,"abc123",6));
+    assert(rt.asset_io_stats().bytes_read==9 && rt.asset_io_stats().materializations==1);
+    std::filesystem::rename(dir/"resources"/"previous",sample);
     assert(!rt.asset("AAsset_openFileDescriptor",{file,0x660,0x668}));
     rt.set_asset_fd_opener([&](const std::filesystem::path& p)->std::optional<int>{
         assert(p==std::filesystem::canonical(dir/"resources"/"sample"));
         return 7;
     });
     assert(rt.asset("AAsset_openFileDescriptor",{file,0x660,0x668})==7);
+    assert(rt.asset_io_stats().bytes_read==9);
     assert(get(0x660)==0 && get(0x668)==6);
     assert(rt.asset("AAsset_close",{file})==0 && !rt.asset("AAsset_read",{file,0x640,1}));
     copy(0x600,"../outside");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);

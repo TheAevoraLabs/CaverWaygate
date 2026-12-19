@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../abi/backend.hpp"
 #include "../android/runtime.h"
+#include "../android/jni_table.h"
 #include "../audio/GuestOpenAL.h"
 #include "../audio/MusicPlayer.h"
 #include "../graphics/Gles1Context.h"
@@ -9,6 +10,7 @@
 #include "../platform/guest_format.h"
 #include "../cpu/guest_machine.h"
 #include "../loader/plan.h"
+#include "../loader/multi_link.h"
 #include "../platform/bionic.h"
 #include "../platform/guest_locale.h"
 #include "../platform/guest_math.h"
@@ -79,7 +81,8 @@ bool get_string(GuestMachine& guest, Word address, std::string& value, size_t li
 
 class Probe {
 public:
-    Probe() : libc(guest, heap_base, heap_size) {}
+    Probe() : guest(std::getenv("SWORDF_DISABLE_RW_PAGE_TABLE") == nullptr),
+              libc(guest, heap_base, heap_size) {}
 
     bool initialize_memory() {
         if (!guest.map_region(heap_base, heap_size, {true, true, false}) ||
@@ -113,10 +116,7 @@ public:
         constexpr Word env = jni_base, jni_table = jni_base + 0x20;
         constexpr Word vm = jni_base + 8, vm_table = jni_base + 0x800;
         constexpr std::size_t heap_len = 2u << 20;
-        if (!guest.map_region(jni_base, 4096, {true,true,false}) ||
-            !guest.map_region(jni_heap, heap_len, {true,true,false}) ||
-            !store_word(guest, env, jni_table) || !store_word(guest, vm, vm_table))
-            return false;
+        if (!guest.map_region(jni_heap, heap_len, {true,true,false})) return false;
         swordfare::android::AssetOverlays overlays;
         if (const auto root=std::getenv("SWORDF_DEV_GLOBAL_ASSETS"))
             overlays.global_root=std::filesystem::canonical(root);
@@ -133,30 +133,16 @@ public:
                 throw std::runtime_error("Invalid Kiwi asset overlay root");
         android->set_asset_fd_opener([this](const auto& path) { return files->open_asset_fd(path); });
         std::string graphics_error;
-        context = swordfare::Gles1Context::Create(960,540,visible,graphics_error);
+        int width=960,height=540;
+        if (const auto size=std::getenv("SWORDF_WINDOW_SIZE")) {
+            if (std::strcmp(size,"640x360")==0) {width=640;height=360;}
+            else if (std::strcmp(size,"1280x720")==0) {width=1280;height=720;}
+            else if (std::strcmp(size,"960x540")!=0) throw std::runtime_error("Invalid Swordfare window-size preset");
+        }
+        context = swordfare::Gles1Context::Create(width,height,visible,graphics_error);
         if (!context) throw std::runtime_error("SDL3/GLES context: " + graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
         if (!graphics->Initialize(guest)) return false;
-        auto bind_table = [&](Word table, Word gate, unsigned start, unsigned end, bool machine) {
-            for (unsigned i = start; i < end; ++i) {
-                const Word pc = gate + 4 * i;
-                if (!store_word(guest, table + 8 * i, pc) ||
-                    !guest.bind_import(pc, [this, machine, i](GuestMachine& cpu) {
-                        swordfare::android::Arguments args{};
-                        for (std::size_t lane = 0; lane < args.size(); ++lane)
-                            args[lane] = cpu.read_register(lane);
-                        const auto result = machine ? android->vm(i, args) : android->jni(i, args);
-                        if (!result) {
-                            failure = (machine ? "JavaVM[" : "JNIEnv[") +
-                                      std::to_string(i) + "]: " + android->diagnostic();
-                            return false;
-                        }
-                        return cpu.write_register(0, *result);
-                    }))
-                    return false;
-            }
-            return true;
-        };
         native_class = android->register_class("com/touchfoo/swordigo/Native");
         if (!native_class || !android->register_method(native_class,
                 "isGoogleGameServicesAvailable", "()Z", true,
@@ -261,8 +247,12 @@ public:
                 return music->SetVolume(volume);
             }))
             return false;
-        return bind_table(jni_table, jni_gates, 4, 233, false) &&
-               bind_table(vm_table, vm_gates, 3, 8, true);
+        if (!swordfare::android::publish_jni_tables(guest,*android,
+                {env,vm,jni_table,vm_table,jni_gates,vm_gates},failure)) {
+            std::cerr << "JNI table setup: "<<failure<<'\n';
+            return false;
+        }
+        return true;
     }
 
     // The producer accepts only the fingerprinted build-49 ELF. These offsets
@@ -338,22 +328,50 @@ public:
                 }
                 if (!in.eof() || pressed || touches.empty()) return false;
             }
+            int replay_w=0,replay_h=0;
+            if (!context->DrawableSize(replay_w,replay_h)) return false;
+            const float replay_x_scale=replay_w/960.f,replay_y_scale=replay_h/540.f;
             std::size_t next = 0;
             float last_x = 0, last_y = 0;
+            const bool profile=std::getenv("SWORDF_SMOKE_TIMINGS")!=nullptr;
+            const bool pc_profile=profile && std::getenv("SWORDF_SMOKE_PC_PROFILE");
+            if (pc_profile) guest.set_profile_slice(1'000'000);
+            std::vector<FrameTimes> samples;
+            if(profile) samples.reserve(frames);
             for (std::size_t frame = 0; frame < frames; ++frame) {
+                FrameTimes times{};
+                const auto start=std::chrono::steady_clock::now();
                 if (next < touches.size() && touches[next].frame == frame) {
-                    const auto tap = touches[next++];
+                    auto tap = touches[next++];
+                    tap.x *= replay_x_scale; tap.y *= replay_y_scale;
                     if (!send_touch(base,tap.phase,tap.x,tap.y,
                                     tap.phase==1 ? tap.x : last_x,tap.phase==1 ? tap.y : last_y))
                         return false;
                     last_x = tap.x; last_y = tap.y;
                 }
-                if (!can_draw_frame(base)) return false;
+                const auto after_input=std::chrono::steady_clock::now();
+                times.input=elapsed_ms(start,after_input);
+                if (!can_draw_frame(base,1.0f/60.0f,profile?&times:nullptr,pc_profile?frame:SIZE_MAX)) return false;
+                const auto before_swap=std::chrono::steady_clock::now();
                 if (frame + 1 < frames) {
                     std::string error;
                     if (!context->Swap(error)) { std::cerr << "display swap: " << error << '\n'; return false; }
-                    SDL_Delay(8);
+                    if (!profile) SDL_Delay(8);
                 }
+                const auto end=std::chrono::steady_clock::now();
+                times.present=elapsed_ms(before_swap,end);
+                times.total=elapsed_ms(start,end);
+                if(profile) samples.push_back(times);
+            }
+            if(profile && android) {
+                const auto stats=android->asset_io_stats();
+                std::cout << "asset_opens="<<stats.opens<<" direct_asset_bytes="<<stats.bytes_read
+                          <<" buffer_materializations="<<stats.materializations<<"\n";
+            }
+            if(profile) {
+                const auto low=std::min<std::size_t>(300,samples.size()-1);
+                report_timings(samples,0,samples.size(),"all");
+                report_timings(samples,low,samples.size(),"after_frame_300");
             }
             std::cout << "stock_frames_returned=" << frames << '\n';
         }
@@ -363,7 +381,9 @@ public:
         auto read = reinterpret_cast<ReadPixels>(context->GetProcAddress("glReadPixels"));
         if (!read) return false;
         std::array<std::uint32_t,64 * 64> pixels{};
-        read(448,238,64,64,0x1908,0x1401,pixels.data());
+        int drawable_w=0,drawable_h=0;
+        if(!context->DrawableSize(drawable_w,drawable_h) || drawable_w<64 || drawable_h<64) return false;
+        read((drawable_w-64)/2,(drawable_h-64)/2,64,64,0x1908,0x1401,pixels.data());
         std::size_t different = 0;
         for (const auto pixel : pixels) different += pixel != pixels.front();
         std::cout << "frame_center_nonuniform_pixels=" << different << " of " << pixels.size() << '\n';
@@ -405,6 +425,7 @@ public:
         const Word gate = GuestMachine::import_begin + 4 * bound.size();
         if (gate >= GuestMachine::import_end) return std::nullopt;
         const auto& name = entry.name;
+        bound_names.emplace(gate,name);
         if (!libc.bind(name, gate) && !guest.bind_import(gate, [this, name](GuestMachine& m) {
             return dispatch(name, m);
         })) return std::nullopt;
@@ -413,8 +434,6 @@ public:
     }
 
     bool dispatch(const std::string& name, GuestMachine& m) {
-        if (trace.size() == 20) trace.erase(trace.begin());
-        trace.push_back({name, m.read_register(30)});
         if (swordfare::platform::GuestLocale::has_import(name)) {
             if (locale->dispatch(name)) return true;
             failure = "guest locale call failed: " + name;
@@ -678,11 +697,64 @@ public:
                     {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),0,0,0});
     }
 
-    bool can_draw_frame(Word base, float delta = 1.0f / 60.0f) {
+    using Clock=std::chrono::steady_clock;
+    struct FrameTimes { double input=0, update=0, draw=0, present=0, total=0; };
+    static double elapsed_ms(Clock::time_point a,Clock::time_point b) {
+        return std::chrono::duration<double,std::milli>(b-a).count();
+    }
+    static void report_timings(const std::vector<FrameTimes>& samples,std::size_t first,
+                               std::size_t last,const char* label) {
+        std::vector<double> time;
+        time.reserve(last-first);
+        FrameTimes mean{};
+        double worst_update=0;
+        std::size_t worst_at=first;
+        for(std::size_t i=first;i<last;++i) {
+            const auto& x=samples[i];
+            if(x.update>worst_update){worst_update=x.update;worst_at=i;}
+            mean.input+=x.input;mean.draw+=x.draw;mean.update+=x.update;mean.present+=x.present;
+            time.push_back(x.total);
+        }
+        std::sort(time.begin(),time.end());
+        const auto n=time.size();
+        std::cout << "perf_"<<label<<" frames="<<n<<" p50_ms="<<time[n/2]
+                  <<" p95_ms="<<time[(n-1)*95/100]<<" p99_ms="<<time[(n-1)*99/100]
+                  <<" max_ms="<<time.back()<<" mean_input_ms="<<mean.input/n
+                  <<" mean_update_ms="<<mean.update/n<<" mean_draw_ms="<<mean.draw/n
+                  <<" mean_present_ms="<<mean.present/n<<" worst_update_frame="<<worst_at
+                  <<" worst_update_ms="<<worst_update<<"\n";
+    }
+
+    bool can_draw_frame(Word base, float delta = 1.0f / 60.0f,FrameTimes* profile=nullptr,std::size_t pc_frame=SIZE_MAX) {
         std::uint32_t bits;
         std::memcpy(&bits, &delta, sizeof bits);
-        return call("Native.updateApplication", 0, base + 0x508a4c, {jni_base,native_class}, {bits}, 400'000'000) &&
-               call("Native.drawApplication", 0, base + 0x508a68, {jni_base,native_class});
+        const auto start=profile?Clock::now():Clock::time_point{};
+        if (!call("Native.updateApplication", 0, base + 0x508a4c, {jni_base,native_class}, {bits}, 400'000'000))
+            return false;
+        const auto after_update=profile?Clock::now():Clock::time_point{};
+        if (pc_frame!=SIZE_MAX && elapsed_ms(start,after_update)>30.0) {
+            const auto report=guest.recent_pc_profile();
+            std::cout<<"pc_profile frame="<<pc_frame<<" update_ms="<<elapsed_ms(start,after_update)
+                     <<" ticksamples="<<report.total_samples<<" retained="<<report.retained_samples<<"\n";
+            std::size_t shown=0;
+            for (const auto& row:guest.recent_import_times()) {
+                if (shown++==10) break;
+                const auto n=bound_names.find(row.gate);
+                std::cout<<"  host_gate="<<(n==bound_names.end()?"JNI/VM":n->second)
+                         <<" calls="<<row.calls<<" ms="<<row.nanoseconds/1e6<<"\n";
+            }
+            for (const auto& sample:report.sites) {
+                if (sample.pc==0) break;
+                std::cout<<"  pc=0x"<<std::hex<<sample.pc<<std::dec<<" count="<<sample.count<<"\n";
+            }
+        }
+        if (!call("Native.drawApplication", 0, base + 0x508a68, {jni_base,native_class}))
+            return false;
+        if (profile) {
+            profile->update=elapsed_ms(start,after_update);
+            profile->draw=elapsed_ms(after_update,Clock::now());
+        }
+        return true;
     }
 
     bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y, Word id = 1) {
@@ -790,7 +862,6 @@ public:
     bool call(const char* phase, std::size_t index, Word address, std::array<Word, 8> args = {},
               std::array<Word, 8> floating = {}, Word tick_budget = 40'000'000) {
         failure.clear();
-        trace.clear();
         const auto result = guest.call(address, args, tick_budget, floating);
         if (result.status == CallStatus::returned) return true;
         std::cerr << phase << '[' << index << "] failed status=" << static_cast<int>(result.status)
@@ -798,13 +869,20 @@ public:
                   << " fault=0x" << result.fault_address << std::dec;
         if (!failure.empty()) std::cerr << ' ' << failure;
         std::cerr << '\n';
-        for (const auto& [name,lr] : trace) std::cerr << "  " << name << " lr=0x" << std::hex << lr << std::dec << '\n';
+        for (const auto& entry : guest.recent_imports()) {
+            const auto name=bound_names.find(entry.gate);
+            std::cerr << "  ";
+            if (name!=bound_names.end()) std::cerr << name->second;
+            else std::cerr << "gate 0x" << std::hex << entry.gate;
+            std::cerr << " lr=0x" << std::hex << entry.caller_lr << std::dec << '\n';
+        }
         return false;
     }
 
     GuestMachine guest;
     swordfare::platform::Bionic libc;
     std::map<std::string, Word> bound;
+    std::map<Word,std::string> bound_names;
     struct ThreadKey { Word destructor, value; };
     std::map<std::uint32_t,ThreadKey> keys;
     std::uint32_t next_key = 1;
@@ -826,7 +904,6 @@ public:
     bool privacy_consent = false, explicit_consent = false;
     std::filesystem::path preference_file;
     std::string failure;
-    std::vector<std::pair<std::string,Word>> trace;
 };
 
 using swordfare::loader::Plan;
@@ -858,46 +935,68 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
     return true;
 }
 
-bool load_guest_plugin(const std::filesystem::path& plan_path, Probe& runtime) {
-    std::ifstream input(plan_path,std::ios::binary);
-    if (!input) { std::cerr << "Could not open the selected guest plugin plan\n"; return false; }
-    auto plugin=swordfare::loader::read_plan(input);
-    if (plugin.base != 0x30000000) {
-        std::cerr << "Kiwi preview accepts one Android ARM64 guest plugin\n";
-        return false;
+bool load_guest_plugins(const char* directory,const char* single,Probe& runtime) {
+    std::vector<std::filesystem::path> paths;
+    if (directory) {
+        for (unsigned i=0;i<8;++i) {
+            auto entry=std::filesystem::path(directory)/(std::to_string(i)+".plan");
+            if (!std::filesystem::is_regular_file(entry) || std::filesystem::is_symlink(entry)) break;
+            paths.push_back(std::move(entry));
+        }
+    } else if (single) paths.emplace_back(single);
+    if (paths.empty()) { std::cerr << "No selected guest plugin plans\n"; return false; }
+    std::vector<Plan> plans;
+    plans.reserve(paths.size());
+    for (std::size_t i=0;i<paths.size();++i) {
+        std::ifstream input(paths[i],std::ios::binary);
+        if (!input) return false;
+        auto plan=swordfare::loader::read_plan(input);
+        if (plan.base!=0x30000000+i*(64ull<<20) || plan.basename.empty()) {
+            std::cerr << "Invalid Kiwi guest plan version or slot\n"; return false;
+        }
+        plans.push_back(std::move(plan));
     }
-    const auto missing=swordfare::loader::relocate_imports(plugin,[&](const Import& import)->std::optional<Word> {
-        if (import.type!=2 && !(import.type==0 && import.kind==1026)) return std::nullopt;
-        const auto& libc=swordfare::platform::Bionic::supported_imports();
-        const bool allowed=std::find(libc.begin(),libc.end(),import.name)!=libc.end() ||
-            swordfare::platform::has_guest_math_import(import.name) ||
-            swordfare::platform::has_guest_numeric_import(import.name);
-        if (!allowed) return std::nullopt;
-        auto qualified=import;
-        qualified.type=2; // Validated function JUMP_SLOT may be STT_NOTYPE under -nostdlib.
-        return runtime.resolve(qualified);
-    });
-    if (!missing.empty()) {
-        for (const auto& name : missing)
-            std::cerr << "unsupported Kiwi guest import: " << name << '\n';
-        return false;
+    std::vector<swordfare::loader::LinkModule> modules;
+    for (auto& plan:plans) {
+        modules.push_back({plan.basename,plan.soname,plan.needed,&plan,{}});
+        for (const auto& sym:plan.exports)
+            modules.back().exports.push_back({sym.name,sym.address,sym.size,sym.type});
     }
-    for (const auto& region : plugin.regions) {
-        if (!runtime.guest.map_region(region.address,region.bytes.size(),
-                                      {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
-                                      region.bytes.data(),region.bytes.size())) return false;
+    const auto order=swordfare::loader::link_modules(modules,
+        [](std::string_view name) {
+            return name=="libc.so" || name=="libm.so" || name=="libdl.so" || name=="libswordigo.so";
+        },
+        [&](const Import& imp)->std::optional<Word> {
+            if(imp.type!=2) return std::nullopt;
+            // Exact API verified against stock ARM64 IDA and dynamic symbols.
+            if(imp.name=="_ZNK5Caver7Vector25AngleEv") return runtime.image_base+0x539bb4;
+            const auto& libc=swordfare::platform::Bionic::supported_imports();
+            const bool allowed=std::find(libc.begin(),libc.end(),imp.name)!=libc.end() ||
+                swordfare::platform::has_guest_math_import(imp.name) ||
+                swordfare::platform::has_guest_numeric_import(imp.name);
+            return allowed ? runtime.resolve(imp) : std::nullopt;
+        });
+    for (const auto& plan:plans) {
+        for (const auto& region : plan.regions) {
+            if (!runtime.guest.map_region(region.address,region.bytes.size(),
+                                          {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
+                                          region.bytes.data(),region.bytes.size())) return false;
+        }
     }
     std::size_t callbacks=0;
-    for (const auto pc : plugin.initializers) {
-        if (!runtime.call("guest-plugin-init",callbacks++,pc,{}, {}, 10'000'000)) return false;
+    for (const auto i:order) {
+        const auto& plugin=plans[i];
+        for (const auto pc:plugin.initializers) {
+            if (!runtime.call("guest-plugin-init",callbacks++,pc,{}, {}, 10'000'000)) return false;
+        }
     }
     if (const auto expected=std::getenv("SWORDF_TEST_MOD_INIT_RESULT")) {
         char* end=nullptr;
         const auto value=std::strtoull(expected,&end,0);
-        if (!*expected || *end || !callbacks || runtime.guest.read_register(0)!=value)
-            return false;
+        if (!*expected || *end || !callbacks || runtime.guest.read_register(0)!=value) return false;
     }
-    std::cout << "kiwi_guest_lifecycle_callbacks=" << callbacks << '\n';
+    std::cout << "kiwi_guest_modules=" << plans.size()
+              << " kiwi_guest_lifecycle_callbacks=" << callbacks << '\n';
     return true;
 }
 
@@ -1057,8 +1156,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("JNI diagnostic needs precreated private files/cache directories");
             if (!runtime.try_android_start(image.base)) return 1;
             std::cout << "stock_jni_setup_application_returned=true\n";
-            if (const auto plugin=std::getenv("SWORDF_DEV_PLUGIN_PLAN"))
-                if (!load_guest_plugin(plugin,runtime)) return 1;
+            const auto plugin_dir=std::getenv("SWORDF_DEV_PLUGIN_DIR");
+            const auto plugin=std::getenv("SWORDF_DEV_PLUGIN_PLAN");
+            if ((plugin_dir || plugin) && !load_guest_plugins(plugin_dir,plugin,runtime)) return 1;
             if (draw) {
                 if (!runtime.view_and_frame(image.base, play, smoke ? 120 : 1)) return 1;
                 std::cout << "stock_first_frame_and_quit_returned=true\n";

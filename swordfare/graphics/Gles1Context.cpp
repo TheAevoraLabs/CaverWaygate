@@ -71,7 +71,11 @@ SDL_FunctionPointer Gles1Context::GetProcAddress(const char* name) const {
     if (!context_ || SDL_GL_GetCurrentContext() != context_ || !name ||
         std::strncmp(name, "gl", 2) != 0 || !name[2] || name[2] == 'X')
         return nullptr;
-    return SDL_GL_GetProcAddress(name);
+    const auto found = procs_.find(name);
+    if (found != procs_.end()) return found->second;
+    const auto proc = SDL_GL_GetProcAddress(name);
+    if (proc) procs_.emplace(name, proc);
+    return proc;
 }
 
 SDL_WindowID Gles1Context::WindowId() const {

@@ -18,6 +18,19 @@ struct ImportTransition {
     std::uint64_t gate;
     std::uint64_t caller_lr;
 };
+struct ImportTime { std::uint64_t gate, calls, nanoseconds; };
+struct PcSample {
+    std::uint64_t pc;
+    std::uint32_t count;
+};
+
+struct PcProfile {
+    std::uint64_t total_samples = 0;
+    std::size_t retained_samples = 0;
+    // Exact counts for the retained window, most frequent first.
+    std::vector<PcSample> sites;
+};
+
 struct CallResult {
     CallStatus status;
     std::uint64_t value = 0;
@@ -36,6 +49,9 @@ public:
     static constexpr Address import_end = import_begin + 0x10000;
 
     GuestMachine();
+    // Optional Dynarmic table for immutable, fully mapped RW pages below
+    // 4 GiB. Off by default. All other accesses keep checked callbacks.
+    explicit GuestMachine(bool enable_rw_page_table);
     ~GuestMachine();
     GuestMachine(const GuestMachine&) = delete;
     GuestMachine& operator=(const GuestMachine&) = delete;
@@ -67,6 +83,13 @@ public:
     // At most 24 most recent attempted host dispatches, oldest first.
     // Cleared on a new top-level call. Contains guest addresses only.
     std::vector<ImportTransition> recent_imports() const;
+
+    // 0 disables sampling. Otherwise request stops at guest tick intervals;
+    // Dynarmic stops at JIT block boundaries. Cannot change during a call.
+    bool set_profile_slice(std::uint64_t guest_ticks);
+    // Last top-level call only. Retains the last 512 budget-stop guest PCs.
+    PcProfile recent_pc_profile() const;
+    std::vector<ImportTime> recent_import_times() const;
 
     // Successful/failed calls share guest mappings and TLS. Every top-level
     // call starts with reset integer/FP state and the configured SP.

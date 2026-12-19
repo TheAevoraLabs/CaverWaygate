@@ -25,11 +25,20 @@ struct Import {
     std::string name;
 };
 
+struct PlanExport {
+    std::string name;
+    std::uint64_t address, size;
+    std::uint8_t type;
+};
+
 struct Plan {
     std::uint64_t base = 0;
     std::vector<Region> regions;
     std::vector<Import> imports;
     std::vector<std::uint64_t> initializers;
+    std::string basename, soname;
+    std::vector<std::string> needed;
+    std::vector<PlanExport> exports;
 };
 
 using ResolveImport = std::function<std::optional<std::uint64_t>(const Import&)>;

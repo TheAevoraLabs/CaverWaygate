@@ -8,6 +8,7 @@ use crate::library::{
     ForeignModAction, LaunchOutcome, LaunchStatus, Library, NativeModWarning, SessionCommand,
 };
 use crate::scenery::Dusk;
+use crate::swordfare::Resolution;
 use gpui::{prelude::*, *};
 use horizon_launcher_scenery::glass;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -31,6 +32,7 @@ enum CommandUi {
     LaunchProfile(usize),
     Runtime(bool),
     Native(Change),
+    SwordfareResolution(Resolution),
     Budget(u16),
     GpuTrace(bool),
     DebugTools(bool),
@@ -313,6 +315,13 @@ impl Home {
                 self.message = match self.lib.set_engine_settings(change) {
                     Ok(()) => "Saved for the next game launch".into(),
                     Err(err) => format!("Could not save engine settings: {err}"),
+                };
+                return;
+            }
+            SwordfareResolution(resolution) => {
+                self.message = match self.lib.set_swordfare_resolution(resolution) {
+                    Ok(()) => "Launch resolution saved for the next Swordfare session".into(),
+                    Err(err) => format!("Could not save launch resolution: {err}"),
                 };
                 return;
             }
@@ -721,7 +730,7 @@ impl Home {
         let disabled = self.stop.is_some()
             && matches!(
                 op,
-                Native(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Runtime(_)
+                Native(_) | SwordfareResolution(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Runtime(_)
             );
         let base = div()
             .id(id)
@@ -1040,10 +1049,25 @@ impl Render for Home {
                     .child(self.button("Open profile", Folder, false, cx)));
             }
             6 if self.engine_tab && swordfare => {
-                page = page.child(section(
-                    "Swordfare runtime",
-                    "Nightly and Light engines, ReCaver renderers and Java options do not apply to Swordfare.",
-                ));
+                let resolution = p.swordfare.as_ref().map(|profile| profile.resolution);
+                page = page
+                    .child(section(
+                        "Swordfare runtime",
+                        "Uses the original Android engine. ReCaver display and renderer options don’t apply.",
+                    ))
+                    .child(section(
+                        "Launch resolution",
+                        "Sets the game window size at launch, not an in-game render-scale setting.",
+                    ))
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        [
+                            ("Performance · 640 × 360", Resolution::Compact),
+                            ("Default · 960 × 540", Resolution::Default),
+                            ("Sharp · 1280 × 720", Resolution::Sharp),
+                        ].into_iter().map(|(label, size)| {
+                            self.button(label, SwordfareResolution(size), resolution == Some(size), cx)
+                        }),
+                    ));
             }
             0 => {
                 page = page

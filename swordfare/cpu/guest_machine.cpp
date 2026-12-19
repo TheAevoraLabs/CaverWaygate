@@ -4,6 +4,7 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <iterator>
@@ -25,6 +26,12 @@ constexpr std::uint64_t guest_limit = 1ull << 48;
 constexpr VAddr callback_return = GuestMachine::return_address + 4;
 constexpr VAddr reserved_end = GuestMachine::import_end;
 constexpr std::size_t import_trace_capacity = 24;
+constexpr std::size_t pc_sample_capacity = 512;
+constexpr std::size_t page_bits = 12;
+constexpr std::size_t table_address_bits = 32;
+constexpr VAddr page_size = VAddr{1} << page_bits;
+constexpr VAddr table_limit = VAddr{1} << table_address_bits;
+constexpr std::size_t page_count = table_limit / page_size;
 
 enum class Access { read, write, execute };
 
@@ -52,12 +59,21 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     mutable std::array<View, 3> views{};
     std::map<VAddr, Import> imports;
     Dynarmic::ExclusiveMonitor monitor{1};
+    // The JIT is destroyed first, before the stable owning table or buffers.
+    std::vector<void*> rw_pages;
     std::unique_ptr<Jit> jit;
     std::uint64_t tls = 0;
     std::uint64_t tls_readonly = 0;
     VAddr stack_top = 0;
     std::uint64_t ticks = 0;
     std::uint64_t start_ticks = 0;
+    std::uint64_t profile_slice = 0;
+    std::uint64_t profile_ticks_left = UINT64_MAX;
+    std::uint64_t profile_samples = 0;
+    std::map<VAddr, ImportTime> import_times;
+    std::size_t profile_next = 0;
+    std::size_t profile_retained = 0;
+    std::array<VAddr, pc_sample_capacity> profile_pcs{};
     std::optional<VAddr> gate;
     std::optional<CallStatus> stop;
     VAddr fault_address = 0;
@@ -72,14 +88,34 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     std::optional<Scheduled> scheduled;
     std::vector<Continuation> continuations;
 
-    Impl() {
+    explicit Impl(bool enable_rw_page_table) : rw_pages(enable_rw_page_table ? page_count : 0) {
         Dynarmic::A64::UserConfig config{};
         config.callbacks = this;
         config.global_monitor = &monitor;
         config.check_halt_on_memory_access = true;
+        if (!rw_pages.empty()) {
+            config.page_table = rw_pages.data();
+            config.page_table_address_space_bits = table_address_bits;
+            config.silently_mirror_page_table = false;
+            config.detect_misaligned_access_via_page_table = 8 | 16 | 32 | 64 | 128;
+            config.only_detect_misalignment_via_page_table_on_page_boundary = true;
+            // Do not enable fastmem, page pointer masking, absolute offsets,
+            // or fast inline exclusives.
+        }
         config.tpidr_el0 = &tls;
         config.tpidrro_el0 = &tls_readonly;
         jit = std::make_unique<Jit>(config);
+    }
+
+    void publish_rw_pages(VAddr base, Region& region) noexcept {
+        const auto& permission = region.permissions;
+        if (rw_pages.empty() || base >= table_limit || !permission.read ||
+            !permission.write || permission.execute)
+            return;
+        const auto end = std::min(base + region.bytes.size(), table_limit);
+        const auto first = (base + page_size - 1) & ~(page_size - 1);
+        for (VAddr page = first; page + page_size <= end; page += page_size)
+            rw_pages[page / page_size] = region.bytes.data() + (page - base);
     }
 
     View find_view(VAddr addr, Access access) const {
@@ -296,12 +332,25 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
         }
     }
 
-    void AddTicks(std::uint64_t used) override { ticks -= std::min(used, ticks); }
-    std::uint64_t GetTicksRemaining() override { return ticks; }
+    void record_sample(VAddr pc) {
+        if (is_gate(pc)) return;
+        if (profile_samples != UINT64_MAX) ++profile_samples;
+        profile_pcs[profile_next] = pc;
+        profile_next = (profile_next + 1) % profile_pcs.size();
+        profile_retained = std::min(profile_retained + 1, profile_pcs.size());
+    }
+
+    void AddTicks(std::uint64_t used) override {
+        ticks -= std::min(used, ticks);
+        if (profile_slice) profile_ticks_left -= std::min(used, profile_ticks_left);
+    }
+    std::uint64_t GetTicksRemaining() override { return std::min(ticks, profile_ticks_left); }
     std::uint64_t GetCNTPCT() override { return start_ticks - ticks; }
 };
 
-GuestMachine::GuestMachine() : impl_(std::make_unique<Impl>()) {}
+GuestMachine::GuestMachine() : GuestMachine(false) {}
+GuestMachine::GuestMachine(bool enable_rw_page_table)
+    : impl_(std::make_unique<Impl>(enable_rw_page_table)) {}
 GuestMachine::~GuestMachine() = default;
 
 bool GuestMachine::map_region(Address base, std::size_t size, Permissions permissions,
@@ -319,7 +368,8 @@ bool GuestMachine::map_region(Address base, std::size_t size, Permissions permis
     try {
         auto region = std::make_unique<Impl::Region>(Impl::Region{permissions, std::vector<std::uint8_t>(size)});
         if (byte_count) std::memcpy(region->bytes.data(), bytes, byte_count);
-        impl_->regions.emplace(base, std::move(region));
+        const auto inserted = impl_->regions.emplace(base, std::move(region));
+        impl_->publish_rw_pages(base, *inserted.first->second);
     } catch (const std::exception&) {
         return false;
     }
@@ -408,12 +458,45 @@ std::vector<ImportTransition> GuestMachine::recent_imports() const {
     return result;
 }
 
+bool GuestMachine::set_profile_slice(std::uint64_t guest_ticks) {
+    if (impl_->running) return false;
+    impl_->profile_slice = guest_ticks;
+    return true;
+}
+
+PcProfile GuestMachine::recent_pc_profile() const {
+    const auto& m = *impl_;
+    PcProfile result{m.profile_samples, m.profile_retained, {}};
+    std::map<VAddr, std::uint32_t> counts;
+    const auto begin = (m.profile_next + m.profile_pcs.size() - m.profile_retained) % m.profile_pcs.size();
+    for (std::size_t i = 0; i < m.profile_retained; ++i)
+        ++counts[m.profile_pcs[(begin + i) % m.profile_pcs.size()]];
+    result.sites.reserve(counts.size());
+    for (const auto& [pc, count] : counts) result.sites.push_back({pc, count});
+    std::sort(result.sites.begin(), result.sites.end(), [](const auto& a, const auto& b) {
+        return a.count != b.count ? a.count > b.count : a.pc < b.pc;
+    });
+    return result;
+}
+
+std::vector<ImportTime> GuestMachine::recent_import_times() const {
+    std::vector<ImportTime> rows;
+    for (const auto& row : impl_->import_times) rows.push_back(row.second);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.nanoseconds > b.nanoseconds;
+    });
+    return rows;
+}
+
 CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
                                std::uint64_t tick_budget,
                                std::array<std::uint64_t, 8> scalar_fp_bits) {
     auto& m = *impl_;
     if (m.running) return {CallStatus::busy, 0, entry};
     m.import_trace_next = m.import_trace_size = 0;
+    m.profile_samples = m.profile_next = m.profile_retained = 0;
+    if (m.profile_slice || !m.import_times.empty()) m.import_times.clear();
+    m.profile_ticks_left = m.profile_slice ? m.profile_slice : UINT64_MAX;
     if (!m.stack_top) return {CallStatus::invalid_thread, 0, entry};
     if (entry % 4 || !m.allowed(entry, 4, Access::execute))
         return {CallStatus::invalid_entry, 0, entry, entry};
@@ -446,6 +529,17 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
         const auto pc = m.jit->GetPC();
         if (m.stop) return {*m.stop, 0, m.fault_pc.value_or(pc), m.fault_address};
         if (m.gate == return_address) return {CallStatus::returned, read_register(0), return_address};
+        if (!m.profile_ticks_left) {
+            if (!m.gate) {
+                m.record_sample(pc);
+                m.profile_ticks_left = m.profile_slice;
+                if (m.ticks) continue;
+                break;
+            }
+            // A real import/return stop is not a guest instruction sample,
+            // but must be serviced before beginning the next interval.
+            m.profile_ticks_left = m.profile_slice;
+        }
         if (!m.gate || !m.ticks) break;
         const auto address = *m.gate;
         m.gate.reset();
@@ -464,7 +558,16 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
         --m.ticks; // Also bound chains of host gates.
         try {
             m.dispatching = true;
+            using Clock = std::chrono::steady_clock;
+            const auto started = m.profile_slice ? Clock::now() : Clock::time_point{};
             const bool ok = completed ? completed(*this) : m.imports.at(address)(*this);
+            if (m.profile_slice) {
+                const auto duration=Clock::now()-started;
+                auto& row=m.import_times[address];
+                row.gate=address;
+                ++row.calls;
+                row.nanoseconds+=std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+            }
             m.dispatching = false;
             if (!ok) return {CallStatus::import_failed, 0, address};
         } catch (...) {

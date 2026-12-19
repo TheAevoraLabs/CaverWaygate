@@ -102,15 +102,17 @@ fn run() -> Result<()> {
     let first = args.next().ok_or(USAGE)?;
     if first == "--write-plugin-plan" {
         let plugin = args.next().ok_or("Expected selected ARM64 plugin .so")?;
-        if args.next().is_some() { return Err("Expected exactly one plugin path".into()); }
-        let mut file = File::open(plugin)?;
+        let slot=match args.next(){Some(value)=>value.to_str().ok_or("Invalid plugin slot")?.parse::<u64>()?,None=>0};
+        if slot>7 || args.next().is_some() { return Err("Expected plugin SLOT in 0..7".into()); }
+        let name=Path::new(&plugin).file_name().and_then(|p|p.to_str()).ok_or("Invalid plugin filename")?;
+        let mut file = File::open(&plugin)?;
         let mut data = Vec::new();
         Read::by_ref(&mut file).take(LIB_LIMIT + 1).read_to_end(&mut data)?;
         if data.len() as u64 > LIB_LIMIT { return Err("Plugin ELF exceeds 64 MiB".into()); }
-        let mut image = elf::load(&data,0x3000_0000)?;
-        image.add_plugin_entrypoint(&data)?;
+        let mut image = elf::load(&data,0x3000_0000+slot*(64<<20))?;
+        image.collect_plugin_exports(&data)?;
         let mut output = std::io::BufWriter::new(std::io::stdout().lock());
-        image.write_plan(&mut output)?;
+        image.write_plugin_plan(&mut output,name)?;
         output.flush()?;
         return Ok(());
     }

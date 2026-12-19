@@ -89,6 +89,7 @@ struct GuestGles1::Impl {
     unsigned tex = 0;
     size_t unpack = 4;
     std::array<Client, 11> a;
+    std::array<std::vector<unsigned char>, 11> updated;
     template<class F> F proc(const char* name) const {
         return reinterpret_cast<F>(ctx.GetProcAddress(name));
     }
@@ -117,11 +118,12 @@ struct GuestGles1::Impl {
     bool stage(GuestMachine& g, size_t first, size_t last) {
         // Allocate/copy all client-side ranges before changing any native pointer.
         // Keep the first index unchanged so a mix of VBO and CPU arrays works.
-        std::array<std::vector<unsigned char>,11> updated;
         size_t total=0;
+        bool clientMemory=false;
         for(size_t i=0;i<a.size();++i) {
             const Client& c=a[i];
             if(!c.enabled || c.vbo) continue;
+            clientMemory=true;
             const auto w=width(c.type)*size_t(c.n);
             const auto step=c.stride ? size_t(c.stride) : w;
             if(!w || !step || last>(limit-w)/step) return false;
@@ -131,6 +133,7 @@ struct GuestGles1::Impl {
             updated[i].resize(end);
             if(!read(g,c.ptr+offset,updated[i].data()+offset,end-offset)) return false;
         }
+        if(!clientMemory) return true;
         bool ok=true;
         for(size_t i=0;i<a.size() && ok;++i) {
             auto& c=a[i];

@@ -23,6 +23,8 @@ fn write_plan(preflight: &Path, archive: &Path) -> Result<ExitStatus> {
 }
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const PLUGIN_DIR_ENV: &str = "SWORDF_DEV_PLUGIN_DIR";
+const MAX_PLUGIN_SLOTS: usize = 8;
 const PLUGIN_PLAN_ENV: &str = "SWORDF_DEV_PLUGIN_PLAN";
 const ASSETS_ENV: &str = "SWORDF_DEV_SELECTED_ASSETS";
 const MAX_PLAN: u64 = 128 << 20;
@@ -37,15 +39,19 @@ fn trusted_executable(path: &Path) -> Result<PathBuf> {
 
 fn clean_command(path: &Path) -> Command {
     let mut command = Command::new(path);
-    command.env_remove(PLUGIN_PLAN_ENV).env_remove(ASSETS_ENV);
+    command.env_remove(PLUGIN_PLAN_ENV).env_remove(PLUGIN_DIR_ENV).env_remove(ASSETS_ENV);
     command
 }
 
-fn capture_plan(preflight: &Path, mode: &str, input: &Path, file: &mut File) -> Result<()> {
-    let mut child = clean_command(preflight)
-        .arg(mode).arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
-    let copy = io::copy(&mut child.stdout.take().unwrap().take(MAX_PLAN + 1), file);
-    if !matches!(&copy, Ok(bytes) if *bytes <= MAX_PLAN) {
+fn capture_plan(preflight: &Path, mode: &str, input: &Path, slot: Option<usize>, file: &mut File, limit: u64) -> Result<u64> {
+    let mut command = clean_command(preflight);
+    command.arg(mode).arg(input).stdin(Stdio::null()).stdout(Stdio::piped());
+    if let Some(slot) = slot {
+        command.arg(slot.to_string());
+    }
+    let mut child = command.spawn()?;
+    let copy = io::copy(&mut child.stdout.take().unwrap().take(limit + 1), file);
+    if !matches!(&copy, Ok(bytes) if *bytes <= limit) {
         let _ = child.kill();
         let _ = child.wait();
         return Err("could not capture bounded preflight plan".into());
@@ -54,11 +60,12 @@ fn capture_plan(preflight: &Path, mode: &str, input: &Path, file: &mut File) -> 
     if !status.success() {
         return Err(format!("preflight {mode} failed: {status}").into());
     }
-    if copy? == 0 {
+    let bytes = copy?;
+    if bytes == 0 {
         return Err(format!("preflight {mode} emitted no plan").into());
     }
     file.seek(SeekFrom::Start(0))?;
-    Ok(())
+    Ok(bytes)
 }
 
 fn private_dir_builder() -> DirBuilder {
@@ -126,26 +133,39 @@ fn run_kiwi(
         return Err("APK must be a regular input file".into());
     }
     let package = sre_package::stage_kiwi_zip(archive)?;
-    let plugin_plan = match package.guest_libraries.as_slice() {
-        [] => None,
-        [library] => {
-            let mut file = tempfile::Builder::new().prefix("sre-guest-plan-").tempfile()?;
-            capture_plan(&preflight, "--write-plugin-plan", &package.path().join(library), file.as_file_mut())?;
-            Some(file)
+    if package.guest_libraries.len() > MAX_PLUGIN_SLOTS {
+        return Err("preview supports at most eight selected ARM64 libraries".into());
+    }
+    let plan_dir = if package.guest_libraries.is_empty() {
+        None
+    } else {
+        let directory = tempfile::Builder::new().prefix("sre-guest-plans-").tempdir()?;
+        let mut manifest = OpenOptions::new().write(true).create_new(true)
+            .open(directory.path().join("slots.tsv"))?;
+        let mut remaining = MAX_PLAN;
+        for (slot, library) in package.guest_libraries.iter().enumerate() {
+            let mut plan = OpenOptions::new().write(true).create_new(true)
+                .open(directory.path().join(format!("{slot}.plan")))?;
+            remaining -= capture_plan(&preflight, "--write-plugin-plan", &package.path().join(library),
+                Some(slot), &mut plan, remaining)?;
+            writeln!(manifest, "{slot}\t{}", library.display())?;
         }
-        _ => return Err("preview supports at most one selected ARM64 library".into()),
+        Some(directory)
     };
     let mut stock_plan = tempfile::tempfile()?;
-    capture_plan(&preflight, "--write-runner-plan", &apk, &mut stock_plan)?;
+    capture_plan(&preflight, "--write-runner-plan", &apk, None, &mut stock_plan, MAX_PLAN)?;
     let state = fresh_state(&state, &package.id)?;
     let mut command = clean_command(&runner);
     command.arg(mode).arg(assets).arg(state).stdin(Stdio::from(stock_plan))
         .env(ASSETS_ENV, package.path());
-    if let Some(file) = &plugin_plan {
-        command.env(PLUGIN_PLAN_ENV, file.path());
+    if let Some(directory) = &plan_dir {
+        command.env(PLUGIN_DIR_ENV, directory.path());
+        if package.guest_libraries.len() == 1 {
+            command.env(PLUGIN_PLAN_ENV, directory.path().join("0.plan"));
+        }
     }
     let status = command.status()?;
-    drop(plugin_plan);
+    drop(plan_dir);
     drop(package);
     Ok(status)
 }
