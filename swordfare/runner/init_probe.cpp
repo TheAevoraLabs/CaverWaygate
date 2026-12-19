@@ -378,14 +378,14 @@ public:
         const Word cache = android->make_string("cache");
         const auto env = jni_base;
         if (!files || !cache) return false;
-        return call("Native.setFilesDir", 0, base + 0x507ad0, {env,native_class,files}) &&
-               call("Native.setCacheDir", 0, base + 0x507bf4, {env,native_class,cache}) &&
-               call("Native.setAssetManager", 0, base + 0x507d18,
+        return call("Native.setFilesDir", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setFilesDir"), {env,native_class,files}) &&
+               call("Native.setCacheDir", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setCacheDir"), {env,native_class,cache}) &&
+               call("Native.setAssetManager", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setAssetManager"),
                     {env,native_class,android->asset_manager()}) &&
-               call("Native.handleApplicationLaunch", 0, base + 0x508604, {env,native_class}) &&
-               call("MusicPlayer.initMusicPlayer", 0, base + 0x50b580, {env,music_object}) &&
-               call("Native.setupNativeInterface", 0, base + 0x507a7c, {env,native_class}) &&
-               call("Native.setupApplication", 0, base + 0x507df4, {env,native_class});
+               call("Native.handleApplicationLaunch", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleApplicationLaunch"), {env,native_class}) &&
+               call("MusicPlayer.initMusicPlayer", 0, jni_entry(base,"Java_com_touchfoo_swordigo_MusicPlayer_initMusicPlayer"), {env,music_object}) &&
+               call("Native.setupNativeInterface", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setupNativeInterface"), {env,native_class}) &&
+               call("Native.setupApplication", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setupApplication"), {env,native_class});
     }
 
     bool save_preferences() {
@@ -408,9 +408,9 @@ public:
             // An offline desktop has zero restored entitlements. Publish the
             // original lifecycle completion without reporting any purchases
             // or changing the game's entitlement decisions.
-            call("Native.startedRestoringPurchases",0,base+0x509ca8,{env,native_class}) &&
-            call("Native.finishedRestoringPurchases",0,base+0x509cbc,{env,native_class}) &&
-            call("Native.applicationDidBecomeActive", 0, base + 0x508c54, {env,native_class});
+            call("Native.startedRestoringPurchases",0,jni_entry(base,"Java_com_touchfoo_swordigo_Native_startedRestoringPurchases"),{env,native_class}) &&
+            call("Native.finishedRestoringPurchases",0,jni_entry(base,"Java_com_touchfoo_swordigo_Native_finishedRestoringPurchases"),{env,native_class}) &&
+            call("Native.applicationDidBecomeActive", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_applicationDidBecomeActive"), {env,native_class});
     }
 
     bool view_and_frame(Word base, bool interactive, std::size_t frames) {
@@ -533,7 +533,7 @@ public:
         }
         std::string error;
         if (!context->Swap(error)) { std::cerr << "display swap: " << error << '\n'; return false; }
-        if (!call("Native.handleApplicationQuit", 0, base + 0x508614, {env,native_class}))
+        if (!call("Native.handleApplicationQuit", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleApplicationQuit"), {env,native_class}))
             return false;
         return true;
     }
@@ -589,8 +589,9 @@ public:
             const auto handle=m.read_register(0);
             std::string symbol;
             if (!get_string(m,m.read_register(1),symbol,256)) return m.write_register(0,0);
-            const auto addr=(handle==dl_hook_token || !handle) ? gameplay_hooks.resolve(symbol) :
-                handle==dl_stock_token ? gameplay_hooks.stock_symbol(symbol) : std::optional<Word>{};
+            std::optional<Word> addr;
+            if (!handle || handle==dl_stock_token) addr=gameplay_hooks.stock_symbol(symbol);
+            if (!addr && (!handle || handle==dl_hook_token)) addr=gameplay_hooks.resolve(symbol);
             return m.write_register(0,addr.value_or(0));
         }
         if (name=="dlclose") {
@@ -875,6 +876,23 @@ public:
         return m.write_register(0, 0);
     }
 
+    bool retain_stock_jni(const swordfare::loader::Plan& image) {
+        jni_stock_base=image.base;
+        for (const auto& symbol:image.exports) {
+            if (symbol.type!=2 || symbol.name.compare(0,26,"Java_com_touchfoo_swordigo")!=0) continue;
+            const auto [it,inserted]=stock_jni.emplace(symbol.name,symbol.address);
+            if (!inserted && it->second!=symbol.address) return false;
+        }
+        return !stock_jni.empty();
+    }
+
+    Word jni_entry(Word base,std::string_view name) const {
+        const auto it=stock_jni.find(name);
+        if (base!=jni_stock_base || it==stock_jni.end())
+            throw std::runtime_error("Missing verified stock JNI export: "+std::string(name));
+        return it->second;
+    }
+
     bool resize(Word base) {
         int width = 0, height = 0;
         std::string error;
@@ -883,7 +901,7 @@ public:
             if (!context->SetCanvas(100,100,error)) return false;
         }
         if (!context->RenderSize(width,height)) return false;
-        return call("Native.setApplicationViewSize", 0, base + 0x508764,
+        return call("Native.setApplicationViewSize", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_setApplicationViewSize"),
                     {jni_base,native_class,static_cast<Word>(width),static_cast<Word>(height),tablet_hud?1ull:0ull,0,0});
     }
 
@@ -930,7 +948,7 @@ public:
         std::memcpy(&bits, &delta, sizeof bits);
         const auto start=profile?Clock::now():Clock::time_point{};
         if (!game_update_callbacks(SWORDF_SRE_BEFORE_UPDATE_V1,bits)) return false;
-        if (!call("Native.updateApplication", 0, base + 0x508a4c, {jni_base,native_class}, {bits}, 400'000'000))
+        if (!call("Native.updateApplication", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_updateApplication"), {jni_base,native_class}, {bits}, 400'000'000))
             return false;
         const auto after_update=profile?Clock::now():Clock::time_point{};
         if (pc_frame!=SIZE_MAX && elapsed_ms(start,after_update)>30.0) {
@@ -950,7 +968,7 @@ public:
             }
         }
         if (!game_update_callbacks(SWORDF_SRE_AFTER_UPDATE_V1,bits)) return false;
-        if (!call("Native.drawApplication", 0, base + 0x508a68, {jni_base,native_class}))
+        if (!call("Native.drawApplication", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_drawApplication"), {jni_base,native_class}))
             return false;
         if (profile) {
             profile->update=elapsed_ms(start,after_update);
@@ -971,7 +989,7 @@ public:
             return result;
         };
         const double time = static_cast<double>(SDL_GetTicksNS()) / 1e9;
-        return call("Native.handleTouchEvent", 0, base + 0x508d08,
+        return call("Native.handleTouchEvent", 0, jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleTouchEvent"),
                     {jni_base,native_class,phase,id,phase==1 ? 1u:0u},
                     {bits(time),bits(x),bits(y),bits(previous_x),bits(previous_y)});
     }
@@ -1121,7 +1139,7 @@ public:
                         continue;
                     }
                     if (pressed && event.key.key==SDLK_ESCAPE &&
-                        !call("Native.handleBackButtonPress",0,base+0x508df0,{jni_base,native_class}))
+                        !call("Native.handleBackButtonPress",0,jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleBackButtonPress"),{jni_base,native_class}))
                         return false;
                     for (std::size_t i=0;i<keyboard.size();++i) {
                         auto& key=keyboard[i];
@@ -1234,6 +1252,8 @@ public:
     struct ThreadKey { Word destructor, value; };
     std::map<std::uint32_t,ThreadKey> keys;
     std::uint32_t next_key = 1;
+    std::map<std::string_view,Word,std::less<>> stock_jni;
+    Word jni_stock_base=0;
     std::vector<Cleanup> atexit_;
     std::vector<std::array<Word,4>> fork_callbacks_;
     std::map<Word, unsigned> locks;
@@ -1264,8 +1284,8 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
                             const std::filesystem::path& assets = {},
                             const std::filesystem::path& state = {}, bool visible = false) {
     if (!runtime.initialize_memory()) throw std::runtime_error("could not map runner memory");
-    if (with_jni && !runtime.prepare_android(assets,state,visible))
-        throw std::runtime_error("could not build Android JNI tables");
+    if (with_jni && (!runtime.retain_stock_jni(image) || !runtime.prepare_android(assets,state,visible)))
+        throw std::runtime_error("could not build Android JNI tables from verified stock exports");
     const auto missing = swordfare::loader::relocate_imports(image,[&](const Import& import) {
         return runtime.resolve(import);
     });
@@ -1326,11 +1346,12 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
                    swordfare::sre::GameplayHooks::runtime_library(name);
         },
         [&](const Import& imp)->std::optional<Word> {
-            if(imp.type!=2) return std::nullopt;
-            if(imp.name=="swordfare_sre_subscribe_v1") return sre_subscribe_gate;
-            if (const auto hook=runtime.gameplay_hooks.resolve(imp.name)) return hook;
-            // Exact API verified against stock ARM64 IDA and dynamic symbols.
-            if(imp.name=="_ZNK5Caver7Vector25AngleEv") return runtime.image_base+0x539bb4;
+            if (imp.type==2) {
+                if (imp.name=="swordfare_sre_subscribe_v1") return sre_subscribe_gate;
+                if (const auto hook=runtime.gameplay_hooks.resolve(imp.name)) return hook;
+            }
+            if (const auto stock_export=runtime.gameplay_hooks.stock_symbol(imp.name,imp.type)) return stock_export;
+            if (imp.type!=2) return std::nullopt;
             const auto& libc=swordfare::platform::Bionic::supported_imports();
             const bool allowed=std::find(libc.begin(),libc.end(),imp.name)!=libc.end() ||
                 std::find(plugin_platform_functions.begin(),plugin_platform_functions.end(),imp.name)!=plugin_platform_functions.end() ||
@@ -1444,7 +1465,7 @@ public:
     }
     swordfare::abi::Outcome stop() override {
         if (faulted_ || !initialized_) return {}; // The process owns and releases host resources.
-        if (!runtime_.call("Native.handleApplicationQuit",0,image_.base+0x508614,{jni_base,runtime_.native_class}) ||
+        if (!runtime_.call("Native.handleApplicationQuit",0,runtime_.jni_entry(image_.base,"Java_com_touchfoo_swordigo_Native_handleApplicationQuit"),{jni_base,runtime_.native_class}) ||
             !run_registered_cleanup(runtime_)) return {7,"Stock shutdown did not finish"};
         initialized_=false;
         return {};

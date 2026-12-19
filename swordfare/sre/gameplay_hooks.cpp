@@ -15,28 +15,15 @@ constexpr Word stock_handle=0x7ffffff10000;
 constexpr Word handle_start=0x7ffffff20000;
 constexpr char library_name[]="libswordigo.so";
 constexpr char support_text[]="Swordfare ARM64 gameplay hooks (scoped compatibility)";
-struct Symbol { std::string_view name; Word offset,size; };
-// Swordigo 1.4.13 build 49, from its dynamic symbol table. The stock
-// preflight verifies the complete input image before the runner maps it.
-constexpr Symbol targets[]{
-    {"_ZNK5Caver7Vector25AngleEv",0x539bb4,0x5c},
-    {"_ZN5Caver19GameSceneController6UpdateEf",0x4265e8,0x7c4},
-    {"_ZN5Caver19GameSceneController12UpdateTargetEv",0x426dac,0xb0},
-    {"_ZN5Caver19GameSceneController12BeginCastingERKN5boost10shared_ptrINS_5SkillEEE",0x4281fc,0xc90},
-    {"_ZN5Caver19GameSceneController12CanCastSkillERKN5boost10shared_ptrINS_5SkillEEE",0x429034,0x2c},
-    {"_ZN5Caver10CaverShell10TouchBeganERKNS_7FWTouchE",0x323cb0,0xdc},
-    {"_ZN5Caver10CaverShell10TouchMovedERKNS_7FWTouchE",0x323d8c,0xd8},
-    {"_ZN5Caver10CaverShell10TouchEndedERKNS_7FWTouchE",0x323e64,0xd8},
-    {"_ZN5Caver10CaverShell14TouchCancelledERKNS_7FWTouchE",0x323f3c,0xd8},
-    {"_ZN5Caver13GameSceneView23InitWithSceneControllerERKN5boost10shared_ptrINS_19GameSceneControllerEEE",0x429b30,0x660},
-    {"_ZN5Caver15GameOverlayView17InitWithGameStateERKN5boost10shared_ptrINS_9GameStateEEE",0x48a0c4,0x57c},
-    {"_ZN5Caver15GameOverlayView17SetControlsHiddenEb",0x48b6f0,0x258},
-    {"_ZN5Caver15GameOverlayView26SetControlButtonsInvisibleEb",0x48cf58,0x48},
-    {"_ZN5Caver15GameOverlayViewD2Ev",0x48af44,0x730},
-    {"_ZN5Caver19GameSceneController19GameControlButtonUpENS_17GameControlButtonE",0x428e8c,0x38},
-    {"_ZN5Caver19GameSceneController21GameControlButtonDownENS_17GameControlButtonE",0x427d70,0x48c},
-    {"_ZN5Caver19GameSceneControllerD2Ev",0x439888,0x22c},
-};
+// Resolution comes from the stock ELF. Detours additionally require a
+// typed Caver function entry, never arbitrary bytes or an IDA-only name.
+bool gameplay_entry(std::string_view name) {
+    if (name.substr(0,3)!="_ZN") return false;
+    name.remove_prefix(3);
+    while (!name.empty() && std::string_view("KVRrO").find(name.front())!=std::string_view::npos)
+        name.remove_prefix(1);
+    return name.substr(0,6)=="5Caver";
+}
 bool word(cpu::GuestMachine& guest,Word pointer,Word value) {
     std::array<std::uint8_t,8> data{};
     for (unsigned i=0;i<8;++i) data[i]=static_cast<std::uint8_t>(value>>(8*i));
@@ -44,8 +31,8 @@ bool word(cpu::GuestMachine& guest,Word pointer,Word value) {
 }
 std::string string(cpu::GuestMachine& guest,Word pointer) {
     std::string out;
-    if (!pointer || pointer>std::numeric_limits<Word>::max()-255) return out;
-    for (unsigned i=0;i<256;++i) {
+    if (!pointer || pointer>std::numeric_limits<Word>::max()-1023) return out;
+    for (unsigned i=0;i<1024;++i) {
         char c;
         if (!guest.read(pointer+i,&c,1)) return {};
         if (!c) return out;
@@ -53,21 +40,11 @@ std::string string(cpu::GuestMachine& guest,Word pointer) {
     }
     return {};
 }
-const Symbol* named(std::string_view name) {
-    for (const auto& symbol:targets) if (symbol.name==name) return &symbol;
-    return nullptr;
-}
-const Symbol* at(Word base,Word address,bool exact=false) {
-    if (address<base) return nullptr;
-    for (const auto& symbol:targets)
-        if (address-base>=symbol.offset && address-base-symbol.offset<(exact?1:symbol.size)) return &symbol;
-    return nullptr;
-}
 bool a64(Word mode) { return mode==0 || mode==3; }
 }
 
 enum class GameplayHooks::Op {
-    init,enable_log,info,open,close,bias,handle_bias,path,path_at,mapping,
+    init,enable_log,info,open,close,bias,handle_bias,path,path_at,mapping,file_size,
     symbol,symbol_at,address,hook,hook_addr,hook_named,hook_offset,enable,disable,remove,
     original,pristine,last,total,ordinal,previous,next
 };
@@ -80,6 +57,7 @@ const GameplayHooks::Entry GameplayHooks::entries_[]{
     {"GlossGetLibBias",Op::bias},{"ProHookGetLibBias",Op::bias},
     {"GlossGetLibBiasEx",Op::handle_bias},{"GlossGetLibPath",Op::path},
     {"GlossGetLibPathEx",Op::path_at},{"GlossFindLibMapping",Op::mapping},
+    {"GlossGetLibFileSize",Op::file_size},
     {"GlossSymbol",Op::symbol},{"ProHookSymbol",Op::symbol},
     {"GlossSymbolEx",Op::symbol_at},{"GlossAddr",Op::address},
     {"GlossHook",Op::hook},{"ProHook",Op::hook},
@@ -101,25 +79,50 @@ std::optional<GameplayHooks::Word> GameplayHooks::resolve(std::string_view name)
         if (entries_[i].name==name) return gate_base+4*i;
     return {};
 }
-std::optional<GameplayHooks::Word> GameplayHooks::stock_symbol(std::string_view name) const {
+const loader::PlanExport* GameplayHooks::named(std::string_view name) const {
+    const auto it=names_.find(name);
+    return it==names_.end()?nullptr:it->second;
+}
+const loader::PlanExport* GameplayHooks::at(Word address,bool exact) const {
+    if (exact) {
+        const auto it=hook_entries_.find(address);
+        return it==hook_entries_.end()?nullptr:it->second;
+    }
+    auto it=addresses_.upper_bound(address);
+    while (it!=addresses_.begin()) {
+        --it;
+        if (address-it->first<std::max<Word>(1,it->second->size)) return it->second;
+    }
+    return nullptr;
+}
+std::optional<GameplayHooks::Word> GameplayHooks::stock_symbol(std::string_view name,unsigned type) const {
     const auto value=named(name);
-    if (!base_ || !value) return {};
-    return base_+value->offset;
+    if (!value || (type && value->type!=type)) return {};
+    return value->address;
 }
 bool GameplayHooks::configure(const loader::Plan& stock,const std::vector<loader::Plan>& modules) {
-    if (base_ || stock.base!=0x01000000 || modules.empty()) return false;
-    base_=stock.base;
+    if (base_ || stock.base!=0x01000000 || modules.empty() || stock.stock_sha256.empty()) {
+        std::fprintf(stderr,"Swordfare stock symbol index missing; use the matching preflight build\n");
+        return false;
+    }
+    base_=stock.base;file_size_=stock.stock_file_size;
     for (const auto& region:stock.regions) {
         if (region.address<base_ || region.bytes.size()>UINT64_MAX-region.address) return false;
         image_size_=std::max(image_size_,region.address-base_+region.bytes.size());
     }
-    for (const auto& symbol:targets) {
-        if (!std::any_of(stock.regions.begin(),stock.regions.end(),[&](const auto& region) {
-            const auto address=base_+symbol.offset;
-            return (region.flags&1) && address>=region.address && region.bytes.size()>=symbol.size &&
-                   address-region.address<=region.bytes.size()-symbol.size;
-        })) return false;
+    for (const auto& symbol:stock.exports) {
+        const auto [it,inserted]=names_.emplace(symbol.name,&symbol);
+        if (!inserted && it->second && (it->second->address!=symbol.address ||
+            it->second->size!=symbol.size || it->second->type!=symbol.type))
+            it->second=nullptr;
+        const auto [addr,first]=addresses_.emplace(symbol.address,&symbol);
+        if (!first && (symbol.size>addr->second->size ||
+            (symbol.size==addr->second->size && symbol.name<addr->second->name))) addr->second=&symbol;
+        if (symbol.type==2 && symbol.size>=4 && gameplay_entry(symbol.name))
+            hook_entries_.try_emplace(symbol.address,&symbol);
     }
+    std::fprintf(stdout,"stock_symbol_index sha256=%s build_id=%s exports=%zu gameplay_entries=%zu\n",
+                 stock.stock_sha256.c_str(),stock.stock_build_id.c_str(),stock.exports.size(),hook_entries_.size());
     for (const auto& module:modules) {
         auto& owner=owners_.emplace_back();
         for (const auto& region:module.regions)
@@ -150,7 +153,7 @@ std::size_t GameplayHooks::installed() const {
 std::optional<Word> GameplayHooks::install(Word target,Word replacement,Word old,Word callback) {
     const auto caller=owner(guest_.read_register(30));
     const auto module=caller?caller:active_;
-    const auto symbol=at(base_,target,true);
+    const auto symbol=at(target,true);
     if (!module || owner(replacement)!=module || (callback && owner(callback)!=module) ||
         !symbol || used_==records_.size() || (old && !guest_.can_write(old,8))) return {};
     const auto original=guest_.install_guest_detour(target,replacement);
@@ -182,7 +185,7 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
     const auto live_handle=[&](Word handle){return handle==stock_handle && opens_;};
     const auto resolve_named=[&](Word name,Word size) {
         const auto sym=named(string(guest,name));
-        return ret(sym && (!size || word(guest,size,sym->size)) ? base_+sym->offset : 0);
+        return ret(sym && (!size || word(guest,size,sym->size)) ? sym->address : 0);
     };
     const auto record_for=[&](Word handle)->Record*{
         if (handle<handle_start || (handle-handle_start)%16) return nullptr;
@@ -198,6 +201,7 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
         case Op::bias: return ret(lib(a[0]) ? base_ : 0);
         case Op::handle_bias: return ret(live_handle(a[0]) ? base_ : 0);
         case Op::path: return ret(live_handle(a[0]) ? guest_text : 0);
+        case Op::file_size: return ret(live_handle(a[0]) ? file_size_ : 0);
         case Op::path_at: return ret(inside(a[0]) && a[1] && guest.write(a[1],library_name,sizeof library_name));
         case Op::mapping:
             if (static_cast<std::uint32_t>(a[1])!=UINT32_MAX || !lib(a[0])) return ret(0);
@@ -207,8 +211,9 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
         case Op::symbol: return live_handle(a[0]) ? resolve_named(a[1],a[2]) : ret(0);
         case Op::symbol_at: return inside(a[0]) ? resolve_named(a[1],a[2]) : ret(0);
         case Op::address: {
-            const auto sym=at(base_,a[0]);
-            return ret(sym && (!a[1] || word(guest,a[1],base_+sym->offset)) &&
+            const auto sym=at(a[0]);
+            return ret(sym && (!a[3] || (sym->name.size()<256 && guest.can_write(a[3],sym->name.size()+1))) &&
+                (!a[1] || word(guest,a[1],sym->address)) &&
                 (!a[2] || word(guest,a[2],sym->size)) &&
                 (!a[3] || guest.write(a[3],sym->name.data(),sym->name.size()+1)));
         }
@@ -216,7 +221,7 @@ bool GameplayHooks::dispatch(Op op,cpu::GuestMachine& guest) {
         case Op::hook_addr: return ret(a64(a[4]) ? install(a[0],a[1],a[2],0).value_or(0) : 0);
         case Op::hook_named: {
             const auto symbol=lib(a[0])?named(string(guest,a[1])):nullptr;
-            return ret(symbol?install(base_+symbol->offset,a[2],a[3],a[4]).value_or(0):0);
+            return ret(symbol?install(symbol->address,a[2],a[3],a[4]).value_or(0):0);
         }
         case Op::hook_offset: return ret(lib(a[0]) && a64(a[5]) && a[1]<image_size_ ?
             install(base_+a[1],a[2],a[3],a[6]).value_or(0) : 0);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod elf;
+mod stock_index;
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -104,7 +105,7 @@ fn validate_elf(image: &[u8]) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan | --extract-stock-engine] <libswordigo.so|game.apk|apks|apkm|xapk>";
+    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan | --dump-stock-symbols | --write-stock-index | --verify-stock-index | --extract-stock-engine] <libswordigo.so|game.apk|apks|apkm|xapk>";
     let first = args.next().ok_or(USAGE)?;
     if first == "--write-plugin-plan" {
         let plugin = args.next().ok_or("Expected selected ARM64 plugin .so")?;
@@ -116,7 +117,7 @@ fn run() -> Result<()> {
         Read::by_ref(&mut file).take(LIB_LIMIT + 1).read_to_end(&mut data)?;
         if data.len() as u64 > LIB_LIMIT { return Err("Plugin ELF exceeds 64 MiB".into()); }
         let mut image = elf::load(&data,0x3000_0000+slot*(64<<20))?;
-        image.collect_plugin_exports(&data)?;
+        image.collect_exports(&data,false)?;
         let mut output = std::io::BufWriter::new(std::io::stdout().lock());
         image.write_plugin_plan(&mut output,name)?;
         output.flush()?;
@@ -127,10 +128,14 @@ fn run() -> Result<()> {
         Some("--list-imports") => 2,
         Some("--write-runner-plan") => 3,
         Some("--extract-stock-engine") => 4,
+        Some("--dump-stock-symbols") => 5,
+        Some("--write-stock-index") => 6,
+        Some("--verify-stock-index") => 7,
         Some(arg) if arg.starts_with("--") => return Err(USAGE.into()),
         _ => 0,
     };
     let package = if mode == 0 { first } else { args.next().ok_or(USAGE)? };
+    let index_file=if mode==7 {Some(args.next().ok_or("Expected stock index path")?)} else {None};
     if args.next().is_some() {
         return Err(USAGE.into());
     }
@@ -142,15 +147,34 @@ fn run() -> Result<()> {
         return Err(format!("Unsupported ARM64 engine image (SHA-256 {sha}); expected stock Swordigo 1.4.13 build 49").into());
     }
     if mode == 4 { std::io::stdout().lock().write_all(&image)?; return Ok(()); }
-    let loaded = elf::load(&image, 0x0100_0000)?;
+    let mut loaded = elf::load(&image, 0x0100_0000)?;
     if mode == 1 {
         std::io::stdout().lock().write_all(loaded.vector2_probe()?)?;
         return Ok(());
     }
     if mode == 3 {
         let mut output = std::io::BufWriter::new(std::io::stdout().lock());
-        loaded.write_plan(&mut output)?;
+        let build=stock_index::build_id(&image)?;
+        stock_index::load(&mut loaded,stock_index::EMBEDDED,&sha,&build,image.len())?;
+        loaded.write_stock_plan(&mut output,&sha,&build,image.len() as u64)?;
         output.flush()?;
+        return Ok(());
+    }
+    if mode == 5 {
+        let mut output=std::io::BufWriter::new(std::io::stdout().lock());
+        loaded.write_symbol_inventory(&image,&sha,&stock_index::build_id(&image)?,&mut output)?;
+        output.flush()?;
+        return Ok(());
+    }
+    if mode == 6 || mode == 7 {
+        let build=stock_index::build_id(&image)?;
+        let generated=stock_index::generate(&mut loaded,&image,&sha,&build)?;
+        if let Some(path)=index_file {
+            let supplied=std::fs::read(path)?;
+            stock_index::load(&mut loaded,&supplied,&sha,&build,image.len())?;
+            if generated!=supplied {return Err("stock index differs from original ELF exports".into());}
+            println!("verified sha256={sha} build_id={build} exports={}",loaded.exports.len());
+        } else {std::io::stdout().lock().write_all(&generated)?;}
         return Ok(());
     }
     if mode == 2 {

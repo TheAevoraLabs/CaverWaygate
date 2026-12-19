@@ -39,6 +39,8 @@ struct Plan {
     std::string basename, soname;
     std::vector<std::string> needed;
     std::vector<PlanExport> exports;
+    std::string stock_sha256, stock_build_id;
+    std::uint64_t stock_file_size=0;
 };
 
 using ResolveImport = std::function<std::optional<std::uint64_t>(const Import&)>;

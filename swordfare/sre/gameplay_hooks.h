@@ -4,6 +4,7 @@
 #include "../loader/plan.h"
 #include <array>
 #include <optional>
+#include <map>
 #include <string_view>
 #include <vector>
 
@@ -18,7 +19,7 @@ public:
     void begin_module(std::size_t id) { active_=id; }
     void end_module() { active_.reset(); }
     std::optional<Word> resolve(std::string_view name) const;
-    std::optional<Word> stock_symbol(std::string_view name) const;
+    std::optional<Word> stock_symbol(std::string_view name,unsigned type=0) const;
     static bool runtime_library(std::string_view);
     std::size_t installed() const;
 
@@ -33,7 +34,11 @@ private:
     std::optional<std::size_t> owner(Word return_pc) const;
     std::optional<Word> install(Word target,Word detour,Word old,Word callback);
     cpu::GuestMachine& guest_;
-    Word base_=0, image_size_=0, opens_=0;
+    const loader::PlanExport* named(std::string_view) const;
+    const loader::PlanExport* at(Word,bool hook_entry=false) const;
+    std::map<std::string_view,const loader::PlanExport*,std::less<>> names_;
+    std::map<Word,const loader::PlanExport*> addresses_,hook_entries_;
+    Word base_=0,image_size_=0,file_size_=0,opens_=0;
     bool log_=false;
     std::optional<std::size_t> active_;
     std::vector<std::vector<Span>> owners_;

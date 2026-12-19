@@ -33,14 +33,14 @@ pub(crate) struct Image {
     pub(crate) base: u64,
     pub(crate) needed: Vec<String>,
     soname: String,
-    exports: Vec<PluginExport>,
+    pub(crate) exports: Vec<PluginExport>,
 }
 
-struct PluginExport {
-    name: String,
-    address: u64,
-    size: u64,
-    kind: u8,
+pub(crate) struct PluginExport {
+    pub(crate) name: String,
+    pub(crate) address: u64,
+    pub(crate) size: u64,
+    pub(crate) kind: u8,
 }
 
 pub(crate) struct Fixup {
@@ -52,74 +52,104 @@ pub(crate) struct Fixup {
     pub(crate) weak: bool,
 }
 
+struct SymbolRow<'a> {
+    table: &'static str, index: usize, name: &'a str, section: u16,
+    binding: u8, kind: u8, visibility: u8, offset: u64, size: u64,
+}
+
+fn symbol_rows(file: &[u8], all_tables: bool, mut emit: impl FnMut(SymbolRow<'_>) -> Result<()>) -> Result<()> {
+    let shoff=u64_at(file,40)?;
+    let shnum=u64::from(u16_at(file,60)?);
+    if u16_at(file,58)? != 64 || !(1..=4096).contains(&shnum) {
+        return Err("ELF has no supported section table".into());
+    }
+    let headers=range(file,shoff,shnum*64)?;
+    for header in headers.chunks_exact(64) {
+        let table=match u32_at(header,4)? {
+            11=>".dynsym",
+            2 if all_tables=>".symtab",
+            _=>continue,
+        };
+        if u64_at(header,56)? != 24 { return Err("Bad ELF symbol stride".into()); }
+        let name_header=range(headers,u64::from(u32_at(header,40)?)*64,64)?;
+        if u32_at(name_header,4)?!=3 { return Err("Bad symbol string section".into()); }
+        let names=range(file,u64_at(name_header,24)?,u64_at(name_header,32)?)?;
+        let symbols=range(file,u64_at(header,24)?,u64_at(header,32)?)?;
+        if symbols.len()%24!=0 { return Err("Truncated ELF symbol table".into()); }
+        for (index,symbol) in symbols.chunks_exact(24).enumerate() {
+            let tail=names.get(usize::try_from(u32_at(symbol,0)?)? ..).ok_or("Bad symbol name offset")?;
+            let end=tail.iter().position(|b| *b==0).ok_or("Unterminated symbol name")?;
+            let name=std::str::from_utf8(&tail[..end])?;
+            emit(SymbolRow{table,index,name,section:u16_at(symbol,6)?,kind:symbol[4]&15,
+                binding:symbol[4]>>4,visibility:symbol[5]&3,offset:u64_at(symbol,8)?,size:u64_at(symbol,16)?})?;
+        }
+    }
+    Ok(())
+}
+
 impl Image {
-    /// Resolve a named, defined ELF dynamic function without using host dlopen.
-    /// Only called for the explicit guest mod_init lifecycle export.
-    pub(crate) fn collect_plugin_exports(&mut self, file: &[u8]) -> Result<()> {
-        let shoff = u64_at(file,40)?;
-        let shnum = u64::from(u16_at(file,60)?);
-        if u16_at(file,58)? != 64 || !(1..=4096).contains(&shnum) {
-            return Err("Plugin ELF has no supported section table".into());
-        }
-        let all = range(file,shoff,shnum*64)?;
-        let mut seen = false;
-        for header in all.chunks_exact(64) {
-            if u32_at(header,4)? != 11 { continue; } // SHT_DYNSYM
-            if u64_at(header,56)? != 24 { return Err("Bad plugin dynamic symbol stride".into()); }
-            let names_index = u64::from(u32_at(header,40)?);
-            let name_header = range(all,names_index*64,64)?;
-            if u32_at(name_header,4)? != 3 { return Err("Bad plugin dynamic string section".into()); }
-            let names = range(file,u64_at(name_header,24)?,u64_at(name_header,32)?)?;
-            let symbols = range(file,u64_at(header,24)?,u64_at(header,32)?)?;
-            if symbols.len()%24 != 0 { return Err("Truncated plugin dynamic symbols".into()); }
-            for symbol in symbols.chunks_exact(24) {
-                let index = u64::from(u32_at(symbol,0)?);
-                let tail = names.get(usize::try_from(index)?..).ok_or("Bad plugin symbol name")?;
-                let end=tail.iter().position(|b| *b==0).ok_or("Unterminated plugin export")?;
-                let name=std::str::from_utf8(&tail[..end])?;
-                let section=u16_at(symbol,6)?;
-                let kind=symbol[4]&0xf;
-                let binding=symbol[4]>>4;
-                if name.is_empty() || section==0 || !matches!(binding,1|2) ||
-                    !matches!(kind,1|2) || !matches!(symbol[5]&3,0|3) { continue; }
-                let offset=u64_at(symbol,8)?;
-                let length=u64_at(symbol,16)?;
-                if section>=0xff00 || name.len()>1024 || self.exports.len()>=32768 {
-                    return Err("Unsupported plugin dynamic export".into());
-                }
-                if !self.loads.iter().any(|s|
-                    (s.flags&PF_X!=0)==(kind==2) && includes(s.address,s.mem_len,offset,length.max(1))) {
-                    return Err("Plugin export is outside the expected guest segment".into());
-                }
-                let address=self.base.checked_add(offset).ok_or("Plugin address overflow")?;
-                if name=="mod_init" {
-                    if seen || kind!=2 || offset%4!=0 {
-                        return Err("Invalid or ambiguous plugin mod_init symbol".into());
-                    }
-                    self.initializers.push(address);
-                    seen=true;
-                }
-                self.exports.push(PluginExport{name:name.to_owned(),address,size:length,kind});
+    pub(crate) fn valid_index_export(&self,kind:u8,offset:u64,size:u64)->bool {
+        matches!(kind,1|2) && (kind!=2 || offset%4==0) && self.loads.iter().any(|s|
+            s.flags&4!=0 && (kind!=2 || s.flags&PF_X!=0) &&
+            includes(s.address,s.mem_len,offset,size.max(if kind==2 {4} else {1})))
+    }
+    fn mapped_export(&self,row:&SymbolRow<'_>) -> bool {
+        !row.name.is_empty() && row.name.len()<=1024 && row.section!=0 && row.section<0xff00 &&
+            matches!(row.binding,1|2) && matches!(row.visibility,0|3) &&
+            self.valid_index_export(row.kind,row.offset,row.size)
+    }
+
+    /// A checked ELF export is either a typed function or a data object.
+    /// Only actual plug-ins append an optional mod_init initializer.
+    pub(crate) fn collect_exports(&mut self, file: &[u8], stock: bool) -> Result<()> {
+        let mut exports=Vec::new();
+        let mut mod_init=None;
+        symbol_rows(file,false,|row|{
+            if row.name.is_empty() || row.section==0 || !matches!(row.binding,1|2) ||
+                !matches!(row.kind,1|2) || !matches!(row.visibility,0|3) { return Ok(()); }
+            if !self.mapped_export(&row) {
+                if stock { return Ok(()); } // Retained in the audit inventory, not executable linkage.
+                return Err("Plugin export is outside the expected guest segment".into());
             }
-        }
-        // Kiwi's mod_init callback is optional.
+            if exports.len()>=32768 { return Err("Too many guest exports".into()); }
+            let address=self.base.checked_add(row.offset).ok_or("Guest export address overflow")?;
+            if !stock && row.name=="mod_init" && (row.kind!=2 || mod_init.replace(address).is_some()) {
+                return Err("Invalid or ambiguous plugin mod_init symbol".into());
+            }
+            exports.push(PluginExport{name:row.name.to_owned(),address,size:row.size,kind:row.kind});
+            Ok(())
+        })?;
+        if let Some(entry)=mod_init { self.initializers.push(entry); }
+        self.exports=exports;
         Ok(())
+    }
+
+    pub(crate) fn write_symbol_inventory(&self,file:&[u8],sha:&str,build:&str,out:&mut impl std::io::Write) -> Result<()> {
+        writeln!(out,"# sha256={sha} bytes={} build_id={build}",file.len())?;
+        writeln!(out,"table\tindex\tname\tvalue\tsize\ttype\tbinding\tvisibility\tsection\truntime_export")?;
+        symbol_rows(file,true,|row|{
+            let escaped=row.name.replace('\\',"\\\\").replace('\t',"\\t").replace('\r',"\\r").replace('\n',"\\n");
+            writeln!(out,"{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{}\t{}\t{}",row.table,row.index,escaped,
+                row.offset,row.size,row.kind,row.binding,row.visibility,row.section,
+                u8::from(row.table==".dynsym" && self.mapped_export(&row)))?;
+            Ok(())
+        })
     }
 
     /// Internal little-endian protocol for the isolated Swordfare runner.
     /// Guest memory addresses are never interpreted as host pointers.
-    pub(crate) fn write_plan(&self,output:&mut impl std::io::Write) -> Result<()> {
-        self.write(output,None)
+    pub(crate) fn write_stock_plan(&self,output:&mut impl std::io::Write,sha:&str,build:&str,file_size:u64) -> Result<()> {
+        self.write(output,Some("libswordigo.so"),Some((sha,build,file_size)))
     }
 
     pub(crate) fn write_plugin_plan(&self,output:&mut impl std::io::Write,name:&str) -> Result<()> {
         if name.is_empty() || name.len()>240 || name.contains(['/', '\\', '\0']) {
             return Err("Invalid guest plugin basename".into());
         }
-        self.write(output,Some(name))
+        self.write(output,Some(name),None)
     }
 
-    fn write(&self,output:&mut impl std::io::Write,plugin:Option<&str>) -> Result<()> {
+    fn write(&self,output:&mut impl std::io::Write,plugin:Option<&str>, stock:Option<(&str,&str,u64)>) -> Result<()> {
         fn integer(out: &mut impl std::io::Write, value: u64) -> Result<()> {
             out.write_all(&value.to_le_bytes())?;
             Ok(())
@@ -130,7 +160,7 @@ impl Image {
             Ok(())
         }
 
-        output.write_all(if plugin.is_some(){b"SWFPLAN2"}else{b"SWFPLAN1"})?;
+        output.write_all(if stock.is_some(){b"SWFPLAN3"}else{b"SWFPLAN2"})?;
         integer(output, self.base)?;
         integer(output, self.loads.len() as u64)?;
         integer(output, self.fixups.len() as u64)?;
@@ -164,6 +194,11 @@ impl Image {
                 integer(output,export.size)?;
                 integer(output,export.kind.into())?;
             }
+        }
+        if let Some((sha,build,file_size))=stock {
+            name(output,sha)?;
+            name(output,build)?;
+            integer(output,file_size)?;
         }
         Ok(())
     }
@@ -464,8 +499,8 @@ mod tests {
         assert_eq!(mapped.fixups[0].name, "thing");
         assert!(!mapped.fixups[0].weak);
         let mut plan = Vec::new();
-        mapped.write_plan(&mut plan).unwrap();
-        assert_eq!(&plan[..8], b"SWFPLAN1");
+        mapped.write_stock_plan(&mut plan,&"0".repeat(64),&"1".repeat(40),0x500).unwrap();
+        assert_eq!(&plan[..8], b"SWFPLAN3");
         assert_eq!(u64_at(&plan, 24).unwrap(), 1);
         assert_eq!(mapped.imports.into_iter().collect::<Vec<_>>(), ["thing"]);
         assert_eq!(u64_at(&mapped.bytes, 0x400).unwrap(), 0x10450);

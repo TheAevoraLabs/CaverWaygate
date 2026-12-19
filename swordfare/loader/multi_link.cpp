@@ -117,7 +117,7 @@ std::vector<std::size_t> link_modules(const std::vector<LinkModule>& modules,
             const auto r = std::find_if(plan.regions.begin(), plan.regions.end(), [&](const Region& seg) {
                 const bool executable = (seg.flags & pf_x) != 0;
                 return (exp.type == stt_func ? (executable && exp.address % 4 == 0) :
-                                               (!executable && (seg.flags & pf_r))) &&
+                                               (seg.flags & pf_r)) &&
                        contains(seg, exp.address, size);
             });
             if (r == plan.regions.end()) error(mod, "export outside matching guest memory: " + exp.name);

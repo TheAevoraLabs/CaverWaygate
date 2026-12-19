@@ -73,7 +73,8 @@ Plan read_plan(std::istream& input) {
     std::array<char, 8> magic{};
     read_exact(input, magic.data(), magic.size());
     const bool plugin=std::memcmp(magic.data(),"SWFPLAN2",magic.size())==0;
-    if (!plugin && std::memcmp(magic.data(), "SWFPLAN1", magic.size()) != 0)
+    const bool indexed_stock=std::memcmp(magic.data(),"SWFPLAN3",magic.size())==0;
+    if (!plugin && !indexed_stock && std::memcmp(magic.data(), "SWFPLAN1", magic.size()) != 0)
         throw std::runtime_error("invalid Swordfare runner plan version");
     Plan plan;
     plan.base = integer(input);
@@ -129,7 +130,7 @@ Plan read_plan(std::istream& input) {
             throw std::runtime_error("initializer is outside guest executable memory");
         plan.initializers.push_back(address);
     }
-    if (plugin) {
+    if (plugin || indexed_stock) {
         plan.basename=name(input);
         plan.soname=name(input);
         const auto deps=limit(input,128,"too many guest dependencies");
@@ -140,8 +141,24 @@ Plan read_plan(std::istream& input) {
             const auto address=integer(input),size=integer(input);
             const auto type=static_cast<std::uint8_t>(limit(input,2,"invalid guest export type"));
             if(type!=1 && type!=2) throw std::runtime_error("invalid guest export type");
+            if (indexed_stock && ((type==2 && address%4) ||
+                std::none_of(plan.regions.begin(),plan.regions.end(),[&](const auto& r){
+                    return (type!=2 || (r.flags&exec_flag)) && (r.flags&4) &&
+                           contains(r,address,std::max<std::uint64_t>(size,type==2?4:1));
+                }))) throw std::runtime_error("stock export is outside its guest segment");
             plan.exports.push_back({std::move(symbol),address,size,type});
         }
+    }
+    if (indexed_stock) {
+        plan.stock_sha256=name(input);
+        plan.stock_build_id=name(input);
+        plan.stock_file_size=limit(input,max_image,"oversized stock ELF");
+        const auto hex=[](const std::string& v){return v.find_first_not_of("0123456789abcdef")==std::string::npos;};
+        if (plan.basename!="libswordigo.so" || !plan.stock_file_size ||
+            plan.stock_sha256.size()!=64 || !hex(plan.stock_sha256) ||
+            plan.stock_build_id.size()<16 || plan.stock_build_id.size()>128 ||
+            plan.stock_build_id.size()%2 || !hex(plan.stock_build_id) ||
+            plan.exports.empty()) throw std::runtime_error("invalid stock export inventory");
     }
     if (input.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("trailing data in Swordfare runner plan");

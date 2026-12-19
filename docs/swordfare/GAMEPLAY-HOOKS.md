@@ -9,15 +9,15 @@ unchanged.
 
 The implemented API covers stock-library discovery and selected symbols,
 entry detours by symbol/address/offset, the synchronous install callback, an
-original continuation, and enable/disable/delete. Hook targets are limited to
-the verified gameplay entry points in the runner's symbol table. Each mod's
+original continuation, and enable/disable/delete. The [embedded stock index](STOCK-SYMBOL-INDEX.md)
+resolves actual exported symbols. Detours are eligible only at indexed,
+typed Caver function entries, not at arbitrary addresses. Each mod's
 replacement/callback must be executable code belonging to that mod. Hooks
 stack in registration order. An old-function pointer calls the nearest
 earlier enabled hook, and the pristine pointer bypasses the stack.
 Unsupported imports fail at load time; unsupported targets return failure.
-The current table covers Vector2 angle and GameSceneController update,
-target update, begin casting, casting eligibility, and verified touch,
-overlay, scene-view and controller lifecycle entry points used by Gesty. Module handles are guest tokens, not
+The same index supports the verified touch, overlay, scene-view and
+controller lifecycle entry points used by Gesty. Module handles are guest tokens, not
 host pointers, and the stock module stays resident until exit.
 
 The guest CPU intercepts the approved entry without rewriting instruction
