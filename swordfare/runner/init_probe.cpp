@@ -119,6 +119,7 @@ public:
         constexpr Word vm = jni_base + 8, vm_table = jni_base + 0x800;
         constexpr std::size_t heap_len = 2u << 20;
         if (!guest.map_region(jni_heap, heap_len, {true,true,false})) return false;
+        const auto shared_resources = std::getenv("SWORDF_SHARED_RESOURCES") != nullptr;
         swordfare::android::AssetOverlays overlays;
         if (const auto root=std::getenv("SWORDF_DEV_GLOBAL_ASSETS"))
             overlays.global_root=std::filesystem::canonical(root);
@@ -128,7 +129,7 @@ public:
             swordfare::android::GuestMemory{
                 [this](auto a, auto p, auto n) { return guest.read(a,p,n); },
                 [this](auto a, auto p, auto n) { return guest.write(a,p,n); },
-            }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets, overlays);
+            }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets, overlays, shared_resources);
         files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets);
         if (const auto saves=std::getenv("SWORDF_SHARED_DOCUMENTS"))
             if (!files->use_shared_documents(saves))
@@ -241,7 +242,8 @@ public:
                     return args.size()==1 ? Outcome{0} : std::nullopt;
                 }))
             return false;
-        music = std::make_unique<swordfare::audio::MusicPlayer>(assets / "music");
+        music = std::make_unique<swordfare::audio::MusicPlayer>(
+            (shared_resources ? assets.parent_path() : assets) / "music");
         const Word mc = android->register_class("com/touchfoo/swordigo/MusicPlayer");
         music_object = android->register_object(mc);
         auto method = [&](const char* name, const char* descriptor, auto handler) {

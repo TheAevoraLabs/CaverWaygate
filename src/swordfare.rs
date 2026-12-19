@@ -18,16 +18,25 @@ fn sidecar(directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(executable)
 }
 
-pub(crate) fn verify_stock_package(package: &Path) -> Result<()> {
+pub(crate) fn install_stock_engine(input: &Path, destination: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     let preflight = sidecar(exe.parent().ok_or("No Waygate binary directory")?, "swordfare-preflight")?;
-    let output = Command::new(preflight).arg("--write-runner-plan").arg(package)
-        .stdout(Stdio::null()).output()?;
-    if !output.status.success() {
-        return Err(format!("Unsupported Legacy package: {}",
-            String::from_utf8_lossy(&output.stderr).trim()).into());
-    }
-    Ok(())
+    let parent = destination.parent().ok_or("Missing Legacy engine directory")?;
+    fs::create_dir_all(parent)?;
+    let pending = parent.join(format!(".engine-{}-{}.tmp", std::process::id(), crate::library::stamp()));
+    let output = fs::OpenOptions::new().write(true).create_new(true).open(&pending)?;
+    let result = (|| -> Result<()> {
+        let run = Command::new(preflight).arg("--extract-stock-engine").arg(input)
+            .stdout(output).output()?;
+        if !run.status.success() {
+            return Err(format!("Unsupported Legacy engine: {}",
+                String::from_utf8_lossy(&run.stderr).trim()).into());
+        }
+        fs::rename(&pending, destination)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(pending); }
+    result
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -146,9 +155,11 @@ pub(crate) fn launch_registered(
     }
     let package = &profile.package;
     let assets = &profile.assets;
-    if !package.is_file() || !assets.join("resources/menu.scene").is_file() {
-        return Err("Select a stock Android package and an APK-style staged asset directory".into());
+    let menu = if shared_saves.is_some() { assets.join("menu.scene") } else { assets.join("resources/menu.scene") };
+    if !package.is_file() || (shared_saves.is_some() && !package.extension().is_some_and(|e| e == "so")) {
+        return Err("Legacy needs the verified stock ARM64 engine library".into());
     }
+    if !menu.is_file() { return Err("Import the shared Swordigo game assets into Waygate first".into()); }
     let here = std::env::current_exe()?;
     let directory = here.parent().ok_or("No Waygate executable directory")?;
     let preflight = sidecar(directory, "swordfare-preflight")?;
@@ -187,6 +198,7 @@ pub(crate) fn launch_registered(
     command.arg(mode).arg(assets).arg(state)
         .env("SWORDF_SESSION_STOP_FILE", &stop_file.0)
         .env("SWORDF_WINDOW_SIZE", profile.resolution.window_size())
+        .env_remove("SWORDF_SHARED_RESOURCES")
         .env_remove("SWORDF_SHARED_DOCUMENTS")
         .env_remove("SWORDF_RCSP_EVENTS");
     let mut log = None;
@@ -195,6 +207,7 @@ pub(crate) fn launch_registered(
         // Bind only the known save root. A registered instance never inherits
         // developer guest plugin plans or overlays from its shell.
         command.env("SWORDF_SHARED_DOCUMENTS", saves)
+            .env("SWORDF_SHARED_RESOURCES", "1")
             .env("SWORDF_RCSP_EVENTS", "1")
             .env_remove("SWORDF_DEV_PLUGIN_DIR").env_remove("SWORDF_DEV_PLUGIN_PLAN")
             .env_remove("SWORDF_DEV_GLOBAL_ASSETS").env_remove("SWORDF_DEV_SELECTED_ASSETS")

@@ -422,6 +422,15 @@ impl Library {
         if crate::assets::validate(&lib.assets).is_err() {
             lib.assets.clear();
         }
+        // Earlier builds kept an archive. Migrate it opportunistically
+        // during library setup, never pass it to a Legacy game session.
+        if lib.legacy_engine().is_none()
+            && let Some(old_source) = lib.legacy_source.as_ref().into_iter()
+                .chain(lib.profiles.iter().filter_map(|p| p.swordfare.as_ref()))
+                .find(|p| p.package.is_file())
+        {
+            let _ = lib.import_legacy_stock(&old_source.package);
+        }
         Ok(lib)
     }
     /// Register stock inputs once; changing them never creates an instance.
@@ -433,9 +442,16 @@ impl Library {
         }
         Ok(())
     }
-    pub(crate) fn legacy_source(&self) -> Option<&crate::swordfare::Profile> {
-        self.legacy_source.as_ref().or_else(||
-            self.profiles.iter().find_map(|p| p.swordfare.as_ref()))
+    pub(crate) fn legacy_engine_path(&self) -> PathBuf {
+        self.root.join("legacy-engine/libswordigo.so")
+    }
+    pub(crate) fn legacy_engine(&self) -> Option<PathBuf> {
+        let managed = self.legacy_engine_path();
+        if managed.is_file() { return Some(managed); }
+        self.legacy_source.as_ref().into_iter()
+            .chain(self.profiles.iter().filter_map(|p| p.swordfare.as_ref()))
+            .find(|input| input.package.extension().is_some_and(|e| e == "so") && input.package.is_file())
+            .map(|input| input.package.clone())
     }
     pub(crate) fn set_swordfare_resolution(&mut self, resolution: crate::swordfare::Resolution) -> Result<()> {
         let index = self.selected;
@@ -761,9 +777,11 @@ impl Library {
             if !smoke && !matches!(controls.try_recv(), Ok(SessionCommand::LegacySaveRiskAccepted)) {
                 return Err("Acknowledge the Legacy save warning before launching".into());
             }
-            let mut stock = self.legacy_source()
-                .ok_or("Set up Legacy in Settings → Engine before launching")?.clone();
-            stock.resolution = profile.legacy_resolution();
+            let stock = crate::swordfare::Profile {
+                package: self.legacy_engine().ok_or("Add the stock ARM64 engine library in Settings → Engine")?,
+                assets: self.assets.clone(),
+                resolution: profile.legacy_resolution(),
+            };
             if smoke {
                 let stage = Stage(std::env::temp_dir().join(format!(
                     "waygate-legacy-smoke-{}-{}", std::process::id(), stamp())));

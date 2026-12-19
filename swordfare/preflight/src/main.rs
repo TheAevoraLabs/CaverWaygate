@@ -66,6 +66,12 @@ fn inspect(path: &Path) -> Result<Inventory> {
     let input = File::open(path)?;
     match ext.as_str() {
         "apk" => inventory.inspect_apk(input, &mut entries_left)?,
+        "so" => {
+            let mut bytes = Vec::new();
+            input.take(LIB_LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIB_LIMIT { return Err("Stock ELF exceeds 64 MiB".into()); }
+            inventory.engine = Some(bytes);
+        }
         "apks" | "apkm" | "xapk" => {
             let mut zip = zip::ZipArchive::new(input)?;
             entries_left = entries_left.checked_sub(zip.len()).ok_or("Too many ZIP entries")?;
@@ -82,7 +88,7 @@ fn inspect(path: &Path) -> Result<Inventory> {
                 inventory.inspect_apk(Cursor::new(bytes), &mut entries_left)?;
             }
         }
-        _ => return Err("Expected an APK, APKS, APKM or XAPK package".into()),
+        _ => return Err("Expected the stock ARM64 .so or an APK, APKS, APKM or XAPK package".into()),
     }
     Ok(inventory)
 }
@@ -98,7 +104,7 @@ fn validate_elf(image: &[u8]) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan] <game.apk|apks|apkm|xapk>";
+    const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan | --extract-stock-engine] <libswordigo.so|game.apk|apks|apkm|xapk>";
     let first = args.next().ok_or(USAGE)?;
     if first == "--write-plugin-plan" {
         let plugin = args.next().ok_or("Expected selected ARM64 plugin .so")?;
@@ -120,6 +126,7 @@ fn run() -> Result<()> {
         Some("--vector2-probe-bytes") => 1,
         Some("--list-imports") => 2,
         Some("--write-runner-plan") => 3,
+        Some("--extract-stock-engine") => 4,
         Some(arg) if arg.starts_with("--") => return Err(USAGE.into()),
         _ => 0,
     };
@@ -134,6 +141,7 @@ fn run() -> Result<()> {
     if sha != ENGINE_SHA256 {
         return Err(format!("Unsupported ARM64 engine image (SHA-256 {sha}); expected stock Swordigo 1.4.13 build 49").into());
     }
+    if mode == 4 { std::io::stdout().lock().write_all(&image)?; return Ok(()); }
     let loaded = elf::load(&image, 0x0100_0000)?;
     if mode == 1 {
         std::io::stdout().lock().write_all(loaded.vector2_probe()?)?;

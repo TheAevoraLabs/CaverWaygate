@@ -132,31 +132,9 @@ impl Extraction<'_> {
 }
 
 impl Library {
-    pub(crate) fn import_legacy_stock(&mut self, path: &Path) -> Result<()> {
-        // Check the exact known stock runtime before storing a package.
-        crate::swordfare::verify_stock_package(path)?;
-        let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        if !matches!(ext.as_str(), "apk" | "apks" | "xapk" | "apkm") {
-            return Err("Choose a stock APK, APKS, XAPK or APKM package".into());
-        }
-        let root = self.root.join("legacy-stock");
-        fs::create_dir_all(&root)?;
-        let stage = root.join(format!("stock-{}", stamp()));
-        fs::create_dir(&stage)?;
-        let mut pending = Pending(stage, false);
-        Extraction {
-            stage: &pending.0,
-            files: HashSet::new(),
-            remaining: 1 << 30,
-            entries: 50000,
-            progress: &|_| {},
-        }.read(path, ext != "apk")?;
-        let pkg = pending.0.join(format!("original.{ext}"));
-        fs::copy(path, &pkg)?;
-        let profile = crate::swordfare::validated_profile(pkg, pending.0.clone())?;
-        self.register_swordfare(profile)?;
-        pending.1 = true;
-        Ok(())
+    pub(crate) fn import_legacy_stock(&self, path: &Path) -> Result<()> {
+        // Cache only the verified guest engine, never a second asset tree.
+        crate::swordfare::install_stock_engine(path, &self.legacy_engine_path())
     }
 
     pub fn import_progress(&mut self, path: &Path, progress: &dyn Fn(usize)) -> Result<()> {
@@ -192,6 +170,12 @@ impl Library {
             return Err(err);
         }
         pending.1 = true;
+        // A normal asset import also remembers the original ARM64 engine
+        // when it matches the known stock build. Other APKs remain valid
+        // asset sources for ReCaver without replacing an existing engine.
+        if !self.legacy_engine_path().is_file() {
+            let _ = self.import_legacy_stock(path);
+        }
         Ok(())
     }
 }

@@ -148,6 +148,15 @@ int main(int argc,char** argv){
     check_asset("plain","plain",dir);
     assert(open("resources/shadow")==0 && open("resources/subdir/modonly")==0);
     assert(open("resources/../plain")==0 && open("/etc/passwd")==0);
+    Runtime direct({read,write},{env,vm,0x4000,0x8000},dir/"resources",{},true);
+    auto open_direct=[&](const char* name) {
+        copy(0x600,name);
+        return direct.asset("AAssetManager_open",{direct.asset_manager(),0x600,2}).value();
+    };
+    const Word shared=open_direct("resources/sample");
+    assert(shared && direct.asset("AAsset_getLength64",{shared})==6);
+    assert(open_direct("sample")==0 && open_direct("resources/../plain")==0);
+    assert(direct.asset("AAsset_close",{shared})==0);
     const auto bad_root=dir/"linked-overlay";
     std::filesystem::create_directory_symlink(mod,bad_root);
     bool rejected=false;

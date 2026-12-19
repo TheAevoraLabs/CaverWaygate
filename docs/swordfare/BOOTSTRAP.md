@@ -144,13 +144,15 @@ completed the registered destructors without a forced process kill.
 ## Waygate Legacy engine profile
 
 In the local Linux development build, open any instance and select **Legacy**
-in the engine picker (also under **Settings → Engine**). **Set up Legacy**
-takes the original Swordigo Android 1.4.13 build 49 package. Waygate verifies
-the stock ARM64 ELF and keeps a private stock-package and asset copy under
-its data directory, without changing ReCaver's assets. The CLI equivalent
-is `waygate register-legacy PACKAGE`; the optional developer command
-`register-swordfare PACKAGE STAGED_ASSETS` instead links existing inputs.
-Stock Android assets and engine binaries are not bundled with Waygate.
+in the engine picker (also under **Settings → Engine**). Legacy uses exactly
+the resources selected in Waygate, with music from the existing asset layout.
+A normal APK/split import extracts game assets once and retains a verified
+stock ARM64 `libswordigo.so` when present. The original archive is not retained
+or needed for sessions. For an existing resource-only import, **Add engine
+library** (or `waygate register-legacy STOCK_ENGINE.so`) registers only the
+original Swordigo 1.4.13 build 49 library. This does not re-import the game.
+Earlier APK-backed Legacy registrations are migrated when still available.
+Neither the stock binary nor Android assets are distributed with Waygate.
 
 Nightly stays the default. Engine choice and Legacy window preset are
 independent instance preferences. Every normal Legacy launch requires an
@@ -166,3 +168,15 @@ RCSP/1, and requests a graceful stop. The console
 `waygate smoke-swordfare-profile` runs with disposable saves and leaves the
 instance’s selected engine unchanged. Windows Legacy, full interactive RCSP
 command parity, remapping and SRE guest input/telemetry are not implemented.
+
+### Standalone boundaries
+
+The integrated backend takes the current Waygate resources path, the verified
+guest library, and the current instance settings. The Android AssetManager
+maps its `resources/` prefix onto the existing read-only directory; the music
+player uses the existing sibling `music/`. No synthetic APK, hardlink tree,
+or second asset tree is needed. The per-instance runtime subdirectory is only
+for Android host-emulation state and cache, not another selectable instance.
+It shares the regular instance lock, backup flow, save directory and log.
+The older direct CLI and stock-package helpers remain developer tools;
+Waygate's engine picker never passes a package to the Legacy loader.

@@ -190,10 +190,10 @@ impl Home {
                 }
                 let choice = self.lib.profile().engine_profile();
                 if choice == EngineProfile::Legacy {
-                    if self.lib.legacy_source().is_none() {
+                    if self.lib.legacy_engine().is_none() {
                         self.engine_tab = true;
                         self.page = 6;
-                        self.message = "Set up the stock Android package and assets first".into();
+                        self.message = "Add the original ARM64 engine library first".into();
                         return;
                     }
                     if !std::mem::take(&mut self.legacy_approved) {
@@ -351,14 +351,14 @@ impl Home {
             RegisterLegacy => {
                 let package = cx.prompt_for_paths(PathPromptOptions {
                     files: true, directories: false, multiple: false,
-                    prompt: Some("Select the stock Swordigo 1.4.13 APK or split package".into()),
+                    prompt: Some("Select the stock Android ARM64 libswordigo.so (Swordigo 1.4.13)".into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let Ok(Ok(Some(paths))) = package.await else { return; };
                     let Some(package) = paths.into_iter().next() else { return; };
                     let _ = this.update(cx, |s, cx| s.work(cx, move |lib| {
                         lib.import_legacy_stock(&package)?;
-                        Ok("Legacy inputs saved")
+                        Ok("Legacy engine saved")
                     }));
                 }).detach();
                 return;
@@ -1101,10 +1101,11 @@ impl Render for Home {
                     .child(self.engine_choices(choice, cx))
                     .child(row("Runtime", "Swordigo 1.4.13 · Android AArch64 · Dynarmic JIT"))
                     .child(row("Graphics", "Original OpenGL ES compatibility"))
-                    .child(row("Stock package and assets", if l.legacy_source().is_some() {
-                        "Configured for Legacy"
+                    .child(row("Game assets", "Uses Waygate’s shared resources. No second import."))
+                    .child(row("Original ARM64 engine", if l.legacy_engine().is_some() {
+                        "Ready"
                     } else { "Not configured" }).child(
-                        self.button(if l.legacy_source().is_some() { "Change" } else { "Set up Legacy" },
+                        self.button(if l.legacy_engine().is_some() { "Change" } else { "Add engine library" },
                             RegisterLegacy, false, cx)))
                     .child(section("Window size", "Applies on launch. This is not internal render resolution."))
                     .child(div().flex().flex_wrap().gap_2().children(
@@ -1904,8 +1905,8 @@ impl Render for Home {
                             } else {
                                 format!("{active} mod{}", if active == 1 { "" } else { "s" })
                             },
-                            if swordfare {
-                                if l.legacy_source().is_some() { "Stock package linked" } else { "Set up Legacy" }
+                            if swordfare && l.legacy_engine().is_none() {
+                                "Add engine library"
                             } else if resources {
                                 "Assets linked"
                             } else {

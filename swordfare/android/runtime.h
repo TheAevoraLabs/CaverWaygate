@@ -33,7 +33,7 @@ struct AssetIoStats {
 class Runtime {
 public:
     Runtime(GuestMemory guest, Layout layout, std::filesystem::path asset_root,
-            AssetOverlays overlays = {});
+            AssetOverlays overlays = {}, bool resource_directory = false);
     ~Runtime();
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;

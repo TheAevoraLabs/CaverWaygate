@@ -124,6 +124,7 @@ AssetRead find_asset(const AssetRoot& root,const std::filesystem::path& rel,
 struct Runtime::State {
     GuestMemory memory; Layout layout;
     AssetRoot asset_root, global_assets, selected_mod_assets;
+    bool resource_directory;
     std::size_t used=0, overlay_hits=0;
     AssetIoStats io;
     Word id=kHandleBase;
@@ -135,9 +136,9 @@ struct Runtime::State {
     std::function<std::optional<int>(const std::filesystem::path&)> open_asset_fd;
     std::string error;
 
-    State(GuestMemory m,Layout l,const std::filesystem::path& dir,const AssetOverlays& overlays)
+    State(GuestMemory m,Layout l,const std::filesystem::path& dir,const AssetOverlays& overlays,bool direct_resources)
         :memory(std::move(m)),layout(l),asset_root(dir),
-         global_assets(overlays.global_root), selected_mod_assets(overlays.selected_mod_root) {
+         global_assets(overlays.global_root), selected_mod_assets(overlays.selected_mod_root), resource_directory(direct_resources) {
         if(!memory.read || !memory.write || !layout.env || !layout.vm ||
            !layout.heap || layout.heap_size>std::numeric_limits<Word>::max()-layout.heap)
             throw std::invalid_argument("invalid Android guest layout");
@@ -255,8 +256,8 @@ struct Runtime::State {
     }
 };
 
-Runtime::Runtime(GuestMemory g,Layout l,std::filesystem::path root,AssetOverlays overlays)
-    :state_(std::make_unique<State>(std::move(g),l,root,overlays)) {}
+Runtime::Runtime(GuestMemory g,Layout l,std::filesystem::path root,AssetOverlays overlays, bool direct_resources)
+    :state_(std::make_unique<State>(std::move(g),l,root,overlays,direct_resources)) {}
 Runtime::~Runtime()=default;
 const std::string& Runtime::diagnostic() const{return state_->error;}
 Word Runtime::asset_manager() const{return state_->manager;}
@@ -416,13 +417,19 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
             if(!root)continue;
             ScopedFd file;
             std::size_t size=0;
-            const auto status=find_asset(*root,rel,file,size);
+            std::filesystem::path physical = rel;
+            if (s.resource_directory && root == &s.asset_root) {
+                if (!overlay_eligible) continue;
+                physical.clear();
+                for (auto i=std::next(rel.begin()); i!=rel.end(); ++i) physical /= *i;
+            }
+            const auto status=find_asset(*root,physical,file,size);
             if(status==AssetRead::Missing)continue;
             if(status==AssetRead::Invalid)return Word{0};
             Word ref=s.make(Kind::Asset);if(!ref)return s.fail("asset handle limit");
             auto object=s.lookup(ref);
             object->asset_contents.reset(file.release());object->asset_size=size;
-            object->text=(root->path/rel).string();
+            object->text=(root->path/physical).string();
             ++s.io.opens;
             if (root!=&s.asset_root) ++s.overlay_hits;
             return ref;

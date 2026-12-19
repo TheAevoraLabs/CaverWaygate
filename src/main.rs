@@ -54,8 +54,8 @@ fn main() -> Result<()> {
         ))?,
         Some("smoke-swordfare-profile") => {
             if args.next().is_some() { return Err("Expected: smoke-swordfare-profile".into()); }
-            if lib.legacy_source().is_none() {
-                return Err("No Legacy package registered".into());
+            if lib.legacy_engine().is_none() {
+                return Err("No Legacy engine registered".into());
             }
             lib.profiles[lib.selected].choose_engine(library::EngineProfile::Legacy);
             lib.launch(true, |msg| {
@@ -63,8 +63,8 @@ fn main() -> Result<()> {
             }, std::sync::mpsc::channel().1)?;
         }
         Some("register-legacy") => {
-            let package = std::path::PathBuf::from(args.next().ok_or("Expected original APK path")?);
-            if args.next().is_some() { return Err("Expected: register-legacy PACKAGE".into()); }
+            let package = std::path::PathBuf::from(args.next().ok_or("Expected a stock ARM64 engine library")?);
+            if args.next().is_some() { return Err("Expected: register-legacy STOCK_ENGINE.so".into()); }
             lib.import_legacy_stock(&package)?;
         }
         Some("register-swordfare") => {
