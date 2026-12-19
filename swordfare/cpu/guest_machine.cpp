@@ -40,7 +40,16 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
         std::vector<std::uint8_t> bytes;
     };
 
-    std::map<VAddr, Region> regions;
+    // Mappings are never resized, removed or reprotected. Cache only a
+    // permission-checked view, separately for read, write and execute.
+    struct View {
+        VAddr begin = 0;
+        VAddr end = 0;
+        std::uint8_t* bytes = nullptr;
+        bool contains(VAddr addr) const { return addr >= begin && addr < end; }
+    };
+    std::map<VAddr, std::unique_ptr<Region>> regions;
+    mutable std::array<View, 3> views{};
     std::map<VAddr, Import> imports;
     Dynarmic::ExclusiveMonitor monitor{1};
     std::unique_ptr<Jit> jit;
@@ -73,25 +82,33 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
         jit = std::make_unique<Jit>(config);
     }
 
-    using Map = std::map<VAddr, Region>;
-    Map::const_iterator find(VAddr addr) const {
+    View find_view(VAddr addr, Access access) const {
+        auto& cached = views[static_cast<std::size_t>(access)];
+        if (cached.contains(addr)) return cached;
         auto it = regions.upper_bound(addr);
-        if (it == regions.begin()) return regions.end();
+        if (it == regions.begin()) return {};
         --it;
-        return addr - it->first < it->second.bytes.size() ? it : regions.end();
+        const auto begin = it->first;
+        const auto& region = *it->second;
+        const auto end = begin + region.bytes.size();
+        if (addr >= end) return {};
+        const auto& p = region.permissions;
+        if ((access == Access::read && !p.read) ||
+            (access == Access::write && !p.write) ||
+            (access == Access::execute && !p.execute))
+            return {};
+        // The owning map still owns the region; no host pointer leaves this
+        // implementation or reaches Dynarmic's guest address space.
+        cached = {begin, end, it->second->bytes.data()};
+        return cached;
     }
 
     bool allowed(VAddr addr, std::size_t size, Access access) const {
         if (!range_valid(addr, size)) return false;
         while (size) {
-            auto it = find(addr);
-            if (it == regions.end()) return false;
-            const auto& p = it->second.permissions;
-            if ((access == Access::read && !p.read) ||
-                (access == Access::write && !p.write) ||
-                (access == Access::execute && !p.execute))
-                return false;
-            const auto n = std::min(size, it->second.bytes.size() - static_cast<std::size_t>(addr - it->first));
+            const auto view = find_view(addr, access);
+            if (!view.bytes) return false;
+            const auto n = std::min(size, static_cast<std::size_t>(view.end - addr));
             addr += n;
             size -= n;
         }
@@ -99,13 +116,21 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     }
 
     bool read_bytes(VAddr addr, void* result, std::size_t size, Access access = Access::read) const {
-        if ((size && !result) || !allowed(addr, size, access)) return false;
+        if (!size) return range_valid(addr, 0);
+        if (!result) return false;
+        const auto first = find_view(addr, access);
+        if (!first.bytes) return false;
+        if (size <= first.end - addr) {
+            std::memcpy(result, first.bytes + (addr - first.begin), size);
+            return true;
+        }
+        // Cross-region transactions keep all-or-nothing semantics.
+        if (!allowed(addr, size, access)) return false;
         auto* out = static_cast<std::uint8_t*>(result);
         while (size) {
-            auto it = find(addr);
-            const auto offset = static_cast<std::size_t>(addr - it->first);
-            const auto n = std::min(size, it->second.bytes.size() - offset);
-            std::memcpy(out, it->second.bytes.data() + offset, n);
+            const auto view = find_view(addr, access);
+            const auto n = std::min(size, static_cast<std::size_t>(view.end - addr));
+            std::memcpy(out, view.bytes + (addr - view.begin), n);
             out += n;
             addr += n;
             size -= n;
@@ -114,14 +139,20 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     }
 
     bool write_bytes(VAddr addr, const void* source, std::size_t size) {
-        if ((size && !source) || !allowed(addr, size, Access::write)) return false;
+        if (!size) return range_valid(addr, 0);
+        if (!source) return false;
+        const auto first = find_view(addr, Access::write);
+        if (!first.bytes) return false;
+        if (size <= first.end - addr) {
+            std::memcpy(first.bytes + (addr - first.begin), source, size);
+            return true;
+        }
+        if (!allowed(addr, size, Access::write)) return false;
         auto* in = static_cast<const std::uint8_t*>(source);
         while (size) {
-            auto it = regions.upper_bound(addr);
-            --it;
-            const auto offset = static_cast<std::size_t>(addr - it->first);
-            const auto n = std::min(size, it->second.bytes.size() - offset);
-            std::memcpy(it->second.bytes.data() + offset, in, n);
+            const auto view = find_view(addr, Access::write);
+            const auto n = std::min(size, static_cast<std::size_t>(view.end - addr));
+            std::memcpy(view.bytes + (addr - view.begin), in, n);
             in += n;
             addr += n;
             size -= n;
@@ -283,11 +314,11 @@ bool GuestMachine::map_region(Address base, std::size_t size, Permissions permis
     auto next = impl_->regions.lower_bound(base);
     if ((next != impl_->regions.end() && base + size > next->first) ||
         (next != impl_->regions.begin() &&
-         base - std::prev(next)->first < std::prev(next)->second.bytes.size()))
+         base - std::prev(next)->first < std::prev(next)->second->bytes.size()))
         return false;
     try {
-        Impl::Region region{permissions, std::vector<std::uint8_t>(size)};
-        if (byte_count) std::memcpy(region.bytes.data(), bytes, byte_count);
+        auto region = std::make_unique<Impl::Region>(Impl::Region{permissions, std::vector<std::uint8_t>(size)});
+        if (byte_count) std::memcpy(region->bytes.data(), bytes, byte_count);
         impl_->regions.emplace(base, std::move(region));
     } catch (const std::exception&) {
         return false;

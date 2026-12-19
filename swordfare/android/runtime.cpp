@@ -2,8 +2,12 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <fstream>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <limits>
+#include <iterator>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -62,16 +66,60 @@ std::optional<std::pair<std::vector<char>,char>> signature(const std::string& d)
     if(!result || i!=d.size()) return {};
     return std::pair{std::move(args),result};
 }
-bool within(const std::filesystem::path& base,const std::filesystem::path& p) {
-    auto a=base.begin(), b=p.begin();
-    for(;a!=base.end();++a,++b) if(b==p.end() || *a!=*b) return false;
-    return b!=p.end();
+struct AssetRoot {
+    std::filesystem::path path;
+    int fd = -1;
+    explicit AssetRoot(const std::filesystem::path& dir) {
+        if(dir.empty()) return;
+        std::error_code ec;
+        const auto absolute=std::filesystem::absolute(dir,ec).lexically_normal();
+        if(ec || absolute==absolute.root_path()) return;
+        path=std::filesystem::canonical(absolute,ec);
+        if(ec || path!=absolute) {path.clear();return;}
+        fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    }
+    ~AssetRoot(){if(fd>=0)::close(fd);}
+    AssetRoot(const AssetRoot&)=delete;
+};
+
+enum class AssetRead { Missing, Invalid, Found };
+AssetRead read_asset(const AssetRoot& root,const std::filesystem::path& rel,
+                     std::vector<std::uint8_t>& data) {
+    if(root.fd<0)return AssetRead::Missing;
+    struct ScopedFd {
+        int fd;
+        ~ScopedFd(){if(fd>=0)::close(fd);}
+    } dir{::fcntl(root.fd,F_DUPFD_CLOEXEC,0)};
+    if(dir.fd<0)return AssetRead::Invalid;
+    for(auto i=rel.begin();i!=rel.end();++i) {
+        const bool last=std::next(i)==rel.end();
+        const int flags=O_NOFOLLOW|O_CLOEXEC|(last?O_PATH:(O_RDONLY|O_DIRECTORY));
+        const int fd=::openat(dir.fd,i->c_str(),flags);
+        if(fd<0)return errno==ENOENT?AssetRead::Missing:AssetRead::Invalid;
+        ::close(dir.fd);
+        dir.fd=fd;
+    }
+    struct stat st{};
+    if(::fstat(dir.fd,&st)<0 || !S_ISREG(st.st_mode) || st.st_size<0 ||
+       static_cast<std::uintmax_t>(st.st_size)>kAssetLimit)return AssetRead::Invalid;
+    const auto pinned="/proc/self/fd/"+std::to_string(dir.fd);
+    ScopedFd contents{::open(pinned.c_str(),O_RDONLY|O_CLOEXEC)};
+    if (contents.fd<0) return AssetRead::Invalid;
+    data.resize(static_cast<std::size_t>(st.st_size));
+    for(std::size_t off=0;off<data.size();) {
+        const auto n=::read(contents.fd,data.data()+off,data.size()-off);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)return AssetRead::Invalid;
+        off+=static_cast<std::size_t>(n);
+    }
+    return AssetRead::Found;
 }
 } // namespace
 
 struct Runtime::State {
-    GuestMemory memory; Layout layout; std::filesystem::path asset_root;
-    std::size_t used=0;
+    GuestMemory memory; Layout layout;
+    AssetRoot asset_root, global_assets, selected_mod_assets;
+    std::size_t used=0, overlay_hits=0;
     Word id=kHandleBase;
     std::map<Word,std::shared_ptr<Object>> handles;
     std::map<std::string,Word> classes;
@@ -81,16 +129,15 @@ struct Runtime::State {
     std::function<std::optional<int>(const std::filesystem::path&)> open_asset_fd;
     std::string error;
 
-    State(GuestMemory m,Layout l,std::filesystem::path dir)
-        :memory(std::move(m)),layout(l),asset_root(std::move(dir)) {
+    State(GuestMemory m,Layout l,const std::filesystem::path& dir,const AssetOverlays& overlays)
+        :memory(std::move(m)),layout(l),asset_root(dir),
+         global_assets(overlays.global_root), selected_mod_assets(overlays.selected_mod_root) {
         if(!memory.read || !memory.write || !layout.env || !layout.vm ||
            !layout.heap || layout.heap_size>std::numeric_limits<Word>::max()-layout.heap)
             throw std::invalid_argument("invalid Android guest layout");
-        if(!asset_root.empty()) {
-            std::error_code ec;
-            asset_root=std::filesystem::canonical(asset_root,ec);
-            if(ec || !std::filesystem::is_directory(asset_root,ec)) asset_root.clear();
-        }
+        if((!overlays.global_root.empty() && global_assets.fd<0) ||
+           (!overlays.selected_mod_root.empty() && selected_mod_assets.fd<0))
+            throw std::invalid_argument("invalid Android asset overlay root");
         manager=make(Kind::Manager);
     }
     Result fail(std::string text){error=std::move(text);return {};}
@@ -202,11 +249,12 @@ struct Runtime::State {
     }
 };
 
-Runtime::Runtime(GuestMemory g,Layout l,std::filesystem::path root)
-    :state_(std::make_unique<State>(std::move(g),l,std::move(root))) {}
+Runtime::Runtime(GuestMemory g,Layout l,std::filesystem::path root,AssetOverlays overlays)
+    :state_(std::make_unique<State>(std::move(g),l,root,overlays)) {}
 Runtime::~Runtime()=default;
 const std::string& Runtime::diagnostic() const{return state_->error;}
 Word Runtime::asset_manager() const{return state_->manager;}
+std::size_t Runtime::asset_overlay_hits() const{return state_->overlay_hits;}
 void Runtime::set_asset_fd_opener(std::function<std::optional<int>(const std::filesystem::path&)> opener) {
     state_->open_asset_fd=std::move(opener);
 }
@@ -351,19 +399,25 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
         auto n=s.read_string(a[1]);if(!n)return s.fail("invalid guest asset path");
         std::filesystem::path rel(*n);
         if(rel.empty()||rel.is_absolute()||n->find('\\')!=std::string::npos)return Word{0};
-        for(const auto& part:rel)if(part==".." || part==".")return Word{0};
-        if(s.asset_root.empty())return Word{0};
-        std::error_code ec;
-        auto file=std::filesystem::canonical(s.asset_root/rel,ec);
-        if(ec || !within(s.asset_root,file) || !std::filesystem::is_regular_file(file,ec))return Word{0};
-        auto size=std::filesystem::file_size(file,ec);
-        if(ec || size>kAssetLimit)return Word{0};
-        std::ifstream io(file,std::ios::binary);
-        if(!io)return Word{0};
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
-        if(size && !io.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(size)))return Word{0};
-        Word ref=s.make(Kind::Asset);if(!ref)return s.fail("asset handle limit");
-        auto object=s.lookup(ref);object->data=std::move(data);object->text=file.string();return ref;
+        for(const auto& part:rel)if(part.empty() || part==".." || part==".")return Word{0};
+        const bool overlay_eligible=*rel.begin()=="resources" && std::next(rel.begin())!=rel.end();
+        const std::array<const AssetRoot*,3> candidates{{
+            overlay_eligible?&s.global_assets:nullptr,
+            overlay_eligible?&s.selected_mod_assets:nullptr,
+            &s.asset_root}};
+        for(const auto* root:candidates) {
+            if(!root)continue;
+            std::vector<std::uint8_t> data;
+            const auto status=read_asset(*root,rel,data);
+            if(status==AssetRead::Missing)continue;
+            if(status==AssetRead::Invalid)return Word{0};
+            Word ref=s.make(Kind::Asset);if(!ref)return s.fail("asset handle limit");
+            auto object=s.lookup(ref);
+            object->data=std::move(data);object->text=(root->path/rel).string();
+            if (root!=&s.asset_root) ++s.overlay_hits;
+            return ref;
+        }
+        return Word{0};
     }
     auto p=s.lookup(a[0],Kind::Asset);
     if(!p)return s.fail("invalid asset handle");

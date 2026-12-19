@@ -134,5 +134,26 @@ int main() {
         if (!check(trace[i].gate == trace_start + 4 * (i + 4) && trace[i].caller_lr == code + 76,
                    "rolling trace dispatch order")) return 1;
     }
+    // Warm both cache lanes and cross immediately adjacent regions. Failed
+    // transactions must not modify either host output or the guest prefix.
+    constexpr auto adjacent = 0x30000;
+    const std::array<std::uint8_t, 8> chunk{1, 2, 3, 4, 5, 6, 7, 8};
+    const std::array<std::uint8_t, 8> guard{255, 255, 255, 255, 255, 255, 255, 255};
+    std::array<std::uint8_t, 8> cross{};
+    if (!check(guest.map_region(adjacent, 4, {true, true, false}) &&
+               guest.map_region(adjacent + 4, 4, {true, true, false}) &&
+               guest.map_region(adjacent + 8, 4, {true, false, false}) &&
+               guest.map_region(adjacent + 12, 4, {false, false, true}) &&
+               guest.write(adjacent, chunk.data(), chunk.size()) &&
+               guest.read(adjacent, cross.data(), cross.size()) && cross == chunk &&
+               guest.can_write(adjacent, chunk.size()) &&
+               !guest.can_write(adjacent + 4, chunk.size()) &&
+               !guest.write(adjacent + 4, guard.data(), guard.size()) &&
+               guest.read(adjacent, cross.data(), cross.size()) && cross == chunk,
+               "cross-region read/write and readonly-prefix atomicity")) return 1;
+    cross = guard;
+    if (!check(!guest.read(adjacent + 8, cross.data(), cross.size()) && cross == guard &&
+               !guest.read(UINT64_MAX - 3, cross.data(), cross.size()) && cross == guard,
+               "cross-region read rejection preserves result; no unsigned overflow")) return 1;
     std::puts("A64 guest machine: mappings, host import/return, TLS, FP registers, budget, exclusives, fault PCs, and bounded import trace passed");
 }

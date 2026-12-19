@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 
 using namespace swordfare::android;
 int main(int argc,char** argv){
@@ -101,5 +102,48 @@ int main(int argc,char** argv){
     copy(0x600,"../outside");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);
     copy(0x600,"escaped");assert(rt.asset("AAssetManager_open",{manager,0x600,2})==0);
     assert(!rt.jni(2000,{env}) && !rt.diagnostic().empty());
+    const auto global=dir/"global";
+    const auto mod=dir/"mods"/"selected";
+    std::filesystem::create_directories(global/"resources");
+    std::filesystem::create_directories(mod/"resources");
+    std::ofstream(global/"resources"/"sample")<<"global";
+    std::ofstream(mod/"resources"/"sample")<<"masked";
+    std::ofstream(mod/"resources"/"modonly")<<"mod";
+    std::ofstream(dir/"resources"/"stockonly")<<"stock";
+    std::ofstream(dir/"resources"/"shadow")<<"stock";
+    std::ofstream(global/"plain")<<"ignore me";
+    std::ofstream(dir/"plain")<<"plain";
+    std::filesystem::create_symlink(mod/"resources"/"modonly",global/"resources"/"shadow");
+    std::filesystem::create_symlink(mod/"resources",global/"resources"/"subdir");
+    Runtime layered({read,write},{env,vm,0x1000,0x8000},dir,{global,mod});
+    const auto lm=layered.asset_manager();
+    std::filesystem::path verified;
+    layered.set_asset_fd_opener([&](const auto& p)->std::optional<int>{verified=p;return 8;});
+    auto open=[&](const char* name) {
+        copy(0x600,name);
+        return layered.asset("AAssetManager_open",{lm,0x600,2}).value();
+    };
+    auto check_asset=[&](const char* name,const char* text,const auto& from) {
+        const auto handle=open(name);
+        assert(handle);
+        const auto size=std::strlen(text);
+        assert(layered.asset("AAsset_read",{handle,0x640,size})==size);
+        assert(std::memcmp(mem.data()+0x640,text,size)==0);
+        assert(layered.asset("AAsset_openFileDescriptor64",{handle,0x660,0x668})==8);
+        assert(verified==std::filesystem::canonical(from)/name);
+        assert(layered.asset("AAsset_close",{handle})==0);
+    };
+    check_asset("resources/sample","global",global);
+    check_asset("resources/modonly","mod",mod);
+    check_asset("resources/stockonly","stock",dir);
+    check_asset("plain","plain",dir);
+    assert(open("resources/shadow")==0 && open("resources/subdir/modonly")==0);
+    assert(open("resources/../plain")==0 && open("/etc/passwd")==0);
+    const auto bad_root=dir/"linked-overlay";
+    std::filesystem::create_directory_symlink(mod,bad_root);
+    bool rejected=false;
+    try {Runtime invalid({read,write},{env,vm,0x1000,0x8000},dir,{bad_root,{}});}
+    catch(const std::invalid_argument&) {rejected=true;}
+    assert(rejected);
     std::cout<<"Android shim standalone JNI/VM/asset tests passed\n";
 }

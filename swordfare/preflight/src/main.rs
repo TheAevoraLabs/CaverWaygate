@@ -100,6 +100,20 @@ fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     const USAGE: &str = "Usage: swordfare-preflight [--vector2-probe-bytes | --list-imports | --write-runner-plan] <game.apk|apks|apkm|xapk>";
     let first = args.next().ok_or(USAGE)?;
+    if first == "--write-plugin-plan" {
+        let plugin = args.next().ok_or("Expected selected ARM64 plugin .so")?;
+        if args.next().is_some() { return Err("Expected exactly one plugin path".into()); }
+        let mut file = File::open(plugin)?;
+        let mut data = Vec::new();
+        Read::by_ref(&mut file).take(LIB_LIMIT + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > LIB_LIMIT { return Err("Plugin ELF exceeds 64 MiB".into()); }
+        let mut image = elf::load(&data,0x3000_0000)?;
+        image.add_plugin_entrypoint(&data)?;
+        let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+        image.write_plan(&mut output)?;
+        output.flush()?;
+        return Ok(());
+    }
     let mode = match first.to_str() {
         Some("--vector2-probe-bytes") => 1,
         Some("--list-imports") => 2,
@@ -124,7 +138,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if mode == 3 {
-        return loaded.write_plan(&mut std::io::BufWriter::new(std::io::stdout().lock()));
+        let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+        loaded.write_plan(&mut output)?;
+        output.flush()?;
+        return Ok(());
     }
     if mode == 2 {
         for name in loaded.imports {

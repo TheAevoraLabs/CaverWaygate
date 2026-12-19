@@ -1,0 +1,10 @@
+[package]
+name = "sre-package"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+toml = "=1.2.3"
+zip = { version = "=4.6.1", default-features = false, features = ["deflate"] }
+tempfile = "=3.27.0"

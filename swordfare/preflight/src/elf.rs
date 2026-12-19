@@ -44,6 +44,45 @@ pub(crate) struct Fixup {
 }
 
 impl Image {
+    /// Resolve a named, defined ELF dynamic function without using host dlopen.
+    /// Only called for the explicit guest mod_init lifecycle export.
+    pub(crate) fn add_plugin_entrypoint(&mut self, file: &[u8]) -> Result<()> {
+        let shoff = u64_at(file,40)?;
+        let shnum = u64::from(u16_at(file,60)?);
+        if u16_at(file,58)? != 64 || !(1..=4096).contains(&shnum) {
+            return Err("Plugin ELF has no supported section table".into());
+        }
+        let all = range(file,shoff,shnum*64)?;
+        let mut seen = false;
+        for header in all.chunks_exact(64) {
+            if u32_at(header,4)? != 11 { continue; } // SHT_DYNSYM
+            if u64_at(header,56)? != 24 { return Err("Bad plugin dynamic symbol stride".into()); }
+            let names_index = u64::from(u32_at(header,40)?);
+            let name_header = range(all,names_index*64,64)?;
+            if u32_at(name_header,4)? != 3 { return Err("Bad plugin dynamic string section".into()); }
+            let names = range(file,u64_at(name_header,24)?,u64_at(name_header,32)?)?;
+            let symbols = range(file,u64_at(header,24)?,u64_at(header,32)?)?;
+            if symbols.len()%24 != 0 { return Err("Truncated plugin dynamic symbols".into()); }
+            for symbol in symbols.chunks_exact(24) {
+                let index = u64::from(u32_at(symbol,0)?);
+                let tail = names.get(usize::try_from(index)?..).ok_or("Bad plugin symbol name")?;
+                if !tail.starts_with(b"mod_init\0") || u16_at(symbol,6)? == 0 { continue; }
+                if seen || !matches!(symbol[4] >> 4, 1 | 2) || symbol[4]&0xf != 2 {
+                    return Err("Invalid or ambiguous plugin mod_init symbol".into());
+                }
+                let offset = u64_at(symbol,8)?;
+                if offset%4!=0 || !self.loads.iter().any(|s|
+                    s.flags&PF_X!=0 && includes(s.address,s.file_len,offset,4)) {
+                    return Err("Plugin mod_init is not executable guest code".into());
+                }
+                self.initializers.push(self.base.checked_add(offset).ok_or("Plugin entry overflow")?);
+                seen=true;
+            }
+        }
+        // Kiwi's mod_init callback is optional.
+        Ok(())
+    }
+
     /// Internal little-endian protocol for the isolated Swordfare runner.
     /// Guest memory addresses are never interpreted as host pointers.
     pub(crate) fn write_plan(&self, output: &mut impl std::io::Write) -> Result<()> {
@@ -188,6 +227,8 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
         match tag {
             0 => { ended = true; break; }
             1 => needed_offsets.push(val),
+            0x6000_000f | 0x6000_0010 | 0x6000_0011 | 0x6000_0012 | 35 | 36 | 37 =>
+                return Err("Packed Android or RELR relocations are not supported".into()),
             2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 20 | 23 | 25 | 27 => {
                 if tags.insert(tag, val).is_some() {
                     return Err("Duplicate ELF dynamic metadata".into());
@@ -207,7 +248,16 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
         let end = tail.iter().position(|b| *b == 0).ok_or("Unterminated DT_NEEDED")?;
         needed.push(std::str::from_utf8(&tail[..end])?.to_owned());
     }
-    if tag(11)? != 24 || tag(9)? != 24 || tag(20)? != 7 || tag(8)? % 24 != 0 || tag(2)? % 24 != 0 {
+    let mut tables = Vec::new();
+    for (address_key,size_key) in [(7,8),(23,2)] {
+        match (tags.get(&address_key),tags.get(&size_key)) {
+            (Some(&address),Some(&size)) if size%24 == 0 => tables.push((address,size)),
+            (None,None) => {}
+            _ => return Err("Expected standard AArch64 RELA tables".into()),
+        }
+    }
+    if (tags.contains_key(&7) && tag(9)? != 24) ||
+        (tags.contains_key(&23) && tag(20)? != 7) || tag(11)? != 24 {
         return Err("Expected standard AArch64 RELA tables".into());
     }
 
@@ -217,7 +267,7 @@ pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
     let mut imports = std::collections::BTreeSet::new();
     let mut fixups = Vec::new();
     let mut imports_pending = 0;
-    for (addr, len) in [(tag(7)?, tag(8)?), (tag(23)?, tag(2)?)] {
+    for (addr, len) in tables {
         for entry in file_range(file, &loads, addr, len)?.chunks_exact(24) {
             let dest = u64_at(entry, 0)?;
             let info = u64_at(entry, 8)?;

@@ -191,5 +191,37 @@ int main(int argc, char** argv) {
     CHECK(call(rem, path(".")) == -1 && err() == EBUSY);
     CHECK(call(mk, path("empty"), 0700) == 0 && call(rem, path("empty")) == 0);
     CHECK(call(rem, path("files")) == -1 && err() == ENOTEMPTY);
-    std::cout << "Guest stat/mkdir/rename/remove, file/stdio/gzip round-trips, sandbox paths and shared FD/stdio lifetime checks passed\n";
+    const auto ext = base / "overlay";
+    const auto second = base / "overlay2";
+    const auto spare = base / "overlay3";
+    CHECK(fs::create_directory(ext) && fs::create_directory(second) && fs::create_directory(spare));
+    { std::ofstream f(ext / "scene"); f << "kiwi!"; }
+    { std::ofstream f(second / "scene"); f << "other"; }
+    fs::create_symlink(assets / "scene", ext / "symlink");
+    fs::create_directory_symlink(assets, ext / "dirlink");
+    CHECK(!files.open_asset_fd(ext / "scene"));
+    CHECK(!files.allow_asset_overlay(state));
+    CHECK(!files.allow_asset_overlay(base));
+    CHECK(!files.allow_asset_overlay(state / "files"));
+    CHECK(!files.allow_asset_overlay(ext / "dirlink"));
+    CHECK(files.allow_asset_overlay(ext) && files.allow_asset_overlay(ext));
+    CHECK(files.allow_asset_overlay(second) && !files.allow_asset_overlay(spare));
+    const auto overlay_fd = files.open_asset_fd(ext / "scene"); CHECK(overlay_fd);
+    CHECK(call(rd, *overlay_fd, buf, 5) == 5);
+    CHECK(g.read(buf, out, 5) && std::memcmp(out, "kiwi!", 5) == 0);
+    CHECK(call(wr, *overlay_fd, buf, 5) == -1 && err() == EBADF);
+    CHECK(call(cl, *overlay_fd) == 0);
+    const auto secondary_fd = files.open_asset_fd(second / "scene"); CHECK(secondary_fd);
+    CHECK(call(rd, *secondary_fd, buf, 5) == 5);
+    CHECK(g.read(buf, out, 5) && std::memcmp(out, "other", 5) == 0);
+    CHECK(call(cl, *secondary_fd) == 0);
+    CHECK(!files.open_asset_fd(ext / "symlink"));
+    CHECK(!files.open_asset_fd(ext / "dirlink" / "scene"));
+    CHECK(!files.open_asset_fd(ext / "../assets" / "scene"));
+    CHECK(!files.open_asset_fd("scene"));
+    CHECK(call(st, path((ext / "scene").native()), buf) == -1 && err() == EACCES);
+    CHECK(call(fo, path((ext / "scene").native()), text(buf, "wb")) == 0 && err() == EACCES);
+    CHECK(call(rem, path((ext / "scene").native())) == -1 && err() == EACCES);
+    CHECK(fs::file_size(ext / "scene") == 5);
+    std::cout << "Guest stat/mkdir/rename/remove, file/stdio/gzip round-trips, read-only asset overlays, sandbox paths and shared FD/stdio lifetime checks passed\n";
 }

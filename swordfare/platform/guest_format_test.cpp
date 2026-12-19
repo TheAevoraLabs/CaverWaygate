@@ -38,7 +38,10 @@ int main() {
         collected += bytes;
         return true;
     });
-    const std::array<const char*,5> names{{"snprintf","vsnprintf","printf","fprintf","vfprintf"}};
+    const std::array<const char*,9> names{{
+        "snprintf","vsnprintf","printf","fprintf","vfprintf",
+        "__vsprintf_chk","__sprintf_chk","__vsnprintf_chk","__snprintf_chk",
+    }};
     std::array<uint8_t, 4096> instructions{};
     for (size_t i = 0; i < names.size(); ++i) {
         const auto cb = fmt.dispatch(names[i]);
@@ -91,6 +94,27 @@ int main() {
     CHECK(call(0,{out,32,put(format,"%.0s"),1}) == 0); expect(out,"");
     CHECK(call(0,{out,32,put(format,"%2$d"),3,4}) == -1); error(EINVAL);
     CHECK(call(1,{out,64,put(format,"%s"),1}) == -1); error(EFAULT);
+    put(arg,"saved");
+    CHECK(call(5,{out,0,16,put(format,"%s:%d:%.1f:%u"),va}) == 15);
+    expect(out,"saved:81:3.5:17");
+    CHECK(call(5,{out,0,Word(-1),put(format,"%s"),va}) == 5);
+    expect(out,"saved");
+    CHECK(call(6,{out,0,16,put(format,"%lld"),Word(-90)}) == 3);
+    expect(out,"-90");
+    CHECK(call(7,{out,4,0,16,put(format,"%s"),va}) == 5);
+    expect(out,"sav");
+    CHECK(call(8,{out,4,0,16,put(format,"%d"),80000}) == 5);
+    expect(out,"800");
+
+    put(out,"untouched");
+    auto check_fatal = [&](unsigned i, std::array<Word,8> args) {
+        const auto r = g.call(code + i*24, args);
+        CHECK(r.status == CallStatus::import_failed);
+        expect(out,"untouched");
+    };
+    check_fatal(5,{out,0,5,put(format,"%s"),va}); // no room for NUL
+    check_fatal(5,{out,0,0,put(format,""),va});
+    check_fatal(7,{out,17,0,16,put(format,"%s"),va});
     CHECK(!fmt.dispatch("vsprintf"));
     std::cout << "Guest ARM64 fixed/variadic register/stack printf, snprintf and rejection tests passed\n";
 }

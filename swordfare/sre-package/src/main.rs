@@ -1,0 +1,183 @@
+use std::env;
+use std::error::Error;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+
+fn write_plan(preflight: &Path, archive: &Path) -> Result<ExitStatus> {
+    // Canonicalize so Command never searches PATH for a launcher. This must
+    // be a trusted host parser explicitly chosen by the developer.
+    let preflight = trusted_executable(preflight)?;
+    let package = sre_package::stage_kiwi_zip(archive)?;
+    let [library] = package.guest_libraries.as_slice() else {
+        return Err("preview requires exactly one selected ARM64 library".into());
+    };
+    let status = clean_command(&preflight)
+        .arg("--write-plugin-plan")
+        .arg(package.path().join(library))
+        .status()?;
+    // Own the stage through the child wait; never expose it after this call.
+    drop(package);
+    Ok(status)
+}
+
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const PLUGIN_PLAN_ENV: &str = "SWORDF_DEV_PLUGIN_PLAN";
+const ASSETS_ENV: &str = "SWORDF_DEV_SELECTED_ASSETS";
+const MAX_PLAN: u64 = 128 << 20;
+
+fn trusted_executable(path: &Path) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.is_file() {
+        return Err("expected an explicitly supplied trusted executable file".into());
+    }
+    Ok(path)
+}
+
+fn clean_command(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    command.env_remove(PLUGIN_PLAN_ENV).env_remove(ASSETS_ENV);
+    command
+}
+
+fn capture_plan(preflight: &Path, mode: &str, input: &Path, file: &mut File) -> Result<()> {
+    let mut child = clean_command(preflight)
+        .arg(mode).arg(input).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let copy = io::copy(&mut child.stdout.take().unwrap().take(MAX_PLAN + 1), file);
+    if !matches!(&copy, Ok(bytes) if *bytes <= MAX_PLAN) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("could not capture bounded preflight plan".into());
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(format!("preflight {mode} failed: {status}").into());
+    }
+    if copy? == 0 {
+        return Err(format!("preflight {mode} emitted no plan").into());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+fn private_dir_builder() -> DirBuilder {
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
+fn fresh_state(path: &Path, id: &str) -> Result<PathBuf> {
+    if path.file_name().is_none() {
+        return Err("FRESH_STATE must name a dedicated directory".into());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err("FRESH_STATE must be an empty, private, non-symlink directory".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o077 != 0 {
+                    return Err("existing FRESH_STATE must be private (chmod 700)".into());
+                }
+            }
+            if fs::read_dir(path)?.next().is_some() {
+                return Err("FRESH_STATE must be empty; existing game profiles are not accepted".into());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => private_dir_builder().create(path)?,
+        Err(err) => return Err(err.into()),
+    }
+
+    let path = path.canonicalize()?;
+    let mut marker = OpenOptions::new().write(true).create_new(true)
+        .open(path.join(".sre-kiwi-mod"))?;
+    writeln!(marker, "{id}")?;
+    private_dir_builder().create(path.join("files"))?;
+    private_dir_builder().create(path.join("cache"))?;
+    Ok(path)
+}
+
+fn run_kiwi(
+    mode: &str, preflight: &Path, runner: &Path, archive: &Path, apk: &Path,
+    assets: &Path, state: &Path,
+) -> Result<ExitStatus> {
+    let preflight = trusted_executable(preflight)?;
+    let runner = trusted_executable(runner)?;
+    let assets = assets.canonicalize()?;
+    if !assets.is_dir() {
+        return Err("STOCK_ASSETS must be a directory".into());
+    }
+    let state_name = state.file_name().ok_or("FRESH_STATE must name a dedicated directory")?;
+    let state_parent = state.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(".")).canonicalize()?;
+    let state = state_parent.join(state_name);
+    if state.starts_with(&assets) {
+        return Err("FRESH_STATE must not be inside STOCK_ASSETS".into());
+    }
+    let apk = apk.canonicalize()?;
+    if !apk.is_file() {
+        return Err("APK must be a regular input file".into());
+    }
+    let package = sre_package::stage_kiwi_zip(archive)?;
+    let plugin_plan = match package.guest_libraries.as_slice() {
+        [] => None,
+        [library] => {
+            let mut file = tempfile::Builder::new().prefix("sre-guest-plan-").tempfile()?;
+            capture_plan(&preflight, "--write-plugin-plan", &package.path().join(library), file.as_file_mut())?;
+            Some(file)
+        }
+        _ => return Err("preview supports at most one selected ARM64 library".into()),
+    };
+    let mut stock_plan = tempfile::tempfile()?;
+    capture_plan(&preflight, "--write-runner-plan", &apk, &mut stock_plan)?;
+    let state = fresh_state(&state, &package.id)?;
+    let mut command = clean_command(&runner);
+    command.arg(mode).arg(assets).arg(state).stdin(Stdio::from(stock_plan))
+        .env(ASSETS_ENV, package.path());
+    if let Some(file) = &plugin_plan {
+        command.env(PLUGIN_PLAN_ENV, file.path());
+    }
+    let status = command.status()?;
+    drop(plugin_plan);
+    drop(package);
+    Ok(status)
+}
+
+fn report(result: Result<ExitStatus>) -> ExitCode {
+    match result {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => status.code().filter(|code| (1..=255).contains(code))
+            .map_or(ExitCode::FAILURE, |code| ExitCode::from(code as u8)),
+        Err(err) => {
+            eprintln!("sre-package: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [mode, preflight, archive] if mode == "--write-plugin-plan" =>
+            report(write_plan(Path::new(preflight), Path::new(archive))),
+        [mode, preflight, runner, archive, apk, assets, state]
+            if mode == "--run-kiwi" || mode == "--smoke-kiwi" =>
+        {
+            let runner_mode = if mode == "--smoke-kiwi" { "--menu-smoke" } else { "--play" };
+            report(run_kiwi(runner_mode, Path::new(preflight), Path::new(runner), Path::new(archive),
+                Path::new(apk), Path::new(assets), Path::new(state)))
+        }
+        _ => {
+            eprintln!("usage: sre-package --write-plugin-plan PREFLIGHT KIWI_ZIP");
+            eprintln!("       sre-package --run-kiwi|--smoke-kiwi PREFLIGHT RUNNER ZIP APK STOCK_ASSETS FRESH_STATE");
+            ExitCode::from(2)
+        }
+    }
+}

@@ -108,7 +108,7 @@ std::filesystem::path pinned_path(const std::filesystem::path& path) {
     return canonical;
 }
 
-struct Location { bool resource; std::vector<std::string> parts; };
+struct Location { bool resource; std::vector<std::string> parts; int overlay = -1; };
 struct Leaf { Fd parent; std::string name; };
 
 int translate_open(Word a, int& out) {
@@ -131,6 +131,8 @@ struct GuestFiles::State {
     Word errno_cell;
     std::filesystem::path state_path, resource_path;
     Fd state_fd, resource_fd;
+    struct AssetOverlay { std::filesystem::path path; Fd root; };
+    std::vector<AssetOverlay> overlays;
     std::map<int, Fd> descriptors;
     struct Gzip { gzFile stream; int fd; };
     std::map<Word, Gzip> gzip;
@@ -201,7 +203,8 @@ struct GuestFiles::State {
     }
 
     int parent(const Location& loc, Leaf& leaf) {
-        const auto root = loc.resource ? resource_fd.get() : state_fd.get();
+        const auto root = loc.overlay >= 0 ? overlays[static_cast<size_t>(loc.overlay)].root.get() :
+                          loc.resource ? resource_fd.get() : state_fd.get();
         if (root < 0) return ENOENT;
         Fd fd(::fcntl(root, F_DUPFD_CLOEXEC, 0));
         if (!fd) return errno;
@@ -610,9 +613,37 @@ std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
     return Guest::Import([s = state_, name = std::string(name)](Guest& g) { return s->execute(name, g); });
 }
 
+bool GuestFiles::allow_asset_overlay(const std::filesystem::path& path) {
+    auto pinned = pinned_path(path);
+    if (pinned.empty() || strip_prefix(pinned, state_->state_path) ||
+        strip_prefix(state_->state_path, pinned)) return false;
+    if (pinned == state_->resource_path) return bool(state_->resource_fd);
+    for (const auto& overlay : state_->overlays)
+        if (pinned == overlay.path) return true;
+    if (state_->overlays.size() >= 2) return false;
+    Fd root(::open(pinned.c_str(), dir_flags));
+    if (!root) return false;
+    state_->overlays.push_back({std::move(pinned), std::move(root)});
+    return true;
+}
+
 std::optional<int> GuestFiles::open_asset_fd(const std::filesystem::path& path) {
-    const auto rel = strip_prefix(path, state_->resource_path);
+    if (!path.is_absolute()) return std::nullopt;
+    std::optional<std::filesystem::path> rel = strip_prefix(path, state_->resource_path);
     Location loc{true, {}};
+    // Prefer the most specific independently approved/pinned root if paths
+    // overlap. Do not fall back to another root when the selected open fails.
+    auto base = state_->resource_path.native().size();
+    if (!rel) base = 0;
+    for (size_t i = 0; i < state_->overlays.size(); ++i) {
+        const auto& overlay = state_->overlays[i];
+        if (overlay.path.native().size() <= base) continue;
+        if (auto match = strip_prefix(path, overlay.path)) {
+            base = overlay.path.native().size();
+            rel = std::move(match);
+            loc.overlay = static_cast<int>(i);
+        }
+    }
     if (!rel || !split(*rel, loc.parts) || loc.parts.empty()) return std::nullopt;
     int fd;
     if (state_->open_file(loc, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0, fd)) return std::nullopt;

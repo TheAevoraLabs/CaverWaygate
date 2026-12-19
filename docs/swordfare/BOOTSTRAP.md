@@ -94,3 +94,35 @@ scene's numeric parser after real GLES and asset loading. A completed menu
 frame, input, gameplay, save parity, Windows, and Waygate UI integration are
 not established by these checks. The `--through-jni` and `--first-frame`
 tests use new save and cache directories, never a Waygate or Neo save.
+
+## Menu and original saved-game qualification
+
+The exact APKM staged 928 resource files and nine music tracks. The test
+verified the animated original menu, drove Start into the real Saved Games
+screen through the original AArch64 JNI signature, created a disposable
+`.gplayer`, re-opened the same profile in a fresh process, and rendered
+the original first scene. The original quit call and registered native
+destructors returned successfully in the 420-frame saved-game run. A
+120-frame C ABI smoke separately drove the actual stock engine and counted
+120 successful presentations. These captures remain private.
+
+Desktop cloud and store status is explicitly offline: no snapshots fetched,
+zero restored purchase entitlements, no ads or analytics backend. No stock
+ELF bytes, game assets or real user profiles are shipped. Do not interpret
+the visual/save results as a full campaign, native Windows or Kiwi qualification.
+
+## Vanilla gameplay qualification on Fedora
+
+- Fresh original run: 4,070 stock frames, including the full dream, both
+  dialogue dismissals, walking and a rendered jump in Hiro's house. The
+  actual save recorded `movieplayed`; normal quit and destructors finished.
+  Peak RSS was 215,360 KiB for this timed runner. This is a single-session
+  measurement, not a comprehensive memory-leak guarantee.
+- Independent town fixture: an isolated copy loaded into Cairnwood Village.
+  Native touch input moved Hiro away from the entrance. Touching the other
+  fixture's door loaded `town_herohouse` and saved `spawn_from_town_part1`;
+  both 500-frame runs quit without guest errors.
+- Waygate Linux Debug and Release spawned the real ARM64 sidecar and took
+  the stock menu through 120 presentations on the C ABI with private state.
+  The default selected ReCaver was unchanged after repeated Swordfare
+  registration. Native Windows remains unqualified.

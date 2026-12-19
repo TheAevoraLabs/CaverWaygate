@@ -17,6 +17,9 @@ public:
     GuestFiles(cpu::GuestMachine&, Word errno_cell, std::filesystem::path state,
                std::filesystem::path resource_root);
     std::optional<cpu::GuestMachine::Import> dispatch(std::string_view) const;
+    // Only the Android asset resolver may use approved overlays. Ordinary
+    // guest file paths cannot name them, and writable state may not overlap.
+    bool allow_asset_overlay(const std::filesystem::path&);
     std::optional<int> open_asset_fd(const std::filesystem::path&);
 
 private:

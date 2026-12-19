@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "../abi/backend.hpp"
 #include "../android/runtime.h"
 #include "../audio/GuestOpenAL.h"
 #include "../audio/MusicPlayer.h"
@@ -116,12 +117,20 @@ public:
             !guest.map_region(jni_heap, heap_len, {true,true,false}) ||
             !store_word(guest, env, jni_table) || !store_word(guest, vm, vm_table))
             return false;
+        swordfare::android::AssetOverlays overlays;
+        if (const auto root=std::getenv("SWORDF_DEV_GLOBAL_ASSETS"))
+            overlays.global_root=std::filesystem::canonical(root);
+        if (const auto root=std::getenv("SWORDF_DEV_SELECTED_ASSETS"))
+            overlays.selected_mod_root=std::filesystem::canonical(root);
         android = std::make_unique<swordfare::android::Runtime>(
             swordfare::android::GuestMemory{
                 [this](auto a, auto p, auto n) { return guest.read(a,p,n); },
                 [this](auto a, auto p, auto n) { return guest.write(a,p,n); },
-            }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets);
+            }, swordfare::android::Layout{env, vm, jni_heap, heap_len}, assets, overlays);
         files = std::make_unique<swordfare::platform::GuestFiles>(guest, heap_base, state, assets);
+        for (const auto& root : {overlays.global_root,overlays.selected_mod_root})
+            if (!root.empty() && !files->allow_asset_overlay(root))
+                throw std::runtime_error("Invalid Kiwi asset overlay root");
         android->set_asset_fd_opener([this](const auto& path) { return files->open_asset_fd(path); });
         std::string graphics_error;
         context = swordfare::Gles1Context::Create(960,540,visible,graphics_error);
@@ -165,6 +174,18 @@ public:
                     return 0;
                 }))
             return false;
+        // GameServices.reportAchievementProgress only submits while connected.
+        // The original gameplay bookkeeping remains in the engine/saves.
+        if (!android->register_method(native_class, "reportAchievementProgress",
+                "(Ljava/lang/String;IZ)V", true,
+                [this](auto, const auto& args) -> swordfare::android::Result {
+                    if (args.size()!=3 || !android->string_value(args[0])) return std::nullopt;
+                    if (!offline_achievement_reported) {
+                        std::cerr << "Google Play achievements not submitted from offline profile\n";
+                        offline_achievement_reported=true;
+                    }
+                    return 0;
+                })) return false;
         preference_file = state / "desktop-platform.txt";
         {
             std::ifstream in(preference_file);
@@ -277,22 +298,26 @@ public:
         return !error;
     }
 
-    bool view_and_frame(Word base, bool interactive, std::size_t frames) {
+    bool begin_view(Word base) {
         constexpr Word env = jni_base;
-        if (!resize(base) ||
+        return resize(base) &&
             // An offline desktop has zero restored entitlements. Publish the
             // original lifecycle completion without reporting any purchases
             // or changing the game's entitlement decisions.
-            !call("Native.startedRestoringPurchases",0,base+0x509ca8,{env,native_class}) ||
-            !call("Native.finishedRestoringPurchases",0,base+0x509cbc,{env,native_class}) ||
-            !call("Native.applicationDidBecomeActive", 0, base + 0x508c54, {env,native_class}))
-            return false;
+            call("Native.startedRestoringPurchases",0,base+0x509ca8,{env,native_class}) &&
+            call("Native.finishedRestoringPurchases",0,base+0x509cbc,{env,native_class}) &&
+            call("Native.applicationDidBecomeActive", 0, base + 0x508c54, {env,native_class});
+    }
+
+    bool view_and_frame(Word base, bool interactive, std::size_t frames) {
+        constexpr Word env = jni_base;
+        if (!begin_view(base)) return false;
         if (interactive && !input_and_draw_loop(base)) return false;
         if (!interactive) {
             if (const auto wanted = std::getenv("SWORDF_SMOKE_FRAMES")) {
                 char* end = nullptr;
                 const auto value = std::strtoul(wanted,&end,10);
-                if (*wanted == '\0' || *end != '\0' || value < 1 || value > 2400) return false;
+                if (*wanted == '\0' || *end != '\0' || value < 1 || value > 6000) return false;
                 frames = value;
             }
             struct TouchStep { std::size_t frame; Word phase; float x, y; };
@@ -430,6 +455,42 @@ public:
         if (name == "pthread_mutex_init" || name == "pthread_mutex_lock" ||
             name == "pthread_mutex_unlock" || name == "pthread_mutex_destroy") {
             return mutex(name, m);
+        }
+        if (name == "dl_iterate_phdr") {
+            // Report the actual guest ELF only. Host libraries and the
+            // synthetic import functions are not guest-loaded objects.
+            constexpr Word info = io_base + 1536, module_name = info + 32;
+            Word phoff = 0;
+            std::uint16_t phnum = 0;
+            if (!m.read(image_base+32,&phoff,sizeof phoff) ||
+                !m.read(image_base+56,&phnum,sizeof phnum) || phoff > 4096 || phnum > 128)
+                return false;
+            const char name[] = "libswordigo.so";
+            std::array<Word,4> v{image_base,module_name,image_base+phoff,phnum};
+            if (!m.write(module_name,name,sizeof name) || !m.write(info,v.data(),sizeof v))
+                return false;
+            return m.schedule_callback(m.read_register(0),{info,sizeof v,m.read_register(1)},
+                                       [](GuestMachine&) { return true; });
+        }
+        if (name == "pthread_key_create") {
+            const auto target = m.read_register(0);
+            if (keys.size() >= 128 || next_key == UINT32_MAX) return m.write_register(0,EAGAIN);
+            if (!m.can_write(target,4)) return m.write_register(0,EINVAL);
+            const auto key = next_key++;
+            if (!m.write(target,&key,sizeof key)) return false;
+            keys.emplace(key,ThreadKey{m.read_register(1),0});
+            return m.write_register(0,0);
+        }
+        if (name == "pthread_key_delete" || name == "pthread_getspecific" ||
+            name == "pthread_setspecific") {
+            const auto key = static_cast<std::uint32_t>(m.read_register(0));
+            const auto it = keys.find(key);
+            if (name == "pthread_getspecific")
+                return m.write_register(0,it == keys.end() ? 0 : it->second.value);
+            if (it == keys.end()) return m.write_register(0,EINVAL);
+            if (name == "pthread_key_delete") keys.erase(it);
+            else it->second.value=m.read_register(1);
+            return m.write_register(0,0);
         }
         if (name == "pthread_cond_broadcast") {
             // Bionic LP64 returns immediately if the waiter count is zero.
@@ -624,7 +685,7 @@ public:
                call("Native.drawApplication", 0, base + 0x508a68, {jni_base,native_class});
     }
 
-    bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y) {
+    bool send_touch(Word base, Word phase, float x, float y, float previous_x, float previous_y, Word id = 1) {
         int width = 0, height = 0;
         if (!context->DrawableSize(width,height)) return false;
         y = static_cast<float>(height) - y;
@@ -636,16 +697,33 @@ public:
         };
         const double time = static_cast<double>(SDL_GetTicksNS()) / 1e9;
         return call("Native.handleTouchEvent", 0, base + 0x508d08,
-                    {jni_base,native_class,phase,1,phase==1 ? 1u:0u},
+                    {jni_base,native_class,phase,id,phase==1 ? 1u:0u},
                     {bits(time),bits(x),bits(y),bits(previous_x),bits(previous_y)});
     }
 
     bool input_and_draw_loop(Word base) {
         const auto window = context->WindowId();
         bool quit = false, down = false;
+        struct KeyTouch { SDL_Keycode primary, alternate; float x, y; bool first=false, second=false; };
+        // Stock HUD defaults; pointer/touch remains usable with relocated
+        // Android controls. Separate touch IDs permit moving while jumping.
+        std::array<KeyTouch,3> keyboard{{
+            {SDLK_LEFT,SDLK_A,0.097f,0.90f},
+            {SDLK_RIGHT,SDLK_D,0.235f,0.90f},
+            {SDLK_SPACE,SDLK_UP,0.904f,0.867f},
+        }};
+        auto key_touch=[&](std::size_t index,Word action) {
+            int width=0,height=0;
+            if (!context->DrawableSize(width,height)) return false;
+            const float x=width*keyboard[index].x,y=height*keyboard[index].y;
+            return send_touch(base,action,x,y,x,y,index+2);
+        };
         float last_x = 0, last_y = 0;
         auto last = SDL_GetTicksNS();
+        const char* stop_file=std::getenv("SWORDF_SESSION_STOP_FILE");
         while (!quit) {
+            std::error_code stop_error;
+            if (stop_file && std::filesystem::exists(stop_file,stop_error)) break;
             SDL_Event event{};
             while (SDL_PollEvent(&event)) {
                 if (event.type == SDL_EVENT_QUIT ||
@@ -655,13 +733,27 @@ public:
                 }
                 if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && event.window.windowID == window) {
                     if (event.window.data1 > 0 && event.window.data2 > 0 && !resize(base)) return false;
-                } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == window && down) {
-                    if (!send_touch(base,3,last_x,last_y,last_x,last_y)) return false;
+                } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == window) {
+                    if (down && !send_touch(base,3,last_x,last_y,last_x,last_y)) return false;
                     down = false;
-                } else if (event.type == SDL_EVENT_KEY_DOWN && event.key.windowID == window &&
-                           !event.key.repeat && event.key.key == SDLK_ESCAPE) {
-                    if (!call("Native.handleBackButtonPress",0,base+0x508df0,{jni_base,native_class}))
+                    for (std::size_t i=0;i<keyboard.size();++i) {
+                        if ((keyboard[i].first || keyboard[i].second) && !key_touch(i,3)) return false;
+                        keyboard[i].first=keyboard[i].second=false;
+                    }
+                } else if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+                           event.key.windowID == window && !event.key.repeat) {
+                    const bool pressed=event.type==SDL_EVENT_KEY_DOWN;
+                    if (pressed && event.key.key==SDLK_ESCAPE &&
+                        !call("Native.handleBackButtonPress",0,base+0x508df0,{jni_base,native_class}))
                         return false;
+                    for (std::size_t i=0;i<keyboard.size();++i) {
+                        auto& key=keyboard[i];
+                        if (event.key.key != key.primary && event.key.key != key.alternate) continue;
+                        const bool before=key.first || key.second;
+                        (event.key.key==key.primary ? key.first : key.second)=pressed;
+                        const bool after=key.first || key.second;
+                        if (before!=after && !key_touch(i,after?1:2)) return false;
+                    }
                 } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                             event.type == SDL_EVENT_MOUSE_BUTTON_UP) && event.button.windowID == window &&
                            event.button.button == SDL_BUTTON_LEFT) {
@@ -713,6 +805,9 @@ public:
     GuestMachine guest;
     swordfare::platform::Bionic libc;
     std::map<std::string, Word> bound;
+    struct ThreadKey { Word destructor, value; };
+    std::map<std::uint32_t,ThreadKey> keys;
+    std::uint32_t next_key = 1;
     std::vector<Cleanup> atexit_;
     std::map<Word, unsigned> locks;
     alignas(std::int32_t) std::array<char,128> rng_state{};
@@ -725,8 +820,8 @@ public:
     std::unique_ptr<swordfare::graphics::GuestGles1> graphics;
     swordfare::audio::GuestOpenAL audio;
     std::unique_ptr<swordfare::audio::MusicPlayer> music;
-    Word music_object = 0, native_class = 0;
-    bool offline_snapshot_reported = false;
+    Word music_object = 0, native_class = 0, image_base = 0;
+    bool offline_snapshot_reported = false, offline_achievement_reported = false;
     unsigned entered_age = 0;
     bool privacy_consent = false, explicit_consent = false;
     std::filesystem::path preference_file;
@@ -734,39 +829,227 @@ public:
     std::vector<std::pair<std::string,Word>> trace;
 };
 
+using swordfare::loader::Plan;
+
+bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
+                            const std::filesystem::path& assets = {},
+                            const std::filesystem::path& state = {}, bool visible = false) {
+    if (!runtime.initialize_memory()) throw std::runtime_error("could not map runner memory");
+    if (with_jni && !runtime.prepare_android(assets,state,visible))
+        throw std::runtime_error("could not build Android JNI tables");
+    const auto missing = swordfare::loader::relocate_imports(image,[&](const Import& import) {
+        return runtime.resolve(import);
+    });
+    if (!missing.empty()) {
+        for (const auto& name : missing) std::cerr << "unresolved object/import: " << name << '\n';
+        return false;
+    }
+    for (const auto& region : image.regions) {
+        if (!runtime.guest.map_region(region.address,region.bytes.size(),
+                                      {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
+                                      region.bytes.data(),region.bytes.size()))
+            throw std::runtime_error("could not map prepared guest region");
+    }
+    runtime.image_base=image.base;
+    std::size_t i = 0;
+    for (const auto pc : image.initializers)
+        if (!runtime.call("initializer",i++,pc)) return false;
+    std::cout << "stock_dynamic_initializers=" << i << '\n';
+    return true;
+}
+
+bool load_guest_plugin(const std::filesystem::path& plan_path, Probe& runtime) {
+    std::ifstream input(plan_path,std::ios::binary);
+    if (!input) { std::cerr << "Could not open the selected guest plugin plan\n"; return false; }
+    auto plugin=swordfare::loader::read_plan(input);
+    if (plugin.base != 0x30000000) {
+        std::cerr << "Kiwi preview accepts one Android ARM64 guest plugin\n";
+        return false;
+    }
+    const auto missing=swordfare::loader::relocate_imports(plugin,[&](const Import& import)->std::optional<Word> {
+        if (import.type!=2 && !(import.type==0 && import.kind==1026)) return std::nullopt;
+        const auto& libc=swordfare::platform::Bionic::supported_imports();
+        const bool allowed=std::find(libc.begin(),libc.end(),import.name)!=libc.end() ||
+            swordfare::platform::has_guest_math_import(import.name) ||
+            swordfare::platform::has_guest_numeric_import(import.name);
+        if (!allowed) return std::nullopt;
+        auto qualified=import;
+        qualified.type=2; // Validated function JUMP_SLOT may be STT_NOTYPE under -nostdlib.
+        return runtime.resolve(qualified);
+    });
+    if (!missing.empty()) {
+        for (const auto& name : missing)
+            std::cerr << "unsupported Kiwi guest import: " << name << '\n';
+        return false;
+    }
+    for (const auto& region : plugin.regions) {
+        if (!runtime.guest.map_region(region.address,region.bytes.size(),
+                                      {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
+                                      region.bytes.data(),region.bytes.size())) return false;
+    }
+    std::size_t callbacks=0;
+    for (const auto pc : plugin.initializers) {
+        if (!runtime.call("guest-plugin-init",callbacks++,pc,{}, {}, 10'000'000)) return false;
+    }
+    if (const auto expected=std::getenv("SWORDF_TEST_MOD_INIT_RESULT")) {
+        char* end=nullptr;
+        const auto value=std::strtoull(expected,&end,0);
+        if (!*expected || *end || !callbacks || runtime.guest.read_register(0)!=value)
+            return false;
+    }
+    std::cout << "kiwi_guest_lifecycle_callbacks=" << callbacks << '\n';
+    return true;
+}
+
+bool run_registered_cleanup(Probe& runtime) {
+    for (unsigned iteration=0;iteration<4;++iteration) {
+        std::vector<std::uint32_t> pending;
+        for (const auto& [id,key] : runtime.keys)
+            if (key.value && key.destructor) pending.push_back(id);
+        if (pending.empty()) break;
+        for (const auto id : pending) {
+            const auto it=runtime.keys.find(id);
+            if (it==runtime.keys.end() || !it->second.value) continue;
+            const auto key=it->second;
+            it->second.value=0;
+            if (!runtime.call("pthread-key-destructor",id,key.destructor,{key.value})) return false;
+        }
+    }
+    while (!runtime.atexit_.empty()) {
+        const auto entry = runtime.atexit_.back();
+        runtime.atexit_.pop_back();
+        if (!runtime.call("atexit",runtime.atexit_.size(),entry.fn,{entry.arg})) return false;
+    }
+    return true;
+}
+
+class StockBackend final : public swordfare::abi::Backend {
+public:
+    StockBackend(Plan image, swordfare::abi::Config config)
+        : image_(std::move(image)), config_(std::move(config)) {}
+
+    uint64_t capabilities() const noexcept override {
+        return SWORDFARE_CAP_STEP | SWORDFARE_CAP_TOUCH | SWORDFARE_CAP_VIDEO | SWORDFARE_CAP_AUDIO;
+    }
+    swordfare::abi::Metrics metrics() const noexcept override { return metrics_; }
+    swordfare::abi::Outcome start() override {
+        if (!prepare_and_initialize(image_,runtime_,true,config_.assets_directory,config_.state_directory) ||
+            !runtime_.try_android_start(image_.base)) {
+            faulted_ = true;
+            return {1,"Stock engine setup did not finish"};
+        }
+        initialized_ = true;
+        if (!runtime_.begin_view(image_.base)) {
+            faulted_ = true;
+            return {2,"Stock viewport initialization failed"};
+        }
+        return {};
+    }
+    swordfare::abi::Outcome step(uint32_t elapsed_us) override {
+        if (!runtime_.can_draw_frame(image_.base,std::min(0.1f,elapsed_us/1e6f))) {
+            faulted_ = true;
+            return {3,"Stock update/draw call failed"};
+        }
+        ++metrics_.engine_ticks;
+        std::string error;
+        if (!runtime_.context->Swap(error)) return {4,error};
+        ++metrics_.presented_frames;
+        return {};
+    }
+    swordfare::abi::Outcome input(const SwordfareInputV1* events,uint32_t count) override {
+        int width=0,height=0;
+        if (!runtime_.context->DrawableSize(width,height)) return {5,"Cannot read drawable size"};
+        for (uint32_t i=0;i<count;++i) {
+            const auto& input=events[i];
+            if (input.id >= touches_.size() || (input.kind != SWORDFARE_INPUT_TOUCH_DOWN &&
+                input.kind != SWORDFARE_INPUT_TOUCH_MOVE && input.kind != SWORDFARE_INPUT_TOUCH_UP))
+                return {6,"Stock backend supports normalized touch input only"};
+            const bool down=input.kind==SWORDFARE_INPUT_TOUCH_DOWN;
+            auto& touch=touches_[input.id];
+            if (down==touch.active) return {6,"Invalid touch transition"};
+            const float x=input.value*width/65536.0f, y=input.value_y*height/65536.0f;
+            if (!runtime_.send_touch(image_.base,down?1:input.kind==SWORDFARE_INPUT_TOUCH_UP?2:4,
+                    x,y,down?x:touch.x,down?y:touch.y,input.id)) {
+                faulted_=true;
+                return {6,"Stock touch call failed"};
+            }
+            touch={input.kind != SWORDFARE_INPUT_TOUCH_UP,x,y};
+        }
+        return {};
+    }
+    swordfare::abi::Outcome stop() override {
+        if (faulted_ || !initialized_) return {}; // The process owns and releases host resources.
+        if (!runtime_.call("Native.handleApplicationQuit",0,image_.base+0x508614,{jni_base,runtime_.native_class}) ||
+            !run_registered_cleanup(runtime_)) return {7,"Stock shutdown did not finish"};
+        initialized_=false;
+        return {};
+    }
+private:
+    struct Touch { bool active=false; float x=0,y=0; };
+    Plan image_;
+    swordfare::abi::Config config_;
+    Probe runtime_;
+    swordfare::abi::Metrics metrics_;
+    std::array<Touch,16> touches_{};
+    bool initialized_=false,faulted_=false;
+};
+
+int run_abi_smoke(Plan image, const char* assets, const char* state) {
+    using namespace swordfare::abi;
+    auto prepared=std::make_shared<std::optional<Plan>>(std::move(image));
+    Runtime runtime([prepared](Config config,Outcome& error)->std::unique_ptr<Backend> {
+        if (!*prepared) { error={8,"Prepared image already consumed"}; return {}; }
+        auto instance=std::make_unique<StockBackend>(std::move(**prepared),std::move(config));
+        prepared->reset();
+        return instance;
+    });
+    const auto api=swordfare_get_api(SWORDFARE_ABI_MAJOR);
+    auto text=[](const char* value) {
+        return SwordfareTextV1{value,static_cast<std::uint32_t>(std::strlen(value)),0};
+    };
+    // The subprocess receives a fingerprinted plan on stdin; no game ELF path
+    // needs to be opened afresh on the native side.
+    SwordfareConfigV1 config{sizeof(config),0,text("prepared-stock-build49"),text(assets),
+        text(state),SWORDFARE_CAP_STEP|SWORDFARE_CAP_TOUCH|SWORDFARE_CAP_VIDEO};
+    SwordfareErrorV1 error{};
+    error.struct_size=sizeof error;
+    SwordfareSession* session=nullptr;
+    auto check=[&](SwordfareCode status) {
+        if (status==SWORDFARE_OK) return true;
+        std::cerr << "Swordfare ABI: " << error.message << '\n';
+        return false;
+    };
+    if (!api || !check(api->create(runtime.native_handle(),&config,&session,&error))) return 1;
+    bool ok=check(api->start(session,&error));
+    for (unsigned i=0;ok&&i<120;++i) ok=check(api->step(session,16667,&error));
+    SwordfareStatusV1 status{};
+    status.struct_size=sizeof status;
+    if (ok) ok=check(api->get_status(session,&status,&error));
+    if (ok) {
+        std::cout << "stock_abi_ticks=" << status.engine_ticks
+                  << " stock_abi_presented_frames=" << status.presented_frames << '\n';
+        ok=check(api->stop(session,&error));
+    }
+    const bool destroyed=check(api->destroy(session,&error));
+    return ok&&destroyed?0:1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        const bool abi = argc == 4 && std::string(argv[1]) == "--abi-smoke";
         const bool play = argc == 4 && std::string(argv[1]) == "--play";
         const bool smoke = argc == 4 && std::string(argv[1]) == "--menu-smoke";
         const bool draw = play || smoke || (argc == 4 && std::string(argv[1]) == "--first-frame");
-        if (argc != 1 && (argc != 4 || (std::string(argv[1]) != "--through-jni" && !draw)))
+        if (argc != 1 && (argc != 4 || (std::string(argv[1]) != "--through-jni" && !draw && !abi)))
             throw std::runtime_error("expected --through-jni, --first-frame, --menu-smoke or --play with ASSETS FRESH_STATE; or no arguments");
         const bool through_jni = argc == 4;
         auto image = swordfare::loader::read_plan(std::cin);
+        if (abi) return run_abi_smoke(std::move(image),argv[2],argv[3]);
         Probe runtime;
-        if (!runtime.initialize_memory()) throw std::runtime_error("could not map runner memory");
-        if (through_jni && !runtime.prepare_android(argv[2], argv[3], play))
-            throw std::runtime_error("could not build Android JNI tables");
-        const auto missing = swordfare::loader::relocate_imports(image, [&](const Import& import) {
-            return runtime.resolve(import);
-        });
-        if (!missing.empty()) {
-            for (const auto& name : missing) std::cerr << "unresolved object/import: " << name << '\n';
-            return 1;
-        }
-        for (const auto& region : image.regions) {
-            if (!runtime.guest.map_region(region.address, region.bytes.size(),
-                                          {bool(region.flags & 4), bool(region.flags & 2),
-                                           bool(region.flags & 1)},
-                                          region.bytes.data(), region.bytes.size()))
-                throw std::runtime_error("could not map prepared guest region");
-        }
-        std::size_t i = 0;
-        for (const auto pc : image.initializers)
-            if (!runtime.call("initializer", i++, pc)) return 1;
-        std::cout << "stock_dynamic_initializers=" << i << '\n';
+        if (!prepare_and_initialize(image,runtime,through_jni,through_jni?argv[2]:"",
+                                    through_jni?argv[3]:"",play)) return 1;
         if (through_jni) {
             const std::filesystem::path state(argv[3]);
             if (!std::filesystem::is_directory(state / "files") ||
@@ -774,18 +1057,18 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("JNI diagnostic needs precreated private files/cache directories");
             if (!runtime.try_android_start(image.base)) return 1;
             std::cout << "stock_jni_setup_application_returned=true\n";
+            if (const auto plugin=std::getenv("SWORDF_DEV_PLUGIN_PLAN"))
+                if (!load_guest_plugin(plugin,runtime)) return 1;
             if (draw) {
                 if (!runtime.view_and_frame(image.base, play, smoke ? 120 : 1)) return 1;
                 std::cout << "stock_first_frame_and_quit_returned=true\n";
             }
         }
         // The diagnostic probe exits after initialization; it is not the game lifecycle.
-        while (!runtime.atexit_.empty()) {
-            const auto entry = runtime.atexit_.back();
-            runtime.atexit_.pop_back();
-            if (!runtime.call("atexit", runtime.atexit_.size(), entry.fn, {entry.arg})) return 1;
-        }
+        if (!run_registered_cleanup(runtime)) return 1;
         std::cout << "registered_destructors_finished=true\n";
+        if (runtime.android && runtime.android->asset_overlay_hits())
+            std::cout << "kiwi_overlay_asset_reads=" << runtime.android->asset_overlay_hits() << '\n';
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "swordfare-init: " << ex.what() << '\n';

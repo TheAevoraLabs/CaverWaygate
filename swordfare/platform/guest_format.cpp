@@ -242,17 +242,25 @@ GuestFormat::GuestFormat(Guest& guest, Word errno_cell, Output output)
     : guest_(&guest), errno_cell_(errno_cell), output_(std::move(output)) {}
 
 std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const {
-    const bool sized = name == "snprintf" || name == "vsnprintf";
+    const bool sized_checked = name == "__snprintf_chk" || name == "__vsnprintf_chk";
+    const bool sized = name == "snprintf" || name == "vsnprintf" || sized_checked;
+    const bool checked = name == "__sprintf_chk" || name == "__vsprintf_chk";
     const bool stream = name == "fprintf" || name == "vfprintf";
-    const bool list = name == "vsnprintf" || name == "vfprintf";
-    if (!sized && !stream && name != "printf") return std::nullopt;
-    return Guest::Import([owner=guest_, e=errno_cell_, sink=output_, sized, stream, list](Guest& g) {
+    const bool list = name == "vsnprintf" || name == "vfprintf" ||
+                      name == "__vsprintf_chk" || name == "__vsnprintf_chk";
+    if (!sized && !checked && !stream && name != "printf") return std::nullopt;
+    return Guest::Import([owner=guest_, e=errno_cell_, sink=output_, sized, sized_checked,
+                          checked, stream, list](Guest& g) {
         if (&g != owner) return false;
         auto fail = [&](int code) {
             const std::array<uint8_t, 4> bytes{{static_cast<uint8_t>(code), static_cast<uint8_t>(code >> 8), 0, 0}};
             return g.write(e, bytes.data(), bytes.size()) && g.write_register(0, Word(-1));
         };
-        const unsigned fmt_lane = sized ? 2 : stream ? 1 : 0;
+        // Bionic ignores the fortify flag itself, but checks the compiler's
+        // byte-size bound. A known overflow stops guest execution rather than
+        // returning success or leaving behind a truncated string.
+        const unsigned fmt_lane = sized_checked ? 4 : checked ? 3 : sized ? 2 : stream ? 1 : 0;
+        if (sized_checked && g.read_register(1) > g.read_register(3)) return false;
         std::string format, rendered;
         if (const int error = text(g, g.read_register(fmt_lane), format_limit, true, format)) return fail(error);
         Args args(g);
@@ -260,7 +268,10 @@ std::optional<Guest::Import> GuestFormat::dispatch(std::string_view name) const 
         if (list && !args.va(g.read_register(args.x))) return fail(EFAULT);
         if (const int error = render(format, args, rendered)) return fail(error);
         const auto rendered_size = rendered.size();
-        if (sized) {
+        if (checked) {
+            if (g.read_register(2) <= rendered_size ||
+                !g.write(g.read_register(0), rendered.c_str(), rendered_size + 1)) return false;
+        } else if (sized) {
             const auto capacity = g.read_register(1);
             if (capacity) {
                 if (rendered.size() >= capacity) rendered.resize(static_cast<size_t>(capacity - 1));

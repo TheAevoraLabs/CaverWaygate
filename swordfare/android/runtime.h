@@ -22,9 +22,15 @@ struct Layout {
     Word env = 0, vm = 0, heap = 0;
     std::size_t heap_size = 0;
 };
+struct AssetOverlays {
+    // Root directories containing resources/. Search global first, then the one
+    // explicitly selected mod, then the stock AssetManager root.
+    std::filesystem::path global_root, selected_mod_root;
+};
 class Runtime {
 public:
-    Runtime(GuestMemory guest, Layout layout, std::filesystem::path asset_root);
+    Runtime(GuestMemory guest, Layout layout, std::filesystem::path asset_root,
+            AssetOverlays overlays = {});
     ~Runtime();
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
@@ -38,8 +44,12 @@ public:
                          bool is_static, Method call);
     std::optional<std::string> string_value(Word handle) const;
     // Optional callback into the runner's shared guest FD namespace.
+    // Receives the selected absolute file, including an overlay when it wins.
+    // The runner must independently verify against its pinned read-only roots;
+    // never pass the guest a host fd or reinterpret a miss as a stock file.
     void set_asset_fd_opener(std::function<std::optional<int>(const std::filesystem::path&)> opener);
     Word asset_manager() const;
+    std::size_t asset_overlay_hits() const;
     Result jni(unsigned index, const Arguments& args);
     Result vm(unsigned index, const Arguments& args);
     Result asset(std::string_view name, const Arguments& args);

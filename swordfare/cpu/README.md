@@ -32,3 +32,17 @@ bash swordfare/cpu/test-local.sh
 The second command is the original isolated synthetic smoke. It also
 accepts `--vector2-probe-bytes` to execute only the pinned, unmodified stock
 1.4.13 constructor from the verified preflight byte producer.
+
+## Checked-memory microbenchmark
+
+`bash swordfare/cpu/bench-memory-local.sh` builds an optimized runner for
+a synthetic AArch64 instruction loop. It times 64 copies of 4 MiB through
+Dynarmic callbacks after JIT warm-up and checks the copied bytes. Set
+`CPU_IMPL` to an older `guest_machine.cpp` with the same header/API to
+compare implementations under the same test. This measures callback
+throughput, not gameplay FPS or scene load times.
+
+The locality cache has separate read, write and execute entries for
+immutable guest region metadata. Only checked copies within the cached
+region use the short path. Cross-region operations still preflight the
+whole span before copying. No Dynarmic fastmem or page table is enabled.

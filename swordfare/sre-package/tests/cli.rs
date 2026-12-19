@@ -1,0 +1,131 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output};
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+fn fixture(path: &Path, libraries: usize) {
+    let mut elf = [0; 120];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    for (index, value) in [(16, 3), (18, 183), (20, 1), (32, 64), (52, 64), (54, 56),
+        (56, 1), (64, 1), (96, 120), (104, 120)]
+    {
+        elf[index] = value;
+    }
+    let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+    let opts = SimpleFileOptions::default();
+    zip.start_file("properties.toml", opts).unwrap();
+    zip.write_all(b"[mod]\nid='synthetic'\n").unwrap();
+    zip.start_file("resources/fixture.txt", opts).unwrap();
+    zip.write_all(b"asset").unwrap();
+    for i in 0..libraries {
+        zip.start_file(format!("libraries/arm64-v8a/lib{i}.so"), opts).unwrap();
+        zip.write_all(&elf).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn keeps_stage_alive_only_through_preflight_and_forwards_status() {
+    let t = tempfile::tempdir().unwrap();
+    let archive = t.path().join("selected.zip");
+    let parser = t.path().join("trusted-parser");
+    fs::write(&parser, r#"#!/bin/sh
+test "$1" = "--write-plugin-plan" || exit 81
+test -f "$2" || exit 82
+test "$(cat "$(dirname "$2")/../../resources/fixture.txt")" = asset || exit 83
+printf '%s\n' "$2"
+exit 42
+"#).unwrap();
+    fs::set_permissions(&parser, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = || -> Output {
+        Command::new(env!("CARGO_BIN_EXE_sre-package"))
+            .arg("--write-plugin-plan").arg(&parser).arg(&archive)
+            .output().unwrap()
+    };
+    fixture(&archive, 1);
+    let result = run();
+    assert_eq!(result.status.code(), Some(42));
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    let staged = Path::new(stdout.trim());
+    assert!(staged.ends_with("libraries/arm64-v8a/lib0.so"));
+    assert!(!staged.ancestors().nth(3).unwrap().exists());
+
+    for count in [0, 2] {
+        fixture(&archive, count);
+        let result = run();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr).unwrap().contains("exactly one"));
+    }
+}
+
+#[test]
+fn hands_off_checked_plans_and_isolates_state_and_assets() {
+    let t = tempfile::tempdir().unwrap();
+    let archive = t.path().join("selected.zip");
+    let parser = t.path().join("trusted-parser");
+    let runner = t.path().join("trusted-runner");
+    let apk = t.path().join("stock.apk");
+    let assets = t.path().join("assets");
+    fs::write(&apk, b"fake APK input").unwrap();
+    fs::create_dir(&assets).unwrap();
+    let executable = |path: &Path, script| {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    executable(&parser, r#"#!/bin/sh
+test -z "$SWORDF_DEV_PLUGIN_PLAN$SWORDF_DEV_SELECTED_ASSETS" || exit 71
+test -f "$2" || exit 72
+case "$1" in
+--write-plugin-plan) printf 'plugin-plan\n';;
+--write-runner-plan) printf 'stock-plan\n';;
+*) exit 73;;
+esac
+"#);
+    executable(&runner, r#"#!/bin/sh
+test "$(cat)" = stock-plan || exit 74
+test -d "$2" && test -d "$3/files" && test -d "$3/cache" || exit 75
+test "$(cat "$3/.sre-kiwi-mod")" = synthetic || exit 76
+test "$(cat "$SWORDF_DEV_SELECTED_ASSETS/resources/fixture.txt")" = asset || exit 77
+if [ "$1" = "--play" ]; then
+    test "$(cat "$SWORDF_DEV_PLUGIN_PLAN")" = plugin-plan || exit 78
+elif [ "$1" = "--menu-smoke" ]; then
+    test -z "$SWORDF_DEV_PLUGIN_PLAN" || exit 79
+else
+    exit 80
+fi
+printf '%s\n%s\n' "$SWORDF_DEV_SELECTED_ASSETS" "$SWORDF_DEV_PLUGIN_PLAN"
+"#);
+
+    let run = |mode, state: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_sre-package"))
+            .args([mode]).arg(&parser).arg(&runner).arg(&archive).arg(&apk).arg(&assets).arg(state)
+            .env("SWORDF_DEV_PLUGIN_PLAN", "must-not-leak")
+            .env("SWORDF_DEV_SELECTED_ASSETS", "must-not-leak")
+            .output().unwrap()
+    };
+    for (mode, count) in [("--run-kiwi", 1), ("--smoke-kiwi", 0)] {
+        fixture(&archive, count);
+        let state = t.path().join(format!("state-{count}"));
+        let result = run(mode, &state);
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        for path in stdout.lines().filter(|s| !s.is_empty()) {
+            assert!(!Path::new(path).exists(), "temp path still exists");
+        }
+        assert_eq!(fs::read_to_string(state.join(".sre-kiwi-mod")).unwrap(), "synthetic\n");
+        assert!(!run(mode, &state).status.success());
+    }
+
+    fixture(&archive, 1);
+    // A failing parser's partial stdout must not reach the runner.
+    executable(&parser, "#!/bin/sh\nprintf 'partial'\nexit 91\n");
+    let state = t.path().join("state-failed");
+    let result = run("--run-kiwi", &state);
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty() && !state.exists());
+}
