@@ -63,6 +63,14 @@ int main(int argc, char** argv) {
     CHECK(call(op, path("filelink"), 0) == -1 && err() == EACCES);
     CHECK(call(op, path("dirlink/scene"), 0) == -1);
     CHECK(call(op, path((assets / "scene").native()), 1) == -1 && err() == EROFS);
+    const auto ac=bind("access"), cm=bind("chmod");
+    CHECK(call(ac,path((assets/"scene").native()),4)==0);
+    CHECK(call(ac,path((assets/"scene").native()),2)==-1 && err()==EROFS);
+    CHECK(call(ac,path("missing"),0)==-1 && err()==ENOENT);
+    CHECK(call(ac,path("filelink"),0)==-1 && err()==EACCES);
+    CHECK(call(cm,path((assets/"scene").native()),0700)==-1 && err()==EROFS);
+    CHECK(call(cm,path("files"),0777)==0);
+    CHECK((fs::status(state/"files").permissions() & fs::perms::others_all)==fs::perms::none);
     CHECK(call(op, path((assets / "scene").native()), 040000) == -1 && err() == ENOTDIR);
     const auto file = call(op, path("files/save"), 0102, 0600); CHECK(file == 3);
     CHECK(g.write(data + 512, "state", 5));
@@ -156,6 +164,13 @@ int main(int argc, char** argv) {
     CHECK(g.read(buf, out, 5) && std::memcmp(out, "four!", 5) == 0);
     CHECK(call(eof, fs_handle) != 0 && call(ferr, fs_handle) == 0);
     CHECK(call(reset, path((assets / "scene").native()), text(buf, "rb"), fs_handle) == fs_handle);
+    const auto fgets=bind("fgets");
+    CHECK(call(fgets,buf,3,fs_handle)==static_cast<int64_t>(buf));
+    CHECK(g.read(buf,out,3) && std::memcmp(out,"he\0",3)==0);
+    CHECK(call(fgets,buf,8,fs_handle)==static_cast<int64_t>(buf));
+    CHECK(g.read(buf,out,4) && std::memcmp(out,"llo\0",4)==0);
+    CHECK(call(fgets,buf,8,fs_handle)==0);
+    CHECK(call(seek,fs_handle,0,SEEK_SET)==0);
     CHECK(call(rd_file, buf, 1, 5, fs_handle) == 5);
     CHECK(g.read(buf, out, 5) && std::memcmp(out, "hello", 5) == 0);
     CHECK(call(fc, fs_handle) == 0 && call(fc, fs_handle) == -1 && err() == EBADF);

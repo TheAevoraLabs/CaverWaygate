@@ -89,6 +89,13 @@ struct GuestGles1::Impl {
     GLuint array = 0, elements = 0;
     unsigned tex = 0;
     size_t unpack = 4;
+    std::map<GLuint,GLuint> framebuffers;
+    GLuint next_fb=1,guest_fb=0;
+
+    template<class F> F framebuffer_proc(const std::string& base) const {
+        if (ctx.DesktopCompatibility()) return proc<F>(base.c_str());
+        return proc<F>((base+"OES").c_str());
+    }
     std::array<Client, 11> a;
     std::array<std::vector<unsigned char>, 11> updated;
     template<class F> F proc(const char* name) const {
@@ -284,7 +291,80 @@ struct GuestGles1::Impl {
             auto fn=proc<decltype(&glGetError)>(name);
             return fn && g.write_register(0,fn());
         }
+        const auto fb_name=[&](const char* fn){return n==fn || n==std::string(fn)+"OES";};
+        if (fb_name("glGenFramebuffers")) {
+            const auto count=I(0);
+            if (count<0 || count>64 || framebuffers.size()+count>256 || next_fb>UINT32_MAX-64) return false;
+            if (!count) return true;
+            if (!P(1) || !g.can_write(P(1),count*sizeof(GLuint))) return false;
+            const auto fn=framebuffer_proc<void(*)(GLsizei,GLuint*)>("glGenFramebuffers");
+            if (!fn) return false;
+            std::array<GLuint,64> host{},ids{};
+            fn(count,host.data());
+            for (int i=0;i<count;++i) {
+                if (host[i]) { ids[i]=next_fb++; framebuffers.emplace(ids[i],host[i]); }
+            }
+            return write(g,P(1),ids.data(),count*sizeof(GLuint));
+        }
+        if (fb_name("glBindFramebuffer")) {
+            const auto fn=framebuffer_proc<void(*)(GLenum,GLuint)>("glBindFramebuffer");
+            if (!fn || U(0)!=0x8d40) return false;
+            const auto it=framebuffers.find(U(1));
+            if (U(1) && it==framebuffers.end()) return false;
+            fn(U(0),U(1)?it->second:ctx.GuestDefaultFramebuffer());
+            guest_fb=U(1);return true;
+        }
+        if (fb_name("glFramebufferTexture2D")) {
+            const auto fn=framebuffer_proc<void(*)(GLenum,GLenum,GLenum,GLuint,GLint)>("glFramebufferTexture2D");
+            if (!fn || U(0)!=0x8d40 || !guest_fb) return false;
+            fn(U(0),U(1),U(2),U(3),I(4));return true;
+        }
+        if (fb_name("glCheckFramebufferStatus")) {
+            const auto fn=framebuffer_proc<GLenum(*)(GLenum)>("glCheckFramebufferStatus");
+            return fn && U(0)==0x8d40 && g.write_register(0,fn(U(0)));
+        }
+        if (fb_name("glDeleteFramebuffers")) {
+            const auto count=I(0);
+            std::array<GLuint,64> ids{};
+            const auto fn=framebuffer_proc<void(*)(GLsizei,const GLuint*)>("glDeleteFramebuffers");
+            if (!fn || count<0 || count>64 || !read(g,P(1),ids.data(),count*sizeof(GLuint))) return false;
+            for (int i=0;i<count;++i) {
+                const auto it=framebuffers.find(ids[i]);
+                if (it==framebuffers.end()) continue;
+                if (guest_fb==ids[i]) {
+                    const auto bind=framebuffer_proc<void(*)(GLenum,GLuint)>("glBindFramebuffer");
+                    if (!bind) return false;
+                    bind(0x8d40,ctx.GuestDefaultFramebuffer());guest_fb=0;
+                }
+                fn(1,&it->second);framebuffers.erase(it);
+            }
+            return true;
+        }
+        if (n=="glReadPixels") {
+            if (I(2)<0 || I(3)<0 || U(4)!=GL_RGBA || U(5)!=GL_UNSIGNED_BYTE) return false;
+            const auto row=std::uint64_t(U(2))*4, height=std::uint64_t(U(3));
+            if (!row || !height) return true;
+            if (row>limit || height>limit/row) return false;
+            GLint alignment=0;
+            if (!call<decltype(&glGetIntegerv)>("glGetIntegerv",GL_PACK_ALIGNMENT,&alignment) ||
+                (alignment!=1 && alignment!=2 && alignment!=4 && alignment!=8)) return false;
+            const auto stride=(row+alignment-1)&~std::uint64_t(alignment-1);
+            const auto span=(height-1)*stride+row;
+            if (span>limit || !P(6) || !g.can_write(P(6),span)) return false;
+            // Use packed host staging, then copy only defined guest pixels.
+            // Padding bytes are left intact, and no guest pointers cross GL.
+            std::vector<std::uint8_t> pixels(row*height);
+            if (!call<decltype(&glPixelStorei)>("glPixelStorei",GL_PACK_ALIGNMENT,1)) return false;
+            const bool ok=call<decltype(&glReadPixels)>(name,I(0),I(1),I(2),I(3),U(4),U(5),pixels.data());
+            const bool restored=call<decltype(&glPixelStorei)>("glPixelStorei",GL_PACK_ALIGNMENT,alignment);
+            if (!ok || !restored) return false;
+            if (stride==row) return write(g,P(6),pixels.data(),pixels.size());
+            for (std::uint64_t i=0;i<height;++i)
+                if (!write(g,P(6)+i*stride,pixels.data()+i*row,row)) return false;
+            return true;
+        }
         if(n=="glGetIntegerv") {
+            if (U(0)==0x8ca6) return write(g,P(1),&guest_fb,sizeof guest_fb);
             unsigned count=getParams(U(0));
             if(!count) {
                 GLint actual=0;
@@ -321,6 +401,7 @@ struct GuestGles1::Impl {
             return call<decltype(&glLightfv)>(name,U(0),U(1),v);
         }
         if(n=="glPixelStorei") {
+            if (U(0)!=GL_PACK_ALIGNMENT && U(0)!=GL_UNPACK_ALIGNMENT) return false;
             if(!call<decltype(&glPixelStorei)>(name,U(0),I(1))) return false;
             if(U(0)==GL_UNPACK_ALIGNMENT && (I(1)==1 || I(1)==2 || I(1)==4 || I(1)==8)) unpack=I(1);
             return true;
@@ -390,7 +471,10 @@ struct GuestGles1::Impl {
     }
 };
 GuestGles1::GuestGles1(Gles1Context& c, std::uint64_t s) : impl_(new Impl(c,s)) {}
-GuestGles1::~GuestGles1() = default;
+GuestGles1::~GuestGles1() {
+    const auto remove=impl_->framebuffer_proc<void(*)(GLsizei,const GLuint*)>("glDeleteFramebuffers");
+    if (remove) for (const auto& id:impl_->framebuffers) remove(1,&id.second);
+}
 bool GuestGles1::Initialize(GuestMachine& g) {
     if(!impl_->str) return true;
     if(!impl_->strings.empty() || impl_->str>UINT64_MAX-stringSpace) return false;
@@ -416,8 +500,34 @@ bool GuestGles1::Initialize(GuestMachine& g) {
     return true;
 }
 bool GuestGles1::Dispatch(const std::string& name, GuestMachine& g) { return impl_->dispatch(name,g); }
+const std::vector<std::string>& GuestGles1::Entrypoints() {
+    static const auto entries=[] {
+        std::vector<std::string> out(std::begin(core),std::end(core));
+        out.emplace_back("glClientActiveTexture");
+        out.emplace_back("glReadPixels");
+        for (const auto* name:{"glGenFramebuffers","glBindFramebuffer","glFramebufferTexture2D",
+                              "glCheckFramebufferStatus","glDeleteFramebuffers"}) {
+            out.emplace_back(name);out.emplace_back(std::string(name)+"OES");
+        }
+        std::sort(out.begin(),out.end());
+        out.erase(std::unique(out.begin(),out.end()),out.end());
+        return out;
+    }();
+    return entries;
+}
+bool GuestGles1::Available(const std::string& name) const {
+    if (!Supports(name)) return false;
+    for (const auto* fn:{"glGenFramebuffers","glBindFramebuffer","glFramebufferTexture2D",
+                         "glCheckFramebufferStatus","glDeleteFramebuffers"}) {
+        if (name==fn || name==std::string(fn)+"OES")
+            return impl_->framebuffer_proc<void(*)()>(fn)!=nullptr;
+    }
+    if (name=="glClearDepthf" && impl_->ctx.DesktopCompatibility())
+        return impl_->ctx.GetProcAddress("glClearDepth")!=nullptr;
+    return impl_->ctx.GetProcAddress(name.c_str())!=nullptr;
+}
 bool GuestGles1::Supports(const std::string& name) {
-    return name=="glClientActiveTexture" ||
-        std::any_of(std::begin(core),std::end(core),[&](const char* v){return name==v;});
+    const auto& entries=Entrypoints();
+    return std::binary_search(entries.begin(),entries.end(),name);
 }
 }

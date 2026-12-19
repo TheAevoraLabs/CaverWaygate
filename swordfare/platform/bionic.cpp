@@ -208,15 +208,17 @@ struct Bionic::State {
                    (name != "__strlen_chk" || bytes < b) && result(bytes);
         }
         if (name == "strcpy" || name == "strcat" || name == "strncpy" ||
-            name == "__strncpy_chk" || name == "strncat") {
-            const bool pad = name == "strncpy" || name == "__strncpy_chk";
+            name == "__strncpy_chk" || name == "__strncpy_chk2" || name == "strncat") {
+            const bool checked_source=name=="__strncpy_chk2";
+            const bool pad = name == "strncpy" || name == "__strncpy_chk" || checked_source;
             const bool append = name == "strcat" || name == "strncat";
             const bool bounded = pad || name == "strncat";
-            if (name == "__strncpy_chk" && c > d) return false;
+            if ((name=="__strncpy_chk" || checked_source) && c>d) return false;
             if (pad && !c) return result(a);
             Word size, prefix = 0;
             if (append && !string_size(m, a, kMax, prefix)) return false;
-            if (!string_size(m, b, bounded ? c : kMax, size) ||
+            const Word source_limit=checked_source ? std::min(c,m.read_register(4)) : bounded ? c : kMax;
+            if (!string_size(m,b,source_limit,size) || (checked_source && size==source_limit && source_limit<c) ||
                 prefix > kMax - a || size > kMax - a - prefix) return false;
             const Word dst = a + prefix;
             if (pad && !valid_range(dst, c)) return false;
@@ -246,13 +248,19 @@ struct Bionic::State {
             }
             return result(addr);
         }
-        if (name == "memcmp" || name == "strcmp" || name == "strncmp") {
-            const Word limit = name == "strcmp" ? kMax : c;
+        if (name=="memcmp" || name=="strcmp" || name=="strncmp" ||
+            name=="strcasecmp" || name=="strncasecmp") {
+            const bool fold=name=="strcasecmp" || name=="strncasecmp";
+            const Word limit=(name=="strcmp" || name=="strcasecmp") ? kMax : c;
+            const auto lower=[](std::uint8_t v) {
+                return v>='A' && v<='Z' ? static_cast<std::uint8_t>(v+('a'-'A')) : v;
+            };
             const Word bound = std::min(limit, kScanLimit);
             for (Word i = 0; i < bound; ++i) {
                 std::uint8_t x, y;
                 if (i > kMax - a || i > kMax - b ||
                     !m.read(a + i, &x, 1) || !m.read(b + i, &y, 1)) return false;
+                if (fold) { x=lower(x); y=lower(y); }
                 if (x != y) return result(static_cast<Word>(static_cast<int>(x) - static_cast<int>(y)));
                 if (!x && name != "memcmp") return result(0);
             }
@@ -284,10 +292,10 @@ const std::vector<std::string_view>& Bionic::supported_imports() {
     static const std::vector<std::string_view> names{
         "__errno", "malloc", "calloc", "realloc", "free", "malloc_usable_size",
         "memalign", "aligned_alloc", "posix_memalign", "memcpy", "memmove", "memset",
-        "memcmp", "memchr", "strlen", "strnlen", "strcmp", "strncmp", "strchr",
+        "memcmp", "memchr", "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strchr",
         "strrchr", "strdup", "strndup", "strcpy", "strcat", "strncpy", "strncat",
         "strstr", "strcspn", "strpbrk", "__memcpy_chk", "__strlen_chk", "__strchr_chk",
-        "__strncpy_chk",
+        "__strncpy_chk", "__strncpy_chk2",
     };
     return names;
 }

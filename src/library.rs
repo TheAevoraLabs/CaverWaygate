@@ -242,20 +242,23 @@ fn manifest(dir: &Path) -> Result<Manifest> {
     }
     Ok(Manifest::default())
 }
-fn validate_mod(
-    dir: &Path,
-    ids: &mut std::collections::HashSet<String>,
-    engine_validates_native: bool,
-) -> Result<()> {
+fn checked_mod_manifest(dir: &Path, ids: &mut std::collections::HashSet<String>) -> Result<Manifest> {
     if dir.join("classes.dex").exists() {
         return Err("Android package requires a desktop port".into());
     }
     let m = manifest(dir)?;
-    if let Some(id) = m.meta.id.or(m.root.id) {
+    if let Some(id) = m.meta.id.as_ref().or(m.root.id.as_ref()) {
         if !ids.insert(id.clone()) {
             return Err(format!("Duplicate mod ID: {id}").into());
         }
     }
+    Ok(m)
+}
+
+fn validate_mod(
+    dir: &Path, ids: &mut std::collections::HashSet<String>, engine_validates_native: bool,
+) -> Result<()> {
+    let m = checked_mod_manifest(dir, ids)?;
     if let Some(relative) = m.entry.native {
         let path = dir.join(relative).canonicalize()?;
         if !path.starts_with(dir.canonicalize()?) {
@@ -317,8 +320,10 @@ fn legacy_instance_mods(profile: &Profile, instance: &Path) -> Result<crate::swo
         if path.is_symlink() || !dir.is_dir() || dir.parent() != Some(&canonical_installed) || !has_manifest(&dir) {
             return Err(format!("Legacy mod is not installed in this instance: {}", path.display()).into());
         }
-        validate_mod(&dir, &mut ids, true)?;
-        result.add_installed(&dir, manifest(&dir)?.entry.native.is_some())?;
+        let manifest = checked_mod_manifest(&dir, &mut ids)?;
+        // The root native entry belongs to ReCaver. Legacy validates only
+        // the chosen Android ABI, which may be the only native build shipped.
+        result.add_installed(&dir, manifest.entry.native.is_some())?;
     }
     Ok(result)
 }
@@ -1310,6 +1315,23 @@ if [ -f hang ]; then exec sleep 30; fi
         let reopened: Library = serde_json::from_str(&saved)?;
         assert!(reopened.solid_panels);
         assert!(reopened.reduce_motion);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_does_not_require_a_desktop_manifest_binary() -> Result<()> {
+        let root = Stage(std::env::temp_dir().join(format!("waygate-android-abi-{}", stamp())));
+        let path = root.0.join("mods/example");
+        let arm = path.join("libraries/arm64-v8a");
+        fs::create_dir_all(&arm)?;
+        fs::write(path.join("mod.toml"), "[mod]\nid='test'\n[entry]\nnative='desktop.so'\n")?;
+        let mut ident = [0u8; 20];
+        ident[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        ident[16..20].copy_from_slice(&[3,0,183,0]);
+        fs::write(arm.join("libandroid.so"), ident)?;
+        let profile = Profile { mods:vec![path.clone()], ..Default::default() };
+        assert!(legacy_instance_mods(&profile,&root.0).is_ok());
+        assert!(validate_mod(&path,&mut std::collections::HashSet::new(),true).is_err());
         Ok(())
     }
 

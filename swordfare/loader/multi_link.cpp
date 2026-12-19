@@ -70,7 +70,7 @@ struct Write {
 
 std::vector<std::size_t> link_modules(const std::vector<LinkModule>& modules,
                                       const IsSystemLibrary& is_system,
-                                      const ResolveImport& platform) {
+                                      const ResolveImport& platform,bool list_unresolved) {
     const auto n = modules.size();
     if (n > 8) throw std::runtime_error("Swordfare link: too many guest modules");
     std::vector<ModuleInfo> info(n);
@@ -163,6 +163,7 @@ std::vector<std::size_t> link_modules(const std::vector<LinkModule>& modules,
     for (const auto i : order) {
         const auto& mod = modules[i];
         auto& plan = *mod.plan;
+        std::set<std::string_view> missing;
         std::map<std::string_view, std::optional<Symbol>> scope;
         for (const auto d : info[i].reachable) {
             for (const auto& pair : info[d].exports) {
@@ -212,8 +213,21 @@ std::vector<std::size_t> link_modules(const std::vector<LinkModule>& modules,
                     result = *address;
                 }
             }
-            if (!result) error(mod, "unresolved guest import: " + imp.name);
+            if (!result) {
+                if (!list_unresolved) error(mod,"unresolved guest import: "+imp.name);
+                missing.insert(imp.name);
+                continue;
+            }
             writes.push_back({region->bytes.data() + (imp.slot - region->address), *result});
+        }
+        if (!missing.empty()) {
+            std::string message="unresolved guest imports ("+std::to_string(missing.size())+"):";
+            std::size_t shown=0;
+            for (const auto name:missing) {
+                if (shown++>=32) { message+=" …";break; }
+                message+=" ";message+=name;
+            }
+            error(mod,message);
         }
     }
     for (const auto& write : writes)

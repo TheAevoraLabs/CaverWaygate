@@ -59,9 +59,14 @@ constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
 constexpr Word io_base = 0x29001000;
 constexpr Word dl_hook_token=0x7ffffff30000, dl_stock_token=0x7ffffff30010;
-constexpr std::array<std::string_view,10> plugin_platform_functions{
+constexpr std::string_view plugin_platform_functions[]{
     "__android_log_print","__register_atfork","__cxa_atexit","__cxa_finalize",
-    "clock_gettime","dlopen","dlsym","dlclose","__system_property_get","android_get_device_api_level"
+    "clock_gettime","dlopen","dlsym","dlclose","__system_property_get","android_get_device_api_level",
+    "__stack_chk_fail","__assert2","abort","android_set_abort_message",
+    "getpid","getauxval","time","syscall","dl_iterate_phdr",
+    "pthread_mutex_init","pthread_mutex_destroy","pthread_mutex_lock","pthread_mutex_unlock",
+    "pthread_key_create","pthread_key_delete","pthread_setspecific","pthread_getspecific","pthread_once",
+    "eglGetProcAddress"
 };
 // Bionic's NDK bits/struct_file.h: LP64 legacy FILE is 152 bytes.
 // These are guest stream identities, dispatched by the host, not host FILE*.
@@ -221,6 +226,10 @@ public:
             throw std::runtime_error(graphics_error);
         graphics = std::make_unique<swordfare::graphics::GuestGles1>(*context, 0x29800000);
         if (!graphics->Initialize(guest)) return false;
+        // Reserve guest trampolines before executing any constructor.
+        // eglGetProcAddress itself cannot add bindings from inside a call.
+        for (const auto& name:swordfare::graphics::GuestGles1::Entrypoints())
+            if (!resolve(Import{0,0,1026,2,false,name})) return false;
         if (!android->register_device_profile()) return false;
         native_class = android->register_class("com/touchfoo/swordigo/Native");
         const auto identity_string=[&](const char* method,std::string result) {
@@ -637,7 +646,7 @@ public:
             if (!get_string(m,m.read_register(0),symbol,256)) return false;
             const auto it = bound.find(symbol);
             return m.write_register(0, it != bound.end() &&
-                swordfare::graphics::GuestGles1::Supports(symbol) ? it->second : 0);
+                graphics->Available(symbol) ? it->second : 0);
         }
         if (swordfare::audio::GuestOpenAL::Supports(name)) {
             if (audio.Dispatch(name,m)) return true;
@@ -825,8 +834,15 @@ public:
                 return false;
             }
         }
+        if (name=="android_set_abort_message") {
+            std::string value;
+            if (m.read_register(0) && !get_string(m,m.read_register(0),value,1024)) return false;
+            for (char& c:value) if (static_cast<unsigned char>(c)<32 || c==127) c=' ';
+            guest_abort_message=std::move(value);return true;
+        }
         if (name == "abort" || name == "__assert2" || name == "__stack_chk_fail") {
             failure = "guest requested abort via " + name;
+            if (!guest_abort_message.empty()) failure+=": "+guest_abort_message;
             return false;
         }
         failure = "unsupported Android import: " + name;
@@ -1273,7 +1289,7 @@ public:
     unsigned entered_age = 0;
     bool privacy_consent = false, explicit_consent = false;
     std::filesystem::path preference_file;
-    std::string failure;
+    std::string failure, guest_abort_message;
     std::string display_resolution = "auto";
     bool tablet_hud = true;
 };
@@ -1343,6 +1359,7 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
         [](std::string_view name) {
             return name=="libc.so" || name=="libm.so" || name=="libdl.so" || name=="libswordigo.so" ||
                    name=="libandroid.so" || name=="liblog.so" ||
+                   name=="libEGL.so" || name=="libGLESv1_CM.so" ||
                    swordfare::sre::GameplayHooks::runtime_library(name);
         },
         [&](const Import& imp)->std::optional<Word> {
@@ -1351,14 +1368,19 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
                 if (const auto hook=runtime.gameplay_hooks.resolve(imp.name)) return hook;
             }
             if (const auto stock_export=runtime.gameplay_hooks.stock_symbol(imp.name,imp.type)) return stock_export;
+            if (imp.type==1 && (imp.name=="__sF" || imp.name=="stdin" || imp.name=="stdout" || imp.name=="stderr"))
+                return runtime.resolve(imp);
             if (imp.type!=2) return std::nullopt;
             const auto& libc=swordfare::platform::Bionic::supported_imports();
             const bool allowed=std::find(libc.begin(),libc.end(),imp.name)!=libc.end() ||
-                std::find(plugin_platform_functions.begin(),plugin_platform_functions.end(),imp.name)!=plugin_platform_functions.end() ||
+                std::find(std::begin(plugin_platform_functions),std::end(plugin_platform_functions),imp.name)!=std::end(plugin_platform_functions) ||
                 swordfare::platform::has_guest_math_import(imp.name) ||
-                swordfare::platform::has_guest_numeric_import(imp.name);
+                swordfare::platform::has_guest_numeric_import(imp.name) ||
+                (runtime.graphics && runtime.graphics->Available(imp.name)) ||
+                (runtime.files && runtime.files->dispatch(imp.name).has_value()) ||
+                (runtime.formatter && runtime.formatter->dispatch(imp.name).has_value());
             return allowed ? runtime.resolve(imp) : std::nullopt;
-        });
+        },true);
     for (const auto& plan:plans) {
         for (const auto& region : plan.regions) {
             if (!runtime.guest.map_region(region.address,region.bytes.size(),

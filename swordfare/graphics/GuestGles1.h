@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace swordfare {
 class Gles1Context;
@@ -19,6 +20,8 @@ public:
     bool Initialize(cpu::GuestMachine&);
     bool Dispatch(const std::string& name, cpu::GuestMachine&);
     static bool Supports(const std::string& name);
+    bool Available(const std::string& name) const;
+    static const std::vector<std::string>& Entrypoints();
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

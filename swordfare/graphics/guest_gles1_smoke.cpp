@@ -120,6 +120,32 @@ int main() {
        !call("glBindTexture",{GL_TEXTURE_2D,texture}) ||
        !call("glTexImage2D",{GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE}) ||
        !checked(getError()==GL_NO_ERROR,"glTexImage2D stack-based ninth argument")) return 10;
+    if (!checked(bridge.Available("glGenFramebuffersOES"),"guest framebuffer entry available")) return 10;
+    GLuint fb=0,binding=0;
+    std::array<std::uint8_t,4> readback{};
+    if (!call("glGenFramebuffersOES",{1,arena+344}) || !guest.read(arena+344,&fb,sizeof fb) || !fb ||
+        !call("glBindFramebufferOES",{0x8d40,fb}) ||
+        !call("glFramebufferTexture2DOES",{0x8d40,0x8ce0,GL_TEXTURE_2D,texture,0}) ||
+        !checked(run("glCheckFramebufferStatusOES",{0x8d40}).value==0x8cd5,"guest FBO complete") ||
+        !call("glGetIntegerv",{0x8ca6,arena+348}) || !guest.read(arena+348,&binding,sizeof binding) ||
+        !checked(binding==fb,"guest FBO name roundtrip") ||
+        !call("glReadPixels",{0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,arena+352}) ||
+        !guest.read(arena+352,readback.data(),readback.size()) ||
+        !checked(readback==rgbaData,"guest FBO pixel readback") ||
+        !checked(run("glReadPixels",{0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,strings}).status==CallStatus::import_failed,
+                 "frame readback is bounded to writable guest memory") ||
+        !call("glDeleteFramebuffersOES",{1,arena+344}) ||
+        !call("glGetIntegerv",{0x8ca6,arena+348}) || !guest.read(arena+348,&binding,sizeof binding) ||
+        !checked(binding==0,"deletion restores the guest default framebuffer")) return 10;
+    std::array<std::uint8_t,16> padded{};
+    padded.fill(0xee);
+    if (!guest.write(arena+540,padded.data(),padded.size()) ||
+        !call("glPixelStorei",{GL_PACK_ALIGNMENT,8}) ||
+        !call("glReadPixels",{1,1,1,2,GL_RGBA,GL_UNSIGNED_BYTE,arena+540}) ||
+        !guest.read(arena+540,padded.data(),padded.size()) ||
+        !checked(padded[4]==0xee && padded[7]==0xee && padded[8]!=0xee && padded[12]==0xee,
+                 "readback preserves guest pack padding") ||
+        !call("glPixelStorei",{GL_PACK_ALIGNMENT,4})) return 10;
     const uint64_t bad=0x90000;
     if(!guest.write(top,&bad,8) ||
        !checked(run("glTexImage2D",{GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE}).status

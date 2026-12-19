@@ -19,7 +19,7 @@ constexpr Unary unary[] = {
     {"sinf", std::sin}, {"tanf", std::tan},
 };
 constexpr Binary binary[] = {
-    {"atan2f", std::atan2}, {"fmodf", std::fmod}, {"powf", std::pow},
+    {"atan2f", std::atan2}, {"fmodf", std::fmod}, {"powf", std::pow}, {"hypotf", std::hypot},
 };
 
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
@@ -42,13 +42,18 @@ std::array<std::uint8_t, 4> float_le(float value) {
 } // namespace
 
 bool has_guest_math_import(std::string_view name) {
-    if (name == "pow" || name == "sincosf") return true;
+    if (name == "pow" || name == "sincosf" || name=="ldexp") return true;
     for (const auto& import : unary) if (import.name == name) return true;
     for (const auto& import : binary) if (import.name == name) return true;
     return false;
 }
 
 bool dispatch_guest_math(std::string_view name, cpu::GuestMachine& guest) {
+    if (name=="ldexp") {
+        const auto x=bits<double>(guest.read_double_bits(0));
+        const auto exp=static_cast<std::int32_t>(guest.read_register(0));
+        return guest.write_double_bits(0,bits<std::uint64_t>(std::ldexp(x,exp)));
+    }
     if (name == "pow") {
         const auto x = bits<double>(guest.read_double_bits(0));
         const auto y = bits<double>(guest.read_double_bits(1));

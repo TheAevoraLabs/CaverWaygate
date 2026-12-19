@@ -34,6 +34,7 @@ using IsSystemLibrary = std::function<bool(std::string_view)>;
 // approves a zero binding. Validation failures throw std::runtime_error.
 std::vector<std::size_t> link_modules(const std::vector<LinkModule>&,
                                        const IsSystemLibrary&,
-                                       const ResolveImport&);
+                                       const ResolveImport&,
+                                       bool list_unresolved=false);
 
 } // namespace swordfare::loader

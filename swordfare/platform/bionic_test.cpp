@@ -22,12 +22,12 @@ int main() {
     assert(guest.map_region(stack, bytes, {true, true, false}));
     assert(guest.configure_thread(stack + bytes));
     platform::Bionic bionic(guest, arena, bytes);
-    auto try_call = [&](std::string_view name, Word a = 0, Word b = 0, Word c = 0, Word d = 0) {
+    auto try_call = [&](std::string_view name, Word a = 0, Word b = 0, Word c = 0, Word d = 0, Word e = 0) {
         static Word gate = cpu::GuestMachine::import_begin;
         const Word current = gate;
         gate += 4;
         assert(bionic.bind(name, current));
-        return guest.call(code, {a, b, c, d, 0, 0, 0, current});
+        return guest.call(code, {a, b, c, d, e, 0, 0, current});
     };
     auto call = [&](std::string_view name, Word a = 0, Word b = 0, Word c = 0, Word d = 0) {
         const cpu::CallResult out = try_call(name, a, b, c, d);
@@ -50,6 +50,9 @@ int main() {
     assert(call("strcspn", data, copy) == 0);
     assert(try_call("__memcpy_chk", copy, data, 8, 7).status == cpu::CallStatus::import_failed);
     assert(call("__strncpy_chk", data + 32, copy, 16, 32) == data + 32);
+    assert(try_call("__strncpy_chk2",data+32,copy,16,32,7).status==cpu::CallStatus::returned);
+    assert(try_call("__strncpy_chk2",data+32,copy,16,32,6).status==cpu::CallStatus::import_failed);
+    assert(try_call("__strncpy_chk2",data+32,copy,33,32,7).status==cpu::CallStatus::import_failed);
     assert(call("strlen", data + 32) == 6);
     assert(call("memchr", data + 39, 0, 9) == data + 39);
     const Word bigger = call("realloc", copy, 128);

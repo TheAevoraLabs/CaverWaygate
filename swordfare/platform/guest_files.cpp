@@ -44,7 +44,7 @@ constexpr Word stderr_cookie = stdout_cookie + 152;
 constexpr size_t transfer_limit = 1024 * 1024;
 constexpr size_t stream_transfer_limit = 16 * transfer_limit;
 constexpr std::string_view stdio_names[] = {
-    "fopen", "fopen64", "freopen", "fclose", "fflush", "fread", "fwrite",
+    "fopen", "fopen64", "freopen", "fclose", "fflush", "fread", "fwrite", "fgets",
     "feof", "ferror", "clearerr", "fseek", "fseeko", "fseeko64", "ftell",
     "ftello", "ftello64", "rewind", "fputs", "fputc", "putc", "getc", "fgetc", "ungetc",
 };
@@ -362,8 +362,8 @@ struct GuestFiles::State {
             for (auto* console : {stdout, stderr}) if (std::fflush(console) == EOF && !error) error = errno;
             return error ? fail(error) : result(0);
         }
-        const bool read = name == "fread", write = name == "fwrite";
-        const Word cookie = read || write ? d :
+        const bool read = name == "fread", write = name == "fwrite", line=name=="fgets";
+        const Word cookie = read || write ? d : line ? c :
             (name == "fputs" || name == "fputc" || name == "putc" || name == "ungetc") ? b : a;
         const auto i = streams.find(cookie);
         std::FILE* stream = nullptr;
@@ -371,13 +371,13 @@ struct GuestFiles::State {
             stream = i->second.stream;
         } else if (cookie == stdout_cookie || cookie == stderr_cookie) {
             if (!write && name != "fputs" && name != "fputc" && name != "putc" && name != "fflush")
-                return fail(EBADF, read ? 0 : -1);
+                return fail(EBADF, read || line ? 0 : -1);
             stream = cookie == stdout_cookie ? stdout : stderr;
         } else if (cookie == stdin_cookie) {
             // The runner has no guest input channel. Never block on host stdin.
-            return fail(ENOTSUP, read || write ? 0 : -1);
+            return fail(ENOTSUP, read || write || line ? 0 : -1);
         } else {
-            return fail(EBADF, read || write ? 0 : -1);
+            return fail(EBADF, read || write || line ? 0 : -1);
         }
         if (name == "fclose") {
             const int status = close_stream(i);
@@ -404,6 +404,25 @@ struct GuestFiles::State {
         if (name == "fputc" || name == "putc") {
             const int value = std::fputc(static_cast<int>(a), stream);
             return value == EOF ? fail(errno) : result(value);
+        }
+        if (line) {
+            const auto n=static_cast<std::int32_t>(b);
+            if (n<=0 || static_cast<size_t>(n)>stream_transfer_limit) return fail(EINVAL,0);
+            if (!a || !guest->can_write(a,n)) return fail(EFAULT,0);
+            std::vector<std::uint8_t> bytes;
+            bytes.reserve(n);
+            while (bytes.size()+1<static_cast<size_t>(n)) {
+                const int value=std::fgetc(stream);
+                if (value==EOF) {
+                    if (std::ferror(stream)) return fail(errno,0);
+                    if (bytes.empty()) return result(0);
+                    break;
+                }
+                bytes.push_back(static_cast<std::uint8_t>(value));
+                if (value=='\n') break;
+            }
+            bytes.push_back(0);
+            return guest->write(a,bytes.data(),bytes.size()) ? result(a) : fail(EFAULT,0);
         }
         if (name == "fputs") {
             std::string str;
@@ -585,6 +604,22 @@ struct GuestFiles::State {
         }
         Leaf leaf;
         if (const int e = parent(loc, leaf)) return fail(e);
+        if (name=="access" || name=="chmod") {
+            if (name=="access" && (b & ~Word{R_OK|W_OK|X_OK})) return fail(EINVAL);
+            if (loc.resource && (name=="chmod" || (b&W_OK))) return fail(EROFS);
+            if (name=="chmod" && loc.parts.empty()) return fail(EBUSY);
+            Fd inode(::openat(leaf.parent.get(),leaf.name.c_str(),O_PATH|O_NOFOLLOW|O_CLOEXEC));
+            if (!inode) return fail(errno);
+            struct stat st{};
+            if (::fstat(inode.get(),&st)<0) return fail(errno);
+            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return fail(EACCES);
+            const auto pinned="/proc/self/fd/"+std::to_string(inode.get());
+            if (name=="access") return ::access(pinned.c_str(),static_cast<int>(b))<0 ? fail(errno) : result(0);
+            if (S_ISREG(st.st_mode) && st.st_nlink!=1) return fail(EACCES);
+            Fd file(::open(pinned.c_str(),O_RDONLY|O_NONBLOCK|O_CLOEXEC));
+            if (!file) return fail(errno);
+            return ::fchmod(file.get(),static_cast<mode_t>(b&0700))<0 ? fail(errno) : result(0);
+        }
         if (name == "rename" || name == "remove") {
             if (loc.resource) return fail(EROFS);
             if (loc.parts.empty() || (shared_fd && !loc.shared && loc.parts.size() == 1 && loc.parts[0] == "files")) return fail(EBUSY);
@@ -645,7 +680,7 @@ GuestFiles::GuestFiles(Guest& guest, Word errno_cell, std::filesystem::path stat
     : state_(std::make_shared<State>(guest, errno_cell, std::move(state), std::move(resource_root))) {}
 
 std::optional<Guest::Import> GuestFiles::dispatch(std::string_view name) const {
-    constexpr std::string_view names[] = {"stat", "stat64", "mkdir", "rename", "remove", "open", "open64", "__open_2",
+    constexpr std::string_view names[] = {"stat", "stat64", "access", "chmod", "mkdir", "rename", "remove", "open", "open64", "__open_2",
                                           "close", "read", "write", "lseek", "lseek64", "fstat", "fstat64",
                                           "gzdopen", "gzclose", "gzread", "gzwrite",
                                           "opendir", "readdir", "readdir64", "closedir"};

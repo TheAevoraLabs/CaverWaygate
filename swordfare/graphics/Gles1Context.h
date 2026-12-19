@@ -37,6 +37,7 @@ public:
     bool ToRender(float& x,float& y) const;
     unsigned RenderScale() const { return scale_; }
     unsigned ViewZoom() const { return zoom_; }
+    unsigned GuestDefaultFramebuffer() const { return canvas_; }
     const std::string& Version() const { return version_; }
     const std::string& Renderer() const { return renderer_; }
 private:

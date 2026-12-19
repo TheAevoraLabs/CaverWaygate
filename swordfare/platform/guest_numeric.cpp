@@ -20,9 +20,9 @@ using Guest = cpu::GuestMachine;
 enum class Conversion { binary64, binary32, signed64, unsigned64 };
 
 std::optional<Conversion> conversion_for(std::string_view name) {
-    if (name == "strtod") return Conversion::binary64;
+    if (name == "strtod" || name == "atof") return Conversion::binary64;
     if (name == "strtof") return Conversion::binary32;
-    if (name == "strtol" || name == "strtoll") return Conversion::signed64;
+    if (name == "strtol" || name == "strtoll" || name == "atoi") return Conversion::signed64;
     if (name == "strtoul" || name == "strtoull") return Conversion::unsigned64;
     return std::nullopt;
 }
@@ -91,7 +91,8 @@ bool dispatch_guest_numeric(std::string_view name, Guest& guest, Word guest_errn
     if (!conversion) return false;
 
     const auto source = guest.read_register(0);
-    const auto endptr = guest.read_register(1);
+    const bool convenience=name=="atof" || name=="atoi";
+    const auto endptr = convenience ? 0 : guest.read_register(1);
     if ((endptr && !guest.can_write(endptr, sizeof(Word))) ||
         !guest_errno_address || !guest.can_write(guest_errno_address, sizeof(std::uint32_t)))
         return false;
@@ -99,7 +100,7 @@ bool dispatch_guest_numeric(std::string_view name, Guest& guest, Word guest_errn
     std::string input;
     if (!read_string(guest, source, input)) return false;
 
-    const auto base = bits<std::int32_t>(static_cast<std::uint32_t>(guest.read_register(2)));
+    const auto base = name=="atoi" ? 10 : bits<std::int32_t>(static_cast<std::uint32_t>(guest.read_register(2)));
     if ((*conversion == Conversion::signed64 || *conversion == Conversion::unsigned64) &&
         base != 0 && (base < 2 || base > 36)) {
         // Invalid-base conversion must not consume any of the input.
@@ -138,7 +139,7 @@ bool dispatch_guest_numeric(std::string_view name, Guest& guest, Word guest_errn
     if (*conversion == Conversion::binary64) return guest.write_double_bits(0, result);
     if (*conversion == Conversion::binary32)
         return guest.write_float_bits(0, static_cast<std::uint32_t>(result));
-    return guest.write_register(0, result);
+    return guest.write_register(0,name=="atoi" ? static_cast<std::uint32_t>(result) : result);
 }
 
 } // namespace swordfare::platform
