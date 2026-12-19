@@ -9,6 +9,6 @@ libs=${DYNARMIC_LIB_DIR:-"$neo/bin/libs"}
     "$here/init_probe.cpp" "$here/stock_controls.cpp" "$here/../abi/adapter.cpp" "$here/../cpu/guest_machine.cpp" \
     "$here/../sre/gameplay_hooks.cpp" "$here/../android/runtime.cpp" "$here/../android/jni_table.cpp" "$here/../platform/guest_files.cpp" "$here/../platform/guest_format.cpp" "$here/../platform/guest_pthread.cpp" \
     "$here/../graphics/Gles1Context.cpp" "$here/../graphics/GuestGles1.cpp" \
-    "$here/../audio/OpenALHost.cpp" "$here/../audio/GuestOpenAL.cpp" "$here/../audio/MusicPlayer.cpp" "$here/../platform/bionic.cpp" "$here/../platform/guest_math.cpp" "$here/../platform/guest_locale.cpp" "$here/../platform/guest_numeric.cpp" "$here/../loader/plan.cpp" "$here/../loader/multi_link.cpp" \
+    "$here/../audio/OpenALHost.cpp" "$here/../audio/GuestOpenAL.cpp" "$here/../audio/MusicPlayer.cpp" "$here/../platform/bionic.cpp" "$here/../platform/host_process.cpp" "$here/../platform/guest_math.cpp" "$here/../platform/guest_locale.cpp" "$here/../platform/guest_numeric.cpp" "$here/../loader/plan.cpp" "$here/../loader/multi_link.cpp" \
     "$libs/libdynarmic.a" "$libs/libZydis.a" "$libs/libZycore.a" \
     "$libs/libmcl.a" "$libs/libfmt.a" -pthread -ldl -lz $(pkg-config --libs sdl3 libmpg123) -o "$1"

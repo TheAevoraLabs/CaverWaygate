@@ -24,12 +24,13 @@ controls are confined to the diagnostic runner.
 
 ## Explicit Waygate process launch
 
-This is an opt-in CLI route, not a replacement for Waygate’s ReCaver backend.
-Build the normal Waygate binary and place these two developer sidecars beside
-it (use a disposable output directory for evaluation):
-
-- `swordfare-preflight`: build with `cargo build --locked --manifest-path swordfare/preflight/Cargo.toml`.
-- `swordfare-runner`: build with `bash swordfare/runner/build-local.sh /path/to/swordfare-runner`.
+This is the opt-in CLI route to the same Swordfare runtime used by Waygate’s
+Legacy backend. Nightly and Light are separate ReCaver backends.
+Build Waygate normally and put only `swordfare-runner` beside it
+(`bash swordfare/runner/build-local.sh /path/to/swordfare-runner`).
+Waygate starts its internal Rust preflight worker using the launcher executable.
+The standalone `swordfare-preflight` CLI remains available for developer tools,
+but is not a runtime sidecar.
 
 Then use `waygate --swordfare PACKAGE ASSETS_ROOT STATE_DIR`. The launcher
 starts the Rust preflight and the native runner as separate processes and
@@ -46,7 +47,13 @@ startup error, not a renderer fallback. No native Windows build or gameplay
 has been qualified yet.
 
 Waygate's Legacy backend now uses the selected instance and retained original
-ARM64 library, rather than a separate Swordfare card. See
+ARM64 library, rather than a separate Swordfare card. APK/APKS/APKM/XAPK
+asset import also retains the verified stock ARM64 engine if the archive
+includes it. A missing or incompatible engine does not reject the assets.
+Use normal Import or Settings → Engine → Add engine library to select a
+verified stock ARM64 `libswordigo.so` separately without reimporting assets.
+
+See
 [Kiwi mods in Waygate Legacy](../../docs/swordfare/KIWI-INSTANCES.md) for the
 normal Store and local ZIP paths, save warnings, and compatibility limits.
 

@@ -52,6 +52,20 @@ with tempfile.TemporaryDirectory() as temp:
     assert (active / "mod/custom.scl").read_bytes() == b"scene fixture"
     assert not (active / "menu.scene").exists()
     assert not (active.parent / "music").exists()
+    # The standalone-file picker routes through stock validation, not the ZIP
+    # importer. A rejected library must not undo an assets-only import.
+    invalid_native = root / "libswordigo.so"
+    invalid_native.write_bytes(b"not an Android shared object")
+    previous = library.read_bytes()
+    rejected = subprocess.run([exe, "import", invalid_native], env=env, capture_output=True)
+    version = json.loads(subprocess.check_output([exe, "--version-json"], env=env))
+    expected = (b"AArch64 shared object" if version.get("legacySwordfare", True)
+                else b"does not include Swordfare Legacy")
+    assert rejected.returncode and expected in rejected.stderr, rejected.stderr
+    if not version.get("legacySwordfare", True):
+        assert not (library.parent / "legacy-engine").exists()
+    assert library.read_bytes() == previous
+    assert not list((library.parent / "legacy-engine").glob(".engine-*.tmp"))
     folder = root / "direct"
     folder.mkdir()
     (folder / "manual.scl").write_bytes(b"manual fixture")

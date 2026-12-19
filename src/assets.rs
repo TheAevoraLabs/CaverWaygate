@@ -137,14 +137,25 @@ impl Library {
         crate::swordfare::install_stock_engine(path, &self.legacy_engine_path())
     }
 
-    pub fn import_progress(&mut self, path: &Path, progress: &dyn Fn(usize)) -> Result<()> {
+    pub fn import_progress(&mut self, path: &Path, progress: &dyn Fn(usize)) -> Result<&'static str> {
         let ext = path
             .extension()
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
+        if path.is_file() && ext == "so" {
+            self.import_legacy_stock(path)?;
+            return Ok("Legacy engine saved");
+        }
         if !path.is_file() || !matches!(ext.as_str(), "apk" | "apks" | "xapk" | "apkm") {
-            return self.import_package(path, None);
+            let previous = self.assets.clone();
+            self.import_package(path, None)?;
+            if path.is_file() && ext == "zip" && self.assets != previous
+                && crate::swordfare::available() && self.legacy_engine().is_none()
+            {
+                return Ok("Assets imported. For Legacy, import the stock ARM64 libswordigo.so separately.");
+            }
+            return Ok("Import complete");
         }
         let shared = self.root.join("assets");
         fs::create_dir_all(&shared)?;
@@ -173,9 +184,16 @@ impl Library {
         // A normal asset import also remembers the original ARM64 engine
         // when it matches the known stock build. Other APKs remain valid
         // asset sources for ReCaver without replacing an existing engine.
-        if !self.legacy_engine_path().is_file() {
-            let _ = self.import_legacy_stock(path);
+        let mut engine_available = self.legacy_engine().is_some();
+        if crate::swordfare::available() && !engine_available {
+            engine_available = self.import_legacy_stock(path).is_ok();
         }
-        Ok(())
+        if !crate::swordfare::available() {
+            Ok("Assets imported")
+        } else if engine_available {
+            Ok("Assets imported · Legacy engine available")
+        } else {
+            Ok("Assets imported. For Legacy, import the stock ARM64 libswordigo.so separately.")
+        }
     }
 }

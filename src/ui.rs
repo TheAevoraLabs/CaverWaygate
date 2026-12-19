@@ -49,6 +49,8 @@ enum CommandUi {
     Add(PathBuf),
     Restore(PathBuf),
     Duplicate,
+    DeleteProfile,
+    DeleteProfileDecision(bool),
     Folder,
     Pick(bool),
 }
@@ -88,6 +90,7 @@ struct Home {
     stop: Option<Sender<SessionCommand>>,
     native_warning: Option<NativeModWarning>,
     legacy_display_window: Option<AnyWindowHandle>,
+    delete_profile: Option<usize>,
     legacy_warning: bool,
     legacy_approved: bool,
     events: Receiver<UiSessionEvent>,
@@ -98,6 +101,18 @@ struct Home {
 }
 impl Home {
     fn action(&mut self, action: CommandUi, cx: &mut Context<Self>) {
+        if let Some(index) = self.delete_profile {
+            if let CommandUi::DeleteProfileDecision(confirm) = action {
+                self.delete_profile = None;
+                if confirm && self.lib.selected == index {
+                    self.work(cx, move |lib| {
+                        lib.archive_profile(index)?;
+                        Ok("Profile removed. Its files are in deleted-profiles.")
+                    });
+                }
+            }
+            return;
+        }
         if self.legacy_warning {
             if self.busy { return; }
             match action {
@@ -140,7 +155,13 @@ impl Home {
         }
         use CommandUi::*;
         match action {
-            NativeDecision(_) | LegacyDecision(_) | LegacyBackup => return,
+            NativeDecision(_) | LegacyDecision(_) | LegacyBackup | DeleteProfileDecision(_) => return,
+            DeleteProfile => {
+                if self.stop.is_none() && self.lib.profiles.len() > 1 {
+                    self.delete_profile = Some(self.lib.selected);
+                }
+                return;
+            }
             SettingsTab(engine) => {
                 self.engine_tab = engine;
                 return;
@@ -193,6 +214,12 @@ impl Home {
                 }
                 let choice = self.lib.profile().engine_profile();
                 if choice == EngineProfile::Legacy {
+                    if !crate::swordfare::available() {
+                        self.engine_tab = true;
+                        self.page = 6;
+                        self.message = crate::swordfare::unavailable_message().into();
+                        return;
+                    }
                     if self.lib.legacy_engine().is_none() {
                         self.engine_tab = true;
                         self.page = 6;
@@ -508,12 +535,13 @@ impl Home {
         })
         .detach();
         self.work(cx, move |lib| {
+            let mut message = "Import complete";
             for path in paths {
-                lib.import_progress(&path, &|n| {
+                message = lib.import_progress(&path, &|n| {
                     count.store(n, std::sync::atomic::Ordering::Relaxed)
                 })?;
             }
-            Ok("Import complete")
+            Ok(message)
         })
     }
     fn read_log(&mut self) {
@@ -596,7 +624,9 @@ impl Home {
     }
     fn engine_choices(&self, choice: EngineProfile, cx: &mut Context<Self>) -> Div {
         div().flex().flex_wrap().gap_2().children(
-            EngineProfile::ALL.into_iter().map(|engine|
+            EngineProfile::ALL.into_iter()
+                .filter(|engine| *engine != EngineProfile::Legacy || crate::swordfare::available())
+                .map(|engine|
                 self.button(engine.label(), CommandUi::Engine(engine), engine == choice, cx))
         )
     }
@@ -825,7 +855,7 @@ impl Home {
         let disabled = self.stop.is_some()
             && matches!(
                 op,
-                Native(_) | SwordfareResolution(_) | LegacyPresentation(_) | LegacyEdgeSmoothing(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Engine(_) | RegisterLegacy
+                Native(_) | SwordfareResolution(_) | LegacyPresentation(_) | LegacyEdgeSmoothing(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Engine(_) | RegisterLegacy | DeleteProfile
             );
         let base = div()
             .id(id)
@@ -1129,6 +1159,12 @@ impl Render for Home {
             }
             1 if swordfare => {
                 page = page.child(section("Mods", "Legacy uses this instance’s enabled Kiwi resources, music and Android ARM64 libraries. Desktop-only mods need ReCaver."));
+            }
+            6 if self.engine_tab && swordfare && !crate::swordfare::available() => {
+                page = page
+                    .child(section("Engine", "Choose the runtime for this instance."))
+                    .child(self.engine_choices(choice, cx))
+                    .child(caption(crate::swordfare::unavailable_message()));
             }
             6 if self.engine_tab && swordfare => {
                 let resolution = p.legacy_resolution();
@@ -1628,6 +1664,10 @@ impl Render for Home {
                         .child(self.button("Open folder", Folder, false, cx))
                         .child(self.button("Back up", Backup, true, cx)),
                 );
+                if l.profiles.len() > 1 {
+                    page = page.child(row("Waygate profile", "Remove this instance and keep a recoverable copy of its files.")
+                        .child(self.button("Delete profile", DeleteProfile, false, cx)));
+                }
                 let backups = l.backups();
                 page = page.child(caption(format!("BACKUPS    /    {}", backups.len())).mt_6());
                 for (i, b) in backups.iter().enumerate() {
@@ -2072,6 +2112,13 @@ impl Render for Home {
             .id("home")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                if s.delete_profile.is_some() {
+                    if e.keystroke.key == "escape" {
+                        s.action(CommandUi::DeleteProfileDecision(false), cx);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if s.legacy_warning {
                     if e.keystroke.key == "escape" {
                         s.action(CommandUi::LegacyDecision(false), cx);
@@ -2108,7 +2155,7 @@ impl Render for Home {
             .child(self.scene.clone())
             .on_drop(
                 cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    if !s.legacy_warning && s.native_warning.is_none() { s.import(paths.paths().to_vec(), cx); }
+                    if s.delete_profile.is_none() && !s.legacy_warning && s.native_warning.is_none() { s.import(paths.paths().to_vec(), cx); }
                 }),
             )
             .child(
@@ -2140,6 +2187,19 @@ impl Render for Home {
                             ),
                     ),
             )
+            .when_some(self.delete_profile, |root, index| {
+                root.child(div().absolute().inset_0().occlude().flex().items_center()
+                    .justify_center().bg(gpui::black().opacity(0.75))
+                    .child(div().flex().flex_col().gap_4().w(px(520.)).p_6()
+                        .rounded(px(16.)).border_1().border_color(rgb(0x7c6140))
+                        .bg(rgb(0x181a2a)).shadow_lg()
+                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Delete {}?", self.lib.profiles[index].title)))
+                        .child(caption("This removes the Waygate profile from your library and archives its saves, mods, and settings. Shared assets and engines are not changed."))
+                        .child(div().flex().justify_end().gap_3()
+                            .child(self.button("Cancel", DeleteProfileDecision(false), false, cx))
+                            .child(self.button("Delete profile", DeleteProfileDecision(true), true, cx)))))
+            })
             .when(self.legacy_warning, |root| {
                 root.child(div().absolute().inset_0().occlude().flex().items_center()
                     .justify_center().bg(gpui::black().opacity(0.75))
@@ -2244,6 +2304,7 @@ pub fn run(lib: Library) {
                             stop: None,
                             native_warning: None,
                             legacy_display_window: None,
+                            delete_profile: None,
                             legacy_warning: false,
                             legacy_approved: false,
                             message: "Drop an APK, ZIP or trusted mod folder to import".into(),

@@ -85,6 +85,10 @@ pub struct Profile {
     pub title: String,
     pub mods: Vec<PathBuf>,
     pub light: bool,
+    // Ordinal storage was implicit in older libraries. Once a profile is
+    // archived, surviving profiles keep their original directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage_slot: Option<usize>,
     #[serde(default)]
     pub disabled: Vec<usize>,
     #[serde(default)]
@@ -474,6 +478,10 @@ impl Library {
         if lib.selected >= lib.profiles.len() {
             return Err("Invalid profile index".into());
         }
+        let mut slots = std::collections::HashSet::new();
+        if !(0..lib.profiles.len()).all(|index| slots.insert(lib.profile_slot(index))) {
+            return Err("Profile storage directories must be unique".into());
+        }
         let mut roots = vec![
             env::current_exe()?.parent().unwrap().to_owned(),
             dirs.data_local_dir().parent().unwrap().join("recaver"),
@@ -573,8 +581,96 @@ impl Library {
         fs::rename(tmp, self.root.join("library.json"))?;
         Ok(())
     }
+    fn profile_slot(&self, index: usize) -> usize {
+        self.profiles[index].storage_slot.unwrap_or(index)
+    }
+    fn profile_dir(&self, index: usize) -> PathBuf {
+        self.root.join(format!("profile-{}", self.profile_slot(index)))
+    }
     pub fn dir(&self) -> PathBuf {
-        self.root.join(format!("profile-{}", self.selected))
+        self.profile_dir(self.selected)
+    }
+    fn next_profile_slot(&self) -> Result<usize> {
+        let mut slot = (0..self.profiles.len()).map(|index| self.profile_slot(index))
+            .max().map_or(Some(0), |slot| slot.checked_add(1)).ok_or("Profile storage exhausted")?;
+        loop {
+            match fs::symlink_metadata(self.root.join(format!("profile-{slot}"))) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(slot),
+                Err(error) => return Err(error.into()),
+                Ok(_) => slot = slot.checked_add(1).ok_or("Profile storage exhausted")?,
+            }
+        }
+    }
+    pub(crate) fn archive_profile(&mut self, index: usize) -> Result<PathBuf> {
+        if self.profiles.len() <= 1 {
+            return Err("Keep at least one Waygate profile".into());
+        }
+        if index >= self.profiles.len() {
+            return Err("Selected profile no longer exists".into());
+        }
+        let slot = self.profile_slot(index);
+        let source = self.profile_dir(index);
+        let source_canonical = source.canonicalize().ok();
+        let under_source = |path: &Path| {
+            path.starts_with(&source) || source_canonical.as_ref().is_some_and(|root| {
+                path.canonicalize().is_ok_and(|value| value.starts_with(root))
+            })
+        };
+        if under_source(&self.assets) || self.engines.iter().any(|path| under_source(path))
+            || self.legacy_source.as_ref().is_some_and(|p| under_source(&p.package) || under_source(&p.assets))
+            || self.profiles.iter().enumerate().any(|(i, p)| i != index &&
+                (p.mods.iter().any(|path| under_source(path))
+                    || p.artwork.as_ref().is_some_and(|path| under_source(path))
+                    || p.swordfare.as_ref().is_some_and(|p| under_source(&p.package) || under_source(&p.assets))))
+        {
+            return Err("Another profile or shared resource still uses this profile folder".into());
+        }
+        let lock = match fs::symlink_metadata(&source) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                let lock_path = source.join("running.lock");
+                if lock_path.is_symlink() { return Err("Invalid profile lock path".into()); }
+                let lock = fs::OpenOptions::new().write(true).create(true).truncate(false)
+                    .open(lock_path)?;
+                lock.try_lock().map_err(|_| "Stop this profile before deleting it")?;
+                Some(lock)
+            }
+            Ok(_) => return Err("Invalid profile directory".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let archive_root = self.root.join("deleted-profiles");
+        if archive_root.is_symlink() { return Err("Invalid deleted profiles directory".into()); }
+        fs::create_dir_all(&archive_root)?;
+        let archive = archive_root.join(format!("profile-{slot}-{}", stamp()));
+        fs::create_dir(&archive)?;
+        let mut record = self.profiles[index].clone();
+        record.storage_slot = Some(slot);
+        fs::write(archive.join("profile.json"), serde_json::to_vec_pretty(&record)?)?;
+        let archived_data = archive.join(format!("profile-{slot}"));
+        // Close the lock handle inside the directory before moving it on Windows.
+        #[cfg(windows)]
+        let had_data = { let active = lock.is_some(); drop(lock); active };
+        #[cfg(not(windows))]
+        let had_data = lock.is_some();
+        if had_data { fs::rename(&source, &archived_data)?; }
+
+        let previous = self.profiles.clone();
+        let selected = self.selected;
+        for (i, profile) in self.profiles.iter_mut().enumerate() {
+            profile.storage_slot.get_or_insert(i);
+        }
+        self.profiles.remove(index);
+        self.selected = if selected > index { selected - 1 } else { selected.min(self.profiles.len() - 1) };
+        if let Err(error) = self.save() {
+            self.profiles = previous;
+            self.selected = selected;
+            if had_data && let Err(rollback) = fs::rename(&archived_data, &source) {
+                return Err(format!("Could not save library: {error}; profile files remain in {} ({rollback})",
+                    archive.display()).into());
+            }
+            return Err(error);
+        }
+        Ok(archive)
     }
     pub fn engine_settings(&self) -> NativeSettings {
         NativeSettings::load(&self.dir().join("saves"))
@@ -622,7 +718,8 @@ impl Library {
             profile.mods.push(m);
         }
         let next = self.profiles.len();
-        let dest = self.root.join(format!("profile-{next}"));
+        let slot = self.next_profile_slot()?;
+        let dest = self.root.join(format!("profile-{slot}"));
         if dest.exists() {
             return Err("Profile directory already exists".into());
         }
@@ -652,6 +749,7 @@ impl Library {
         }
         profile.title = format!("{} · {}", profile.title, next + 1);
         fs::rename(stage, dest)?;
+        profile.storage_slot = Some(slot);
         self.profiles.push(profile);
         self.selected = next;
         self.save()
@@ -674,7 +772,7 @@ impl Library {
         Ok(())
     }
     pub fn import(&mut self, path: &Path) -> Result<()> {
-        self.import_progress(path, &|_| {})
+        self.import_progress(path, &|_| {}).map(|_| ())
     }
     pub fn import_package(
         &mut self,
@@ -753,7 +851,8 @@ impl Library {
             }
         }
         let next = self.profiles.len();
-        let dest = self.root.join(format!("profile-{next}"));
+        let slot = self.next_profile_slot()?;
+        let dest = self.root.join(format!("profile-{slot}"));
         if dest.exists() {
             return Err("Profile directory already exists".into());
         }
@@ -839,7 +938,7 @@ impl Library {
                         && old.version != item.version
                 })
             {
-                let old = self.root.join(format!("profile-{index}"));
+                let old = self.profile_dir(index);
                 let lock = fs::File::create(old.join("running.lock"))?;
                 lock.try_lock()?;
                 overlay_progress(&old.join("saves"), &stage.0.join("saves"))?;
@@ -866,6 +965,7 @@ impl Library {
             }
         }
         fs::rename(&stage.0, &dest)?;
+        profile.storage_slot = Some(slot);
         self.profiles.push(profile);
         self.selected = next;
         self.save()
@@ -880,6 +980,9 @@ impl Library {
         let d = self.dir();
         let choice = profile.engine_profile();
         if choice == EngineProfile::Legacy {
+            if !crate::swordfare::available() {
+                return Err(crate::swordfare::unavailable_message().into());
+            }
             // Diagnostic sessions may run only on disposable saves.
             // A live session cannot touch existing saves without explicit UI consent.
             let consent = controls.try_recv().ok();
@@ -1214,6 +1317,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn archive_keeps_other_profile_paths_and_saves() -> Result<()> {
+        let root = env::temp_dir().join(format!("waygate-profile-archive-{}", stamp()));
+        let _stage = Stage(root.clone());
+        for slot in 0..3 {
+            fs::create_dir_all(root.join(format!("profile-{slot}/saves")))?;
+            fs::write(root.join(format!("profile-{slot}/saves/test.gplayer")), [slot as u8])?;
+        }
+        let mut lib = Library {
+            root: root.clone(),
+            profiles: vec![Profile::default(); 3],
+            selected: 2,
+            ..Default::default()
+        };
+        lib.profiles[0].mods.push(root.join("profile-1/mods/shared"));
+        assert!(lib.archive_profile(1).is_err());
+        lib.profiles[0].mods.clear();
+
+        let lock = fs::File::create(root.join("profile-1/running.lock"))?;
+        lock.try_lock()?;
+        assert!(lib.archive_profile(1).is_err());
+        drop(lock);
+
+        let archive = lib.archive_profile(1)?;
+        assert_eq!(fs::read(archive.join("profile-1/saves/test.gplayer"))?, [1]);
+        assert!(archive.join("profile.json").is_file());
+        assert!(!root.join("profile-1").exists());
+        assert_eq!(lib.selected, 1);
+        assert_eq!(lib.dir(), root.join("profile-2"));
+        assert_eq!(fs::read(lib.dir().join("saves/test.gplayer"))?, [2]);
+        let mut saved: Library = serde_json::from_slice(&fs::read(root.join("library.json"))?)?;
+        saved.root = root;
+        assert_eq!(saved.dir(), lib.dir());
+        assert_eq!(saved.next_profile_slot()?, 3);
+        saved.archive_profile(0)?;
+        assert!(saved.archive_profile(0).is_err());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn missing_desktop_entries_reach_preflight_but_must_stay_inside_mod() -> Result<()> {
@@ -1429,7 +1571,11 @@ if [ -f hang ]; then exec sleep 30; fi
         lib.set_legacy_edge_smoothing(true)?;
         let (_, controls) = std::sync::mpsc::channel();
         let denied = lib.launch(false, |_| {}, controls).unwrap_err();
-        assert!(denied.to_string().contains("save warning"));
+        if crate::swordfare::available() {
+            assert!(denied.to_string().contains("save warning"));
+        } else {
+            assert_eq!(denied.to_string(), crate::swordfare::unavailable_message());
+        }
         assert!(!same_instance.join("legacy-runtime").exists());
         lib.backup()?;
         let backup = lib.backups().remove(0);

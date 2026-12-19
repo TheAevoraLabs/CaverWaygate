@@ -18,15 +18,44 @@ fn sidecar(directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(executable)
 }
 
+#[cfg(feature = "legacy-swordfare")]
+pub(crate) const WORKER_SWITCH: &str = swordfare_preflight::WORKER_SWITCH;
+#[cfg(not(feature = "legacy-swordfare"))]
+pub(crate) const WORKER_SWITCH: &str = "--internal-swordfare-preflight";
+
+pub(crate) const fn available() -> bool {
+    cfg!(all(feature = "legacy-swordfare", target_os = "linux"))
+}
+
+#[cfg(not(feature = "legacy-swordfare"))]
+pub(crate) fn unavailable_message() -> &'static str {
+    "This Waygate build does not include Swordfare Legacy. Choose Nightly or Light."
+}
+#[cfg(feature = "legacy-swordfare")]
+pub(crate) fn unavailable_message() -> &'static str {
+    "Swordfare Legacy is currently supported on Linux only. Choose Nightly or Light."
+}
+
+#[cfg(feature = "legacy-swordfare")]
+fn preflight_worker() -> Result<Command> {
+    let mut worker = crate::library::engine_command(&std::env::current_exe()?);
+    worker.arg(WORKER_SWITCH).stdin(Stdio::null());
+    Ok(worker)
+}
+
+#[cfg(not(feature = "legacy-swordfare"))]
+fn preflight_worker() -> Result<Command> {
+    Err(unavailable_message().into())
+}
+
 pub(crate) fn install_stock_engine(input: &Path, destination: &Path) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let preflight = sidecar(exe.parent().ok_or("No Waygate binary directory")?, "swordfare-preflight")?;
+    if !available() { return Err(unavailable_message().into()); }
     let parent = destination.parent().ok_or("Missing Legacy engine directory")?;
     fs::create_dir_all(parent)?;
     let pending = parent.join(format!(".engine-{}-{}.tmp", std::process::id(), crate::library::stamp()));
     let output = fs::OpenOptions::new().write(true).create_new(true).open(&pending)?;
     let result = (|| -> Result<()> {
-        let run = Command::new(preflight).arg("--extract-stock-engine").arg(input)
+        let run = preflight_worker()?.arg("--extract-stock-engine").arg(input)
             .stdout(output).output()?;
         if !run.status.success() {
             return Err(format!("Unsupported Legacy engine: {}",
@@ -277,7 +306,7 @@ impl InstanceMods {
         Ok(())
     }
 
-    fn prepare(&self, state: &Path, preflight: &Path) -> Result<Option<InstancePlans>> {
+    fn prepare(&self, state: &Path) -> Result<Option<InstancePlans>> {
         if self.asset_roots.is_empty() && self.libraries.is_empty() { return Ok(None); }
         let path = state.join(format!(".instance-mods-{}-{}", std::process::id(), crate::library::stamp()));
         let mut builder = fs::DirBuilder::new();
@@ -292,8 +321,8 @@ impl InstanceMods {
         for (slot, library) in self.libraries.iter().enumerate() {
             let mut output = fs::OpenOptions::new().create_new(true).write(true)
                 .open(plans.0.join(format!("{slot}.plan")))?;
-            let mut child = Command::new(preflight).arg("--write-plugin-plan")
-                .arg(library).arg(slot.to_string()).stdin(Stdio::null())
+            let mut child = preflight_worker()?.arg("--write-plugin-plan")
+                .arg(library).arg(slot.to_string())
                 .stdout(Stdio::piped()).spawn()?;
             let copied = match child.stdout.take() {
                 Some(pipe) => io::copy(&mut pipe.take(remaining + 1), &mut output),
@@ -325,8 +354,8 @@ fn launch_profile(
     profile: &Profile, state: &Path, shared_saves: Option<&Path>, mods: &InstanceMods, mut status: impl FnMut(LaunchStatus),
     control: std::sync::mpsc::Receiver<SessionCommand>, smoke: bool, experimental: bool,
 ) -> Result<LaunchOutcome> {
-    if !cfg!(target_os = "linux") {
-        return Err("Swordfare’s native runner is currently qualified on Linux only".into());
+    if !available() {
+        return Err(unavailable_message().into());
     }
     let package = &profile.package;
     let assets = &profile.assets;
@@ -337,7 +366,6 @@ fn launch_profile(
     if !menu.is_file() { return Err("Import the shared Swordigo game assets into Waygate first".into()); }
     let here = std::env::current_exe()?;
     let directory = here.parent().ok_or("No Waygate executable directory")?;
-    let preflight = sidecar(directory, "swordfare-preflight")?;
     let runner = sidecar(directory, "swordfare-runner")?;
     let marker_name = if experimental { ".swordfare-experimental-v1" } else { ".swordfare-profile-v1" };
     if state.exists() {
@@ -388,7 +416,7 @@ fn launch_profile(
         command.env_remove("SWORDF_DEV_PLUGIN_DIR").env_remove("SWORDF_DEV_PLUGIN_PLAN")
             .env_remove("SWORDF_DEV_GLOBAL_ASSETS").env_remove("SWORDF_DEV_SELECTED_ASSETS");
     }
-    let instance_plans = mods.prepare(state, &preflight)?;
+    let instance_plans = mods.prepare(state)?;
     if let Some(plans) = &instance_plans {
         command.arg("--instance-mods").arg(&plans.0);
         if mods.package_roots.is_empty() { command.args(&mods.asset_roots); }
@@ -440,7 +468,7 @@ fn launch_profile(
         command.stdout(Stdio::piped()).stderr(output.try_clone()?);
         log = Some(output);
     }
-    let mut loader = Command::new(preflight)
+    let mut loader = preflight_worker()?
         .arg(if experimental { "--write-experimental-plan" } else { "--write-runner-plan" })
         .arg(&package)
         .stdout(Stdio::piped())

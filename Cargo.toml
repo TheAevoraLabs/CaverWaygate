@@ -8,7 +8,12 @@ description = "Desktop launcher for ReCaver with isolated game profiles and shar
 readme = "README.md"
 publish = false
 
+[features]
+default = ["legacy-swordfare"]
+legacy-swordfare = ["dep:swordfare-preflight"]
+
 [dependencies]
+swordfare-preflight = { path = "swordfare/preflight", optional = true }
 gpui = {package="gpui-fast", version="=0.1.15"}
 gpui_platform = {package="gpui-fast-platform",version="=0.1.15", features=["wayland","x11","font-kit"]}
 horizon-launcher-scenery = {path="vendor/horizon/scenery"}

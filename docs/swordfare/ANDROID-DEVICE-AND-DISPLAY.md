@@ -2,13 +2,12 @@
 
 - **F10:** cycle internal render resolution 100%, 85%, 70%, 55%. The output
   window and aspect ratio stay unchanged.
-- **F12:** cycle the final image zoom 100%, 110%, 125%. This is centered
-  display zoom, not a modification to Swordigo's camera or gameplay.
-  Mouse and touch coordinates follow the visible image.
-- **F11** still toggles fullscreen. **F4** still opens Waygate display
-  settings. F10/F12 take effect immediately and are session-local.
-- Scaling and zoom require a desktop OpenGL compatibility context with
-  MSAA off. Native GLES remains usable at its normal drawable size.
+- **F12** (or **F11**): toggle SDL borderless fullscreen and return to the
+  previous window size on exit. The shortcut does not change image zoom.
+- **F4:** open Waygate display settings. Keyboard display changes apply to
+  the current session.
+- Internal render scaling requires a desktop OpenGL compatibility context
+  with MSAA off. Fullscreen works with native GLES too.
 
 Physical SDL touch events carry separate game IDs keyed by touch device
 and finger. The runner forwards begin, move, end and cancel without
@@ -68,3 +67,13 @@ GLES path separately ran 120 frames at its default size. JNI unit tests
 checked API 29, version string 10, ARM64 and absence of private identifiers.
 Replay verifies the guest touch path, not any particular physical
 touchscreen or trackpad.
+
+## UI sizing
+
+Legacy defaults to a 960×640 design grid on the verified stock ARM64 engine.
+This sizes menus and HUD elements independently of render resolution, camera
+zoom, and the phone/tablet layout. Run Waygate with `SWORDF_UI_SCALE=stock` to
+use the original 480×320 design grid for mods written for mobile dimensions.
+`SWORDF_UI_SCALE=desktop` explicitly requests the default. Restart Legacy to
+change the preset. Existing Android files are not modified; unsupported and
+experimental guest images keep their own UI sizing.

@@ -25,10 +25,19 @@ fn main() -> Result<()> {
                 "product":"waygate","version":env!("CARGO_PKG_VERSION"),
                 "build":env!("WAYGATE_BUILD").parse::<u64>()?,
                 "absolute":env!("WAYGATE_ABSOLUTE").parse::<u64>()?,
-                "distribution":env!("WAYGATE_DISTRIBUTION"),"target":env!("WAYGATE_TARGET")
+                "distribution":env!("WAYGATE_DISTRIBUTION"),"target":env!("WAYGATE_TARGET"),
+                "legacySwordfare":swordfare::available()
             })
         );
         return Ok(());
+    }
+    let mut worker_args = std::env::args_os().skip(1);
+    if worker_args.next().as_deref() == Some(std::ffi::OsStr::new(swordfare::WORKER_SWITCH)) {
+        #[cfg(feature = "legacy-swordfare")]
+        return swordfare_preflight::run_worker(worker_args)
+            .map_err(|err| format!("Swordfare preflight: {err}").into());
+        #[cfg(not(feature = "legacy-swordfare"))]
+        return Err(swordfare::unavailable_message().into());
     }
     let mut swordfare_args = std::env::args_os().skip(1);
     if let Some(switch) = swordfare_args.next()
@@ -79,6 +88,12 @@ fn main() -> Result<()> {
             let assets = std::path::PathBuf::from(args.next().ok_or("Expected staged assets root")?);
             if args.next().is_some() { return Err("Expected: register-swordfare PACKAGE ASSETS_ROOT".into()); }
             lib.register_swordfare(swordfare::validated_profile(package, assets)?)?;
+        }
+        Some("archive-profile") => {
+            let index = args.next().and_then(|value| value.into_string().ok())
+                .ok_or("Expected: archive-profile INDEX (zero-based)")?.parse::<usize>()?;
+            if args.next().is_some() { return Err("Expected: archive-profile INDEX (zero-based)".into()); }
+            println!("{}", lib.archive_profile(index)?.display());
         }
         Some("import") => {
             for p in args {

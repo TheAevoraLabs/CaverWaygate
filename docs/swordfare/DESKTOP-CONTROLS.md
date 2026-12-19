@@ -21,7 +21,7 @@ hook, and do not alter the original ELF or Nightly/Light.
 
 The 2D defaults come from ReCaver's `engine/caver/input/default_controls.dat`.
 Legacy keeps its previous arrow aliases and window shortcuts: F4 Waygate
-display settings, F10 render scale, F11 fullscreen, F12 zoom. Enter also calls
+display settings, F10 render scale, F12 fullscreen (F11 also works). Enter also calls
 the stock cinematic skip path when appropriate. Pointer/touch controls,
 the in-game keyboard and existing native back behavior remain separate.
 The 2D ReCaver runtime already uses left mouse as a pointer/touch event;

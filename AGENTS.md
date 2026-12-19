@@ -1,5 +1,22 @@
 # Caver Waygate
 
+## Launcher scope and runtime compatibility
+
+Call Waygate a general desktop launcher for Swordigo and Caver-family runtimes,
+not “ReCaver’s launcher.” It provides first-class RCSP integration for ReCaver
+Nightly and Light. The Linux Legacy backend is Swordfare, which supplies an
+Android runtime environment for the original ARM64 Swordigo library. Keep the
+launcher open to other reconstructed runtimes through explicit backend
+integration; do not claim support for untested runtimes.
+
+Keep the shared ZIP format separate from the engine API and native ABI.
+ReCaver owns its SDK and exclusive APIs. Swordfare exposes stock Swordigo
+behavior and its supported upstream Kiwi interfaces only. Do not document
+or add a ReCaver-exclusive API shim as part of Swordfare compatibility.
+ReLaunch and Swordfare sharing a team and an ARM64 target does not imply
+mod compatibility. Recommend the upstream Kiwi ARM64 build, unchanged,
+for Legacy and qualify it against the supported [Kiwi surface](docs/swordfare/KIWI-INSTANCES.md).
+
 ## Always build both Debug and Release
 
 After any change that affects the launcher, build both profiles from the same

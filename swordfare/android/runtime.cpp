@@ -4,9 +4,20 @@
 #include <array>
 #include <cstring>
 #include <cerrno>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winternl.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <limits>
 #include <iterator>
 #include <map>
@@ -20,14 +31,42 @@ constexpr Word kHandleBase = 0x7ff100000000ull;
 constexpr std::size_t kAssetLimit = 64 * 1024 * 1024;
 constexpr std::size_t kStringLimit = 1024 * 1024;
 enum class Kind { Class, Object, String, ByteArray, Asset, Manager };
-struct ScopedFd {
-    int fd = -1;
-    explicit ScopedFd(int value = -1) : fd(value) {}
-    ~ScopedFd(){if(fd>=0)::close(fd);}
-    ScopedFd(const ScopedFd&)=delete;
-    void reset(int value){if(fd>=0)::close(fd);fd=value;}
-    int release(){return std::exchange(fd,-1);}
+#ifdef _WIN32
+struct AssetFile {
+    HANDLE value=INVALID_HANDLE_VALUE;
+    AssetFile()=default;
+    ~AssetFile(){ if(valid()) ::CloseHandle(value); }
+    AssetFile(const AssetFile&)=delete;
+    AssetFile& operator=(const AssetFile&)=delete;
+    bool valid() const { return value!=INVALID_HANDLE_VALUE; }
+    void reset(HANDLE h){ if(valid()) ::CloseHandle(value); value=h; }
+    HANDLE release(){ return std::exchange(value,INVALID_HANDLE_VALUE); }
+    std::ptrdiff_t read_at(void* out,std::size_t count,std::size_t offset) const {
+        LARGE_INTEGER pos{};
+        pos.QuadPart=static_cast<LONGLONG>(offset);
+        DWORD read=0;
+        if (!::SetFilePointerEx(value,pos,nullptr,FILE_BEGIN) ||
+            !::ReadFile(value,out,static_cast<DWORD>(count),&read,nullptr)) return -1;
+        return read;
+    }
 };
+#else
+struct AssetFile {
+    int value=-1;
+    AssetFile()=default;
+    ~AssetFile(){ if(valid()) ::close(value); }
+    AssetFile(const AssetFile&)=delete;
+    AssetFile& operator=(const AssetFile&)=delete;
+    bool valid() const { return value>=0; }
+    void reset(int fd){ if(valid()) ::close(value); value=fd; }
+    int release(){ return std::exchange(value,-1); }
+    std::ptrdiff_t read_at(void* out,std::size_t count,std::size_t offset) const {
+        std::ptrdiff_t n;
+        do { n=::pread(value,out,count,static_cast<off_t>(offset)); } while(n<0 && errno==EINTR);
+        return n;
+    }
+};
+#endif
 struct Object {
     Kind kind;
     Word id = 0, class_id = 0;
@@ -35,7 +74,7 @@ struct Object {
     std::vector<std::uint8_t> data;
     std::size_t pos = 0;
     Word guest_buffer = 0;
-    ScopedFd asset_contents;
+    AssetFile asset_contents;
     std::size_t asset_size=0;
 };
 struct MethodEntry {
@@ -77,9 +116,35 @@ std::optional<std::pair<std::vector<char>,char>> signature(const std::string& d)
     if(!result || i!=d.size()) return {};
     return std::pair{std::move(args),result};
 }
+#ifdef _WIN32
+bool regular_disk_object(HANDLE handle,bool directory) {
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    return ::GetFileType(handle)==FILE_TYPE_DISK &&
+        ::GetFileInformationByHandleEx(handle,FileAttributeTagInfo,&info,sizeof info) &&
+        !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        bool(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)==directory;
+}
+
+bool matches_opened_root(HANDLE handle, const std::filesystem::path& expected) {
+    constexpr DWORD flags=FILE_NAME_NORMALIZED|VOLUME_NAME_DOS;
+    const DWORD length=::GetFinalPathNameByHandleW(handle,nullptr,0,flags);
+    if (!length || length>32768) return false;
+    std::wstring actual(length,L'\0');
+    const DWORD copied=::GetFinalPathNameByHandleW(handle,actual.data(),length,flags);
+    if (!copied || copied>=length) return false;
+    actual.resize(copied);
+    if (actual.rfind(LR"(\\?\UNC\)",0)==0) actual=LR"(\\)"+actual.substr(8);
+    else if (actual.rfind(LR"(\\?\)",0)==0) actual.erase(0,4);
+    auto path=expected.native();
+    if (path.rfind(LR"(\\?\UNC\)",0)==0) path=LR"(\\)"+path.substr(8);
+    else if (path.rfind(LR"(\\?\)",0)==0) path.erase(0,4);
+    return ::CompareStringOrdinal(actual.c_str(),-1,path.c_str(),-1,TRUE)==CSTR_EQUAL;
+}
+#endif
+
 struct AssetRoot {
     std::filesystem::path path;
-    int fd = -1;
+    AssetFile directory;
     explicit AssetRoot(const std::filesystem::path& dir) {
         if(dir.empty()) return;
         std::error_code ec;
@@ -87,20 +152,67 @@ struct AssetRoot {
         if(ec || absolute==absolute.root_path()) return;
         path=std::filesystem::canonical(absolute,ec);
         if(ec || path!=absolute) {path.clear();return;}
-        fd=::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+#ifdef _WIN32
+        directory.reset(::CreateFileW(path.c_str(),FILE_TRAVERSE|FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        if (directory.valid() && (!regular_disk_object(directory.value,true) ||
+                                  !matches_opened_root(directory.value,path)))
+            directory.reset(INVALID_HANDLE_VALUE);
+#else
+        directory.reset(::open(path.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW));
+#endif
     }
-    ~AssetRoot(){if(fd>=0)::close(fd);}
-    AssetRoot(const AssetRoot&)=delete;
 };
 
 enum class AssetRead { Missing, Invalid, Found };
 AssetRead find_asset(const AssetRoot& root,const std::filesystem::path& rel,
-                     ScopedFd& inode,std::size_t& size) {
-    if(root.fd<0)return AssetRead::Missing;
+                     AssetFile& inode,std::size_t& size) {
+    if(!root.directory.valid())return AssetRead::Missing;
+    AssetFile current;
+#ifdef _WIN32
+    // Resolve one component at a time through the held directory, never
+    // reopen a checked object by pathname. Refuse junctions and symlinks.
+    static const auto nt=reinterpret_cast<decltype(&::NtCreateFile)>(
+        ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"),"NtCreateFile"));
+    if (!nt) return AssetRead::Invalid;
+    HANDLE parent=root.directory.value;
+    for(auto i=rel.begin();i!=rel.end();++i) {
+        const bool last=std::next(i)==rel.end();
+        auto name=i->native();
+        if(name.empty() || name.size()>255 || name==L"." || name==L".." ||
+            name.find_first_of(LR"(<>:"/\|?*)")!=name.npos ||
+            name.find(L'\0')!=name.npos ||
+            name.back()==L'.' || name.back()==L' ') return AssetRead::Invalid;
+        const auto length=static_cast<USHORT>(name.size()*sizeof(wchar_t));
+        UNICODE_STRING object_name{length,length,name.data()};
+        OBJECT_ATTRIBUTES attrs{};
+        InitializeObjectAttributes(&attrs,&object_name,OBJ_CASE_INSENSITIVE,parent,nullptr);
+        IO_STATUS_BLOCK io{};
+        HANDLE handle=nullptr;
+        const ACCESS_MASK access=FILE_READ_ATTRIBUTES|SYNCHRONIZE|(last?FILE_READ_DATA:FILE_TRAVERSE);
+        const auto status=nt(&handle,access,&attrs,&io,nullptr,FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT|FILE_OPEN_REPARSE_POINT|
+                (last?FILE_NON_DIRECTORY_FILE:FILE_DIRECTORY_FILE),nullptr,0);
+        if (status<0) {
+            const auto code=static_cast<std::uint32_t>(status);
+            return code==0xc0000034u || code==0xc000003au ? AssetRead::Missing : AssetRead::Invalid;
+        }
+        current.reset(handle);
+        if (!regular_disk_object(handle,!last)) return AssetRead::Invalid;
+        parent=handle;
+    }
+    LARGE_INTEGER length{};
+    if (!current.valid() || !::GetFileSizeEx(current.value,&length) ||
+        length.QuadPart<0 || static_cast<std::uint64_t>(length.QuadPart)>kAssetLimit)
+        return AssetRead::Invalid;
+    inode.reset(current.release());
+    size=static_cast<std::size_t>(length.QuadPart);
+#else
     // The root FD is already pinned. Start there, holding owned descriptors only
     // for nested components, and validate the final inode before any content I/O.
-    ScopedFd current;
-    int parent=root.fd;
+    int parent=root.directory.value;
     for(auto i=rel.begin();i!=rel.end();++i) {
         const bool last=std::next(i)==rel.end();
         const int flags=O_PATH|O_NOFOLLOW|O_CLOEXEC|(last?0:O_DIRECTORY);
@@ -110,14 +222,15 @@ AssetRead find_asset(const AssetRoot& root,const std::filesystem::path& rel,
         parent=fd;
     }
     struct stat st{};
-    if(::fstat(current.fd,&st)<0 || !S_ISREG(st.st_mode) || st.st_size<0 ||
+    if(::fstat(current.value,&st)<0 || !S_ISREG(st.st_mode) || st.st_size<0 ||
        static_cast<std::uintmax_t>(st.st_size)>kAssetLimit)return AssetRead::Invalid;
     // Match eager-open permissions even for a metadata-only caller.
-    const auto pinned="/proc/self/fd/"+std::to_string(current.fd);
+    const auto pinned="/proc/self/fd/"+std::to_string(current.value);
     const int fd=::open(pinned.c_str(),O_RDONLY|O_CLOEXEC);
     if(fd<0)return AssetRead::Invalid;
     inode.reset(fd);
     size=static_cast<std::size_t>(st.st_size);
+#endif
     return AssetRead::Found;
 }
 } // namespace
@@ -147,14 +260,14 @@ struct Runtime::State {
         if(!memory.read || !memory.write || !layout.env || !layout.vm ||
            !layout.heap || layout.heap_size>std::numeric_limits<Word>::max()-layout.heap)
             throw std::invalid_argument("invalid Android guest layout");
-        if((!overlays.global_root.empty() && global_assets.fd<0) ||
-           (!overlays.selected_mod_root.empty() && selected_mod_assets.fd<0))
+        if((!overlays.global_root.empty() && !global_assets.directory.valid()) ||
+           (!overlays.selected_mod_root.empty() && !selected_mod_assets.directory.valid()))
             throw std::invalid_argument("invalid Android asset overlay root");
         if (overlays.instance_roots.size() > AssetOverlays::max_instance_roots)
             throw std::invalid_argument("too many instance asset roots");
         for (const auto& path : overlays.instance_roots) {
             auto root=std::make_unique<AssetRoot>(path);
-            if (root->fd<0) throw std::invalid_argument("invalid instance asset root");
+            if (!root->directory.valid()) throw std::invalid_argument("invalid instance asset root");
             instance_assets.push_back(std::move(root));
         }
         manager=make(Kind::Manager);
@@ -509,7 +622,7 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
         candidates[count++]=&s.asset_root;
         for (std::size_t i=0;i<count;++i) {
             const auto* root=candidates[i];
-            ScopedFd file;
+            AssetFile file;
             std::size_t size=0;
             std::filesystem::path physical = rel;
             if (s.resource_directory && root == &s.asset_root) {
@@ -545,9 +658,7 @@ Result Runtime::asset(std::string_view name,const Arguments& a){
     auto load=[&](std::uint8_t* dst,std::size_t count,std::size_t offset) {
         std::size_t done=0;
         while(done<count) {
-            const auto n=::pread(p->asset_contents.fd,dst+done,count-done,
-                                 static_cast<off_t>(offset+done));
-            if(n<0 && errno==EINTR)continue;
+            const auto n=p->asset_contents.read_at(dst+done,count-done,offset+done);
             if(n<=0)return false;
             done+=static_cast<std::size_t>(n);
             s.io.bytes_read+=static_cast<std::uint64_t>(n);

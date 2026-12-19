@@ -6,11 +6,23 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 import desktop_release as pub
 
 
 class Publisher(unittest.TestCase):
+    def test_waygate_release_rejects_swordfare_helpers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "manual.zip"
+            for platform, suffix in [("linux-x86_64", ""), ("windows-x86_64", ".exe")]:
+                for helper in ["swordfare-runner", "swordfare-preflight"]:
+                    with zipfile.ZipFile(package, "w") as archive:
+                        archive.writestr("waygate" + suffix, b"launcher")
+                        archive.writestr(helper + suffix, b"not part of the release")
+                    with self.assertRaisesRegex(ValueError, "Unexpected file"):
+                        pub.inspect(package, dict(product="waygate", platform=platform, edition="launcher"))
+
     def test_offline(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

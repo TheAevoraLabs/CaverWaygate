@@ -7,6 +7,26 @@ save and native-code notice, then use the same Play button. Nightly and
 Light continue to use ReCaver's own loader. No stock assets are copied and
 the APK is not needed at launch if its stock ARM64 engine is already retained.
 
+## Which ZIP should I use?
+
+Waygate uses the same mod ZIP layout for both backends. Importing it does not
+make the native code, Lua calls, or engine features portable. Waygate manages
+the package and profile; the selected runtime supplies the mod API.
+
+- **Swordfare Legacy:** use the mod's upstream **Kiwi ARM64 build as-is**.
+  Swordfare runs stock Android ARM64 Swordigo and supplies the supported
+  subset of Kiwi interfaces. It does not expose or emulate the
+  ReCaver-exclusive SDK, Lua APIs, or engine components.
+- **ReCaver Nightly / Light:** use a build made for ReCaver and the desktop
+  host. Mods can use ReCaver-exclusive APIs when the target build supports
+  them.
+- **ReLaunch ARM64:** ReLaunch runs ReCaver on Android. It shares a team
+  with Swordfare, not a mod API. A ReLaunch mod that calls ReCaver-only APIs
+  will not work unchanged in Legacy, even if the library is ARM64 and the
+  ZIP installs. Use the Kiwi edition or build and test a separate stock/Kiwi
+  target. Do not place different ReLaunch and Kiwi libraries in the same
+  ARM64 path within one ZIP.
+
 Waygate passes enabled installed packages in profile order. For Kiwi
 `resources/`, the first enabled override wins, then stock. Both AssetManager
 opens and direct resource-file lookups use that order. Kiwi MP3 overrides use

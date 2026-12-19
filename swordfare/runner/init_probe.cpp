@@ -1,5 +1,5 @@
+#include "stock_ui_scale.h"
 #include "stock_controls.h"
-#include <sys/random.h>
 #include "text_entry.h"
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../abi/backend.hpp"
@@ -23,6 +23,7 @@
 #include "../platform/guest_locale.h"
 #include "../platform/guest_math.h"
 #include "../platform/guest_numeric.h"
+#include "../platform/host_process.h"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +34,6 @@
 #include <cstring>
 #include <chrono>
 #include <ctime>
-#include <unistd.h>
 #include <iostream>
 #include <map>
 #include <list>
@@ -902,12 +902,16 @@ public:
             const auto fail=[&](std::uint32_t error){
                 return m.write(m.errno_address(heap_base),&error,sizeof error) && m.write_register(0,UINT64_MAX);
             };
-            if (id!=CLOCK_REALTIME && id!=CLOCK_MONOTONIC && id!=CLOCK_BOOTTIME &&
-                id!=CLOCK_PROCESS_CPUTIME_ID && id!=CLOCK_THREAD_CPUTIME_ID) return fail(EINVAL);
+            using swordfare::host::GuestClock;
+            switch (static_cast<GuestClock>(id)) {
+                case GuestClock::RealTime: case GuestClock::Monotonic: case GuestClock::BootTime:
+                case GuestClock::ProcessCpu: case GuestClock::ThreadCpu: break;
+                default: return fail(EINVAL);
+            }
             if (!m.can_write(out,16)) return fail(EFAULT);
-            timespec now{};
-            if (::clock_gettime(id,&now)!=0) return fail(errno);
-            return store_word(m,out,now.tv_sec) && store_word(m,out+8,now.tv_nsec) && m.write_register(0,0);
+            swordfare::host::ClockValue now;
+            if (const int err=swordfare::host::clock_time(static_cast<GuestClock>(id),now)) return fail(err);
+            return store_word(m,out,now.seconds) && store_word(m,out+8,now.nanoseconds) && m.write_register(0,0);
         }
         if (name=="__register_atfork") {
             // The guest has no fork service. Registrations are scoped to the
@@ -1079,14 +1083,14 @@ public:
             std::int32_t value = 0;
             return ::random_r(&rng,&value) == 0 && m.write_register(0,static_cast<Word>(value));
         }
-        if (name == "getpid") return m.write_register(0, static_cast<Word>(::getpid()));
+        if (name == "getpid") return m.write_register(0, swordfare::host::process_id());
         if (name == "syscall") {
             const Word nr = m.read_register(0);
             if (nr == 178) { // Android AArch64 __NR_gettid.
                 // Preserve main's existing getpid/gettid equality. Workers
                 // have distinct virtual IDs and never create host threads.
                 const Word id=m.current_thread();
-                return m.write_register(0,id==1 ? static_cast<Word>(::getpid()) : id);
+                return m.write_register(0,id==1 ? swordfare::host::process_id() : id);
             }
             if (nr==222) return memory_call("mmap",m,1);
             if (nr==215) return memory_call("munmap",m,1);
@@ -1098,16 +1102,17 @@ public:
                     return m.write(m.errno_address(heap_base),&code,sizeof code) &&
                         m.write_register(0,Word(-1));
                 };
-                if (flags & ~Word{GRND_NONBLOCK|GRND_RANDOM}) return fail(EINVAL);
+                constexpr auto supported_flags=swordfare::host::guest_random_nonblock |
+                    swordfare::host::guest_random_entropy_pool;
+                if (flags & ~Word{supported_flags}) return fail(EINVAL);
                 std::array<std::uint8_t,4096> buffer{};
                 const auto size=std::min<Word>(requested,buffer.size());
                 if (size && !m.can_write(dest,size)) return fail(EFAULT);
                 // Linux permits short reads. Return the actual count so the
                 // guest can retry, and never substitute deterministic data.
-                const auto count=::getrandom(buffer.data(),size,static_cast<unsigned>(flags));
-                if (count<0) return fail(errno);
-                return (!count || m.write(dest,buffer.data(),static_cast<std::size_t>(count))) &&
-                    m.write_register(0,count);
+                const auto read=swordfare::host::kernel_random(buffer.data(),size,static_cast<unsigned>(flags));
+                if (read.error) return fail(read.error);
+                return (!read.bytes || m.write(dest,buffer.data(),read.bytes)) && m.write_register(0,read.bytes);
             }
             failure = "unsupported Android syscall " + std::to_string(nr);
             return false;
@@ -1415,17 +1420,18 @@ public:
             if (!ptr || !m.read(ptr,abs.data(),sizeof abs) || abs[1]<0 || abs[1]>=1'000'000'000)
                 return result(EINVAL);
             const auto now=Clock::now();
-            timespec guest_now{};
-            if (::clock_gettime((image[0]&2)?CLOCK_MONOTONIC:CLOCK_REALTIME,&guest_now)!=0)
-                return result(errno);
-            if (abs[0]<guest_now.tv_sec || (abs[0]==guest_now.tv_sec && abs[1]<=guest_now.tv_nsec)) {
+            using swordfare::host::GuestClock;
+            swordfare::host::ClockValue guest_now;
+            if (const int err=swordfare::host::clock_time((image[0]&2)?GuestClock::Monotonic:GuestClock::RealTime,guest_now))
+                return result(err);
+            if (abs[0]<guest_now.seconds || (abs[0]==guest_now.seconds && abs[1]<=guest_now.nanoseconds)) {
                 deadline=now;
             } else {
                 // Convert the two guest ABI clocks explicitly; do not assume
                 // steady_clock shares the host CLOCK_MONOTONIC epoch.
                 using Seconds=std::chrono::duration<long double>;
-                const Seconds delay((static_cast<long double>(abs[0])-guest_now.tv_sec) +
-                                    (abs[1]-guest_now.tv_nsec)/1'000'000'000.L);
+                const Seconds delay((static_cast<long double>(abs[0])-guest_now.seconds) +
+                                    (abs[1]-guest_now.nanoseconds)/1'000'000'000.L);
                 deadline=delay>=Clock::time_point::max()-now?Clock::time_point::max():
                     now+std::chrono::ceil<Clock::duration>(delay);
             }
@@ -1864,16 +1870,15 @@ public:
                 } else if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
                            event.key.windowID == window && !event.key.repeat && !minimized) {
                     const bool pressed=event.type==SDL_EVENT_KEY_DOWN;
-                    if (pressed && (event.key.key==SDLK_F10 || event.key.key==SDLK_F12)) {
+                    if (pressed && event.key.key==SDLK_F10) {
                         const std::array<unsigned,4> scales{100,85,70,55};
-                        const std::array<unsigned,3> zooms{100,110,125};
                         const auto next=[](const auto& options,unsigned current) {
                             const auto found=std::find(options.begin(),options.end(),current);
                             return found==options.end() || std::next(found)==options.end() ?
                                 options.front() : *std::next(found);
                         };
-                        auto scale=context->RenderScale(), zoom=context->ViewZoom();
-                        if (event.key.key==SDLK_F10) scale=next(scales,scale); else zoom=next(zooms,zoom);
+                        const auto scale=next(scales,context->RenderScale());
+                        const auto zoom=context->ViewZoom();
                         if (!cancel_input()) return false;
                         std::string error;
                         if (!context->SetCanvas(scale,zoom,error)) {
@@ -1885,11 +1890,17 @@ public:
                                  <<" scale="<<scale<<" zoom="<<zoom<<std::endl;
                         continue;
                     }
-                    if (pressed && event.key.key==SDLK_F11) {
+                    if (pressed && (event.key.key==SDLK_F12 || event.key.key==SDLK_F11)) {
                         if (!cancel_input()) return false;
                         std::string error;
-                        if (!context->SetFullscreen(!context->IsFullscreen(),error))
+                        if (!context->SetFullscreen(!context->IsFullscreen(),error)) {
                             std::cerr<<"Legacy fullscreen: "<<error<<'\n';
+                        } else {
+                            int w=0,h=0;
+                            context->DrawableSize(w,h);
+                            std::cout<<"legacy_fullscreen="<<context->IsFullscreen()
+                                     <<" drawable="<<w<<'x'<<h<<" zoom="<<context->ViewZoom()<<std::endl;
+                        }
                         continue;
                     }
                     if (pressed && event.key.key==SDLK_F4 && display_control) {
@@ -2096,6 +2107,16 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
                             const std::filesystem::path& assets = {},
                             const std::filesystem::path& state = {}, bool visible = false) {
     runtime.experimental_guest=image.experimental;
+    if (with_jni) {
+        const char* mode=std::getenv("SWORDF_UI_SCALE");
+        if (mode && std::strcmp(mode,"desktop")!=0 && std::strcmp(mode,"stock")!=0)
+            throw std::runtime_error("Invalid Legacy UI scale; use desktop or stock");
+        const bool desktop=!mode || std::strcmp(mode,"desktop")==0;
+        const bool applied=desktop && swordfare::runner::apply_stock_desktop_ui_grid(image);
+        if (desktop && !applied && !image.experimental)
+            std::cerr<<"Legacy: Desktop UI is unavailable for this image; retaining stock UI sizing\n";
+        std::cout<<"legacy_ui_grid="<<(applied?"960x640":"native")<<std::endl;
+    }
     if (!runtime.initialize_memory() || (with_jni && !runtime.prepare_guest_threads())) throw std::runtime_error("could not map runner memory");
     if (with_jni && (!runtime.retain_stock_jni(image) || !runtime.prepare_android(assets,state,visible)))
         throw std::runtime_error("could not build Android JNI tables from guest ELF exports");
@@ -2407,6 +2428,8 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("Invalid Waygate Kiwi instance data directory");
             }
         }
+        if (!swordfare::host::binary_plan_stdin())
+            throw std::runtime_error("Unable to put the Swordfare plan pipe into binary mode");
         auto image = swordfare::loader::read_plan(std::cin);
         if (image.experimental!=experimental)
             throw std::runtime_error("Experimental guest plans require the isolated experimental runner mode");

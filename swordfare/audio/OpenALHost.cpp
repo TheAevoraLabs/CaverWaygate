@@ -1,9 +1,15 @@
 #include "OpenALHost.h"
 #include "ImportInventory.h"
 #include <AL/alc.h>
-#include <AL/alext.h>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 namespace swordfare::audio {
 namespace {
@@ -17,8 +23,38 @@ using Current = Context *(*)();
 using Bind = char (*)(Context *);
 using ContextAction = void (*)(Context *);
 
+void* load_openal(std::string& error) {
+#ifdef _WIN32
+    auto library = ::LoadLibraryExW(L"OpenAL32.dll", nullptr,
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library)
+        error = "cannot load OpenAL32.dll (Win32 error " + std::to_string(::GetLastError()) + ")";
+    return library;
+#else
+    auto library = ::dlopen("libopenal.so.1", RTLD_LOCAL | RTLD_NOW);
+    if (!library) {
+        const char* message = ::dlerror();
+        error = message ? message : "cannot load libopenal.so.1";
+    }
+    return library;
+#endif
+}
+void close_openal(void* library) noexcept {
+#ifdef _WIN32
+    ::FreeLibrary(static_cast<HMODULE>(library));
+#else
+    ::dlclose(library);
+#endif
+}
+void* lookup(void* library, const char* name) noexcept {
+#ifdef _WIN32
+    return reinterpret_cast<void*>(::GetProcAddress(static_cast<HMODULE>(library), name));
+#else
+    return ::dlsym(library, name);
+#endif
+}
 template<class Fn> Fn symbol(void *library, const char *name) noexcept {
-    return reinterpret_cast<Fn>(dlsym(library, name));
+    return reinterpret_cast<Fn>(lookup(library, name));
 }
 } // namespace
 
@@ -28,12 +64,8 @@ bool OpenALHost::Ready() const noexcept { return context_ != nullptr; }
 bool OpenALHost::OpenPlayback(std::string &error) {
     error.clear();
     if (device_) return true;
-    library_ = dlopen("libopenal.so.1", RTLD_LOCAL | RTLD_NOW);
-    if (!library_) {
-        const char *message = dlerror();
-        error = message ? message : "cannot load libopenal.so.1";
-        return false;
-    }
+    library_ = load_openal(error);
+    if (!library_) return false;
     const auto open = symbol<Open>(library_, "alcOpenDevice");
     if (!open || !symbol<Create>(library_, "alcCreateContext") ||
         !symbol<Current>(library_, "alcGetCurrentContext") ||
@@ -83,8 +115,9 @@ bool OpenALHost::SetDevicePaused(bool paused) noexcept {
     const auto get_error = symbol<decltype(&alcGetError)>(library_, "alcGetError");
     auto *device = static_cast<ALCdevice *>(device_);
     if (!has || !proc || !get_error || !has(device, "ALC_SOFT_pause_device")) return false;
-    const auto pause = reinterpret_cast<LPALCDEVICEPAUSESOFT>(proc(device, "alcDevicePauseSOFT"));
-    const auto resume = reinterpret_cast<LPALCDEVICERESUMESOFT>(proc(device, "alcDeviceResumeSOFT"));
+    using DeviceAction = void (ALC_APIENTRY *)(ALCdevice*);
+    const auto pause = reinterpret_cast<DeviceAction>(proc(device, "alcDevicePauseSOFT"));
+    const auto resume = reinterpret_cast<DeviceAction>(proc(device, "alcDeviceResumeSOFT"));
     // Do not pause unless there is also a supported way to resume.
     if (!pause || !resume) return false;
     (void)get_error(device); // Ignore earlier host errors on this exclusively owned device.
@@ -125,16 +158,16 @@ void OpenALHost::Stop() noexcept {
         device_ = nullptr;
         device_paused_ = false;
     }
-    dlclose(library_);
+    close_openal(library_);
     library_ = nullptr;
 }
 
 void *OpenALHost::Resolve(const char *name) const noexcept {
     if (!Ready() || !name) return nullptr;
     if (std::strcmp(name, "alIsBuffer") == 0 || std::strcmp(name, "alIsSource") == 0)
-        return dlsym(library_, name);
+        return lookup(library_, name);
     for (const char *allowed : kCoreOpenALImports) {
-        if (std::strcmp(name, allowed) == 0) return dlsym(library_, name);
+        if (std::strcmp(name, allowed) == 0) return lookup(library_, name);
     }
     return nullptr;
 }

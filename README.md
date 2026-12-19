@@ -1,8 +1,8 @@
 # Caver Waygate
 
-**The Aevora Labs desktop launcher for ReCaver.**
+**Aevora Labs’ desktop launcher for Swordigo and Caver-family runtimes.**
 
-Keep one copy of your Swordigo assets and play several configurations without mixing their progress. Waygate launches ReCaver as a separate process, manages the active profile and talks to the engine over [RCSP v1](docs/RCSP.md).
+Waygate manages shared Swordigo assets, profiles, saves, and mod ZIPs independently of the engine. ReCaver Nightly and Light are first-class backends with [RCSP v1](docs/RCSP.md) integration. The Linux **Legacy** backend uses **Swordfare**, a reconstruction of the Android runtime environment, to run the original Android ARM64 `libswordigo.so`. Other engine reconstruction projects can be integrated as backends in the future; they are not automatically supported.
 
 Built with Rust and [GPUI Fast](https://github.com/longbridge/gpui-fast) 0.1.15. Licensed under [GPLv3](LICENSE).
 
@@ -15,7 +15,7 @@ Built with Rust and [GPUI Fast](https://github.com/longbridge/gpui-fast) 0.1.15.
 | Windows x64 | MSVC builds. Session tests under Wine. Native graphics, input and audio require Windows QA. |
 | macOS | Unverified. |
 
-Nightly and Light are selectable per profile. Both completed the Fedora session smoke test.
+Nightly, Light, and Legacy are selectable per profile. Nightly and Light completed Fedora session smoke tests. Swordfare Legacy is currently supported on Linux only.
 
 ## Getting started
 
@@ -30,6 +30,7 @@ RECAVER_HOME=/path/to/recaver ./target/waygate-builds/release/waygate
 
 1. In **Settings → Engine & display**, pick Nightly or Light. Managed mode supports a local copy or a signed catalog install. External mode lets you register a trusted executable at its current path. Registration runs its capability probe. Waygate also discovers standard filenames beside the launcher or in `RECAVER_HOME`.
 2. Choose **Import Swordigo APK — Recommended** for an APK, APKM, XAPK or APKS bundle, or **Select existing assets directory** for extracted resources. Extracted resources are used in place. All profiles share the selected asset source.
+   If an APK or split bundle contains the verified stock ARM64 engine, Waygate keeps it for Legacy. If not, assets still import; choose the stock `libswordigo.so` separately with **Import** or the Legacy engine picker. Existing assets do not need to be reimported.
 3. Select **Swordigo** to play without mods. Drop a trusted desktop mod folder or archive containing `mod.toml` or `mod.json` to create a separate modded profile.
 4. Choose the runtime and press **Play**. Use **Stop game** to request a graceful shutdown.
 
@@ -50,13 +51,22 @@ Open **Store** to fetch the [Aevora catalog](https://theaevoralabs.github.io/ReC
 - **Update copy** installs a new profile and copies matching local progress and mod data. The previous profile remains intact.
 - **Library** lists the vanilla profile and installed configurations. Legacy can run compatible Kiwi ARM64 libraries, resources and music from the same instance on Linux; Nightly and Light use ReCaver's host-native loader. See [Legacy compatibility and limits](docs/swordfare/KIWI-INSTANCES.md).
 
-ZIP imports recognize mod.toml, properties.toml, mod.json, info.json, single wrapper directories and nested mods folders. Waygate does not run Android DEX. Only the Linux Legacy backend runs supported Android ARM64 native mods in Swordfare’s guest runtime.
+ZIP imports recognize mod.toml, properties.toml, mod.json, info.json, single wrapper directories and nested mods folders. Waygate does not run Android DEX.
+
+### Same mod ZIP format, different runtime APIs
+
+| Runtime | What mods can target |
+| --- | --- |
+| **ReCaver Nightly / Light** | The ReCaver SDK and engine APIs, including ReCaver-exclusive features. Native code must match the desktop host and the targeted engine build. |
+| **Swordfare Legacy (Linux)** | Original Swordigo's ARM64 APIs plus the supported subset of upstream Kiwi's mod interfaces. Native code must target Android ARM64 and work against stock Swordigo. **No ReCaver-exclusive APIs are available.** |
+
+ReLaunch and Swordfare come from the same team, but **ReLaunch ARM64 is not a Swordfare compatibility label**. ReLaunch runs ReCaver on Android; a mod built for it can call ReCaver-only APIs that do not exist in the original engine. The ZIP may import, but that does not make its code compatible. For Legacy, **use the upstream Kiwi ARM64 edition as-is**, where supported. Mod authors can ship separate tested builds in the same ZIP when they have distinct target directories, or publish separate ZIPs when Kiwi and ReLaunch builds would occupy the same ARM64 path. See the [Kiwi compatibility guide](docs/swordfare/KIWI-INSTANCES.md).
 
 ## Saves and backups
 
-On Linux, Waygate stores its library under `$XDG_DATA_HOME/caverwaygate`, defaulting to `~/.local/share/caverwaygate`. Each numbered profile has its own saves, data, cache and `engine.log`. The profile order in `library.json` determines which directory belongs to each entry. Avoid reordering it manually.
+On Linux, Waygate stores its library under `$XDG_DATA_HOME/caverwaygate`, defaulting to `~/.local/share/caverwaygate`. Each numbered profile has its own saves, data, cache and `engine.log`. Waygate preserves a profile’s storage directory when a different profile is removed. Avoid reordering entries in `library.json` manually; older entries may still use implicit numbering.
 
-With the game closed, select **Back up saves** to copy the engine's Documents tree and mod data, including inventory files, into a timestamped directory inside the profile. **Restore copy** creates a new profile with the saved files and inventory. It uses the currently installed mod code. The original profile stays intact.
+With the game closed, select **Back up saves** to copy the engine's Documents tree and mod data, including inventory files, into a timestamped directory inside the profile. **Restore copy** creates a new profile with the saved files and inventory. It uses the currently installed mod code. The original profile stays intact. **Delete profile** removes the selected instance from the library after confirmation and moves its files to `deleted-profiles/`; shared assets and engines are not removed.
 
 ## Development
 
@@ -89,6 +99,15 @@ Run `cargo test --locked live_catalogs -- --ignored --nocapture` to fetch both l
 Waygate adapts Horizon's glass rendering and uses its fonts and icons. See [credits, adaptations and third-party licenses](CREDITS.md).
 
 See the [session protocol](docs/RCSP.md) for engine flags, messages and lifecycle events.
+
+### Release builds without Swordfare
+
+Use `cargo build --locked --release --no-default-features` for Linux and
+the same `--no-default-features` option for the Windows build. This excludes
+the embedded Swordfare preflight implementation, hides Legacy in the engine
+picker, and leaves Nightly and Light available. Do not package Swordfare
+helpers with these builds. An existing Legacy profile keeps its settings and
+can switch to Nightly or Light without reimporting its assets.
 
 ### Windows x64
 
