@@ -26,3 +26,17 @@ c++ -std=c++17 -Wall -Wextra -Werror swordfare/android/runtime.cpp swordfare/and
 ```
 
 Test coverage: VM pointer marshalling; ref identity and release; string copy; static boolean JNI callback, AArch64 va_list float and jvalue float callbacks; byte regions; asset seek/read/close and traversal rejection. Does not run the original game.
+
+## Offline interstitial lifecycle
+
+Vanilla can query interstitial timing on a level change or when quitting to
+the menu after progress exceeds 1%. The runner accepts the stock JNI
+signatures and uses the supplied default interval without fetching remote
+configuration. Loading an interstitial is inert and showing one returns
+false, matching the original Java path when there is no AdsHelper. No ad
+provider is connected and no visibility callback is fabricated.
+
+On Fedora, replaying the same progressed, disposable save through the
+town-to-house door reproduced the missing `getInterstitialAdInterval`
+error on the old runner. The fixed runner completed 650 frames, saved the
+expected `spawn_from_town_part1` destination and shut down cleanly.

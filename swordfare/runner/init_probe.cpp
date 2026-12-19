@@ -216,6 +216,28 @@ public:
             !android->register_method(native_class,"startAdsAndAnalytics","()V",true,
                 [](auto,const auto&) -> Outcome { return 0; })) // Desktop runner performs no tracking.
             return false;
+        // Stock Java gets the interval from RemoteConfig using the
+        // supplied default. The offline runner has no remote config or
+        // AdsHelper: load is inert and show reports no ad, never success.
+        if (!android->register_method(native_class,"getInterstitialAdInterval",
+                "(Ljava/lang/String;I)I",true,
+                [this](auto,const auto& args) -> Outcome {
+                    if (args.size() != 2 || !android->string_value(args[0])) return std::nullopt;
+                    if (!offline_interstitial_reported) {
+                        std::cerr << "Interstitial ads unavailable in offline profile\n";
+                        offline_interstitial_reported=true;
+                    }
+                    return static_cast<std::uint32_t>(args[1]);
+                }) ||
+            !android->register_method(native_class,"loadInterstitialAd","()V",true,
+                [](auto,const auto& args) -> Outcome {
+                    return args.empty() ? Outcome{0} : std::nullopt;
+                }) ||
+            !android->register_method(native_class,"showInterstitialAd","(D)Z",true,
+                [](auto,const auto& args) -> Outcome {
+                    return args.size()==1 ? Outcome{0} : std::nullopt;
+                }))
+            return false;
         music = std::make_unique<swordfare::audio::MusicPlayer>(assets / "music");
         const Word mc = android->register_class("com/touchfoo/swordigo/MusicPlayer");
         music_object = android->register_object(mc);
@@ -916,6 +938,7 @@ public:
     std::unique_ptr<swordfare::audio::MusicPlayer> music;
     Word music_object = 0, native_class = 0, image_base = 0;
     bool offline_snapshot_reported = false, offline_achievement_reported = false;
+    bool offline_interstitial_reported = false;
     unsigned entered_age = 0;
     bool privacy_consent = false, explicit_consent = false;
     std::filesystem::path preference_file;
