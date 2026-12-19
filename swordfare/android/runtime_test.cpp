@@ -51,6 +51,22 @@ int main(int argc,char** argv){
     assert(mem[0x90]==1 && !std::strcmp(reinterpret_cast<const char*>(mem.data()+stringCopy),"music/house"));
     assert(rt.jni(170,{env,string,stringCopy})==0);
     assert(!rt.jni(170,{env,string,stringCopy}));
+    // Original Native.textInputTextDidChange does not release its UTF
+    // chars. Repeated updates must still use the same scoped scratch.
+    for (int i=0;i<300;++i) {
+        std::string value(512,'x');
+        constexpr Word scratch=0xc100;
+        const Word transient=rt.begin_text_callback(value,scratch,1025);
+        assert(transient && rt.string_value(transient)==value);
+        assert(!rt.begin_text_callback("nested",scratch,1025));
+        assert(!rt.jni(21,{env,transient}));
+        assert(rt.jni(169,{env,transient,0x90})==scratch);
+        assert(!std::memcmp(mem.data()+scratch,value.c_str(),value.size()+1));
+        if (i%2) assert(rt.jni(170,{env,transient,scratch})==0);
+        rt.end_text_callback(transient);
+        assert(!rt.string_value(transient));
+        assert(!rt.jni(169,{env,transient,0}));
+    }
     copy(0xb0,"roundtrip");
     assert(rt.string_value(rt.jni(167,{env,0xb0}).value())=="roundtrip");
 

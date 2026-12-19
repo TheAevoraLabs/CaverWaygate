@@ -42,6 +42,10 @@ public:
 
     // Explicit opaque guest references. Objects never contain host pointers.
     Word make_string(std::string text);
+    // Scoped host-to-native text callback. The stock callback copies the
+    // string but does not release its UTF buffer.
+    Word begin_text_callback(std::string text, Word scratch, std::size_t capacity);
+    void end_text_callback(Word handle);
     Word register_class(std::string binary_name);
     Word register_object(Word class_handle);
     bool register_device_profile();

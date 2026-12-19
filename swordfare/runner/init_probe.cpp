@@ -1,3 +1,4 @@
+#include "text_entry.h"
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../abi/backend.hpp"
 #include "../android/runtime.h"
@@ -56,6 +57,7 @@ constexpr std::size_t stack_size = 2u << 20;
 constexpr Word tls_base = 0x29000000;
 constexpr Word jni_base = 0x29400000;
 constexpr Word jni_heap = 0x29500000;
+constexpr Word jni_text_scratch = 0x29700000;
 constexpr Word jni_gates = GuestMachine::import_begin + 0x4000;
 constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
@@ -141,7 +143,8 @@ public:
         constexpr Word env = jni_base, jni_table = jni_base + 0x20;
         constexpr Word vm = jni_base + 8, vm_table = jni_base + 0x800;
         constexpr std::size_t heap_len = 2u << 20;
-        if (!guest.map_region(jni_heap, heap_len, {true,true,false})) return false;
+        if (!guest.map_region(jni_heap,heap_len,{true,true,false}) ||
+            !guest.map_region(jni_text_scratch,4096,{true,true,false})) return false;
         const auto shared_resources = std::getenv("SWORDF_SHARED_RESOURCES") != nullptr;
         swordfare::android::AssetOverlays overlays;
         for (const auto& root:instance_asset_roots)
@@ -240,6 +243,22 @@ public:
             if (!resolve(Import{0,0,1026,2,false,name})) return false;
         if (!android->register_device_profile()) return false;
         native_class = android->register_class("com/touchfoo/swordigo/Native");
+        using TextOutcome=swordfare::android::Result;
+        if (!android->register_method(native_class,"startTextInput","(Ljava/lang/String;)V",true,
+                [this](auto,const auto& args)->TextOutcome {
+                    if (args.size()!=1) return std::nullopt;
+                    const auto initial=args[0] ? android->string_value(args[0]) : std::optional<std::string>{""};
+                    if (!initial) return std::nullopt;
+                    text_entry.open(swordfare::runner::TextEntry::valid(*initial)?*initial:std::string{});
+                    ++text_opened;
+                    return 0;
+                }) ||
+            !android->register_method(native_class,"stopTextInput","()V",true,
+                [this](auto,const auto& args)->TextOutcome {
+                    if (!args.empty()) return std::nullopt;
+                    text_entry.close();
+                    return 0;
+                })) return false;
         const auto identity_string=[&](const char* method,std::string result) {
             return android->register_method(native_class,method,"()Ljava/lang/String;",true,
                 [this,result=std::move(result)](auto,const auto& args)->swordfare::android::Result{
@@ -469,6 +488,27 @@ public:
                 }
                 if (!in.eof() || !pressed.empty() || touches.empty()) return false;
             }
+            struct KeyStep { std::size_t frame;std::string op,text; };
+            std::vector<KeyStep> keys_replay;
+            if (const auto source=std::getenv("SWORDF_SMOKE_KEYS")) {
+                std::ifstream in(source);
+                std::string line;
+                while (std::getline(in,line)) {
+                    if (line.size()>1080 || keys_replay.size()>=128) return false;
+                    std::istringstream row(line);
+                    KeyStep step{};
+                    if (!(row>>step.frame>>step.op) || step.frame>=frames ||
+                        (!keys_replay.empty() && step.frame<keys_replay.back().frame)) return false;
+                    if (step.op=="text") {
+                        if (row.get()!=' ' || !std::getline(row,step.text) ||
+                            !swordfare::runner::TextEntry::valid(step.text)) return false;
+                    } else if (step.op!="select-all" && step.op!="backspace" &&
+                               step.op!="enter" && step.op!="escape") return false;
+                    keys_replay.push_back(std::move(step));
+                }
+                if (!in.eof() || keys_replay.empty()) return false;
+            }
+            std::size_t key_next=0;
             int replay_w=0,replay_h=0;
             if (!context->DrawableSize(replay_w,replay_h)) return false;
             const float replay_x_scale=replay_w/960.f,replay_y_scale=replay_h/540.f;
@@ -490,6 +530,24 @@ public:
                     if (!send_touch(base,tap.phase,tap.x,tap.y,last.first,last.second,tap.id)) return false;
                     if (tap.phase==2 || tap.phase==3) previous.erase(tap.id);
                     else previous[tap.id]={tap.x,tap.y};
+                }
+                while (key_next<keys_replay.size() && keys_replay[key_next].frame==frame) {
+                    const auto& key=keys_replay[key_next++];
+                    if (!text_entry.active()) {
+                        std::cerr<<"Legacy text smoke: input was not active at frame "<<frame<<'\n';
+                        return false;
+                    }
+                    SDL_Event event{};
+                    if (key.op=="text") {
+                        event.type=SDL_EVENT_TEXT_INPUT;
+                        event.text.text=key.text.c_str();
+                    } else {
+                        event.type=SDL_EVENT_KEY_DOWN;
+                        event.key.key=key.op=="select-all" ? SDLK_A : key.op=="enter" ? SDLK_RETURN :
+                                      key.op=="escape" ? SDLK_ESCAPE : SDLK_BACKSPACE;
+                        if (key.op=="select-all") event.key.mod=SDL_KMOD_CTRL;
+                    }
+                    if (!text_event(base,event)) return false;
                 }
                 const auto after_input=std::chrono::steady_clock::now();
                 times.input=elapsed_ms(start,after_input);
@@ -517,6 +575,9 @@ public:
             }
             if (!touches.empty())
                 std::cout<<"stock_touch_events="<<next<<" max_concurrent_touches="<<max_touches<<'\n';
+            if (!keys_replay.empty())
+                std::cout<<"stock_text_events="<<key_next<<" opened="<<text_opened
+                         <<" changed="<<text_changed<<" finished="<<text_finished<<'\n';
             std::cout << "stock_frames_returned=" << frames << '\n';
         }
         // Read the host framebuffer before swap: reaching draw() alone
@@ -1140,6 +1201,66 @@ public:
                     {bits(time),bits(x),bits(y),bits(previous_x),bits(previous_y)});
     }
 
+    bool notify_text(Word base,const std::string& value) {
+        const Word ref=android->begin_text_callback(value,jni_text_scratch,4096);
+        if (!ref) return false;
+        const bool ok=call("Native.textInputTextDidChange",0,
+            jni_entry(base,"Java_com_touchfoo_swordigo_Native_textInputTextDidChange"),
+            {jni_base,native_class,ref});
+        android->end_text_callback(ref);
+        if (ok) ++text_changed;
+        return ok;
+    }
+
+    bool text_event(Word base,const SDL_Event& event) {
+        if (!text_entry.active()) return true;
+        if (event.type==SDL_EVENT_TEXT_INPUT)
+            return !event.text.text || !text_entry.replace(event.text.text) ||
+                   notify_text(base,text_entry.text());
+        if (event.type!=SDL_EVENT_KEY_DOWN) return true;
+        const auto key=event.key.key;
+        const bool shortcut=(event.key.mod & (SDL_KMOD_CTRL|SDL_KMOD_GUI)) &&
+                            !(event.key.mod & SDL_KMOD_ALT);
+        const bool selecting=event.key.mod & SDL_KMOD_SHIFT;
+        if (key==SDLK_RETURN || key==SDLK_KP_ENTER || key==SDLK_ESCAPE) {
+            if (event.key.repeat) return true;
+            const auto opening=text_opened;
+            const auto previous=text_entry.original();
+            if (key==SDLK_ESCAPE && previous!=text_entry.text() && !notify_text(base,previous))
+                return false;
+            if (!text_entry.active() || opening!=text_opened) return true;
+            if (key==SDLK_ESCAPE)
+                return call("Native.handleBackButtonPress",0,
+                    jni_entry(base,"Java_com_touchfoo_swordigo_Native_handleBackButtonPress"),
+                    {jni_base,native_class});
+            // The native delegate may reject Return; only its stopTextInput
+            // callback releases SDL focus. Do not force the field closed.
+            const bool ok=call("Native.textInputDidFinish",0,
+                jni_entry(base,"Java_com_touchfoo_swordigo_Native_textInputDidFinish"),
+                {jni_base,native_class});
+            if (ok) ++text_finished;
+            return ok;
+        }
+        if (shortcut && key==SDLK_A) {text_entry.select_all();return true;}
+        if (shortcut && (key==SDLK_C || key==SDLK_X)) {
+            const auto selection=text_entry.selection();
+            if (selection.empty() || !SDL_SetClipboardText(selection.c_str()) || key==SDLK_C)
+                return true;
+            return !text_entry.replace({}) || notify_text(base,text_entry.text());
+        }
+        if (shortcut && key==SDLK_V) {
+            std::unique_ptr<char,decltype(&SDL_free)> paste(SDL_GetClipboardText(),SDL_free);
+            return !paste || !*paste || !text_entry.replace(paste.get()) ||
+                   notify_text(base,text_entry.text());
+        }
+        if (key==SDLK_BACKSPACE || key==SDLK_DELETE)
+            return !text_entry.erase(key==SDLK_BACKSPACE) || notify_text(base,text_entry.text());
+        if (key==SDLK_LEFT || key==SDLK_RIGHT || key==SDLK_HOME || key==SDLK_END)
+            text_entry.move(key==SDLK_LEFT || key==SDLK_HOME ? -1 : 1,selecting,
+                            key==SDLK_HOME || key==SDLK_END);
+        return true;
+    }
+
     bool input_and_draw_loop(Word base) {
         const auto window = context->WindowId();
         bool quit = false, down = false, minimized = false;
@@ -1177,6 +1298,33 @@ public:
             for (std::size_t i=0;i<keyboard.size();++i) {
                 if ((keyboard[i].first || keyboard[i].second) && !key_touch(i,3)) return false;
                 keyboard[i].first=keyboard[i].second=false;
+            }
+            return true;
+        };
+        SDL_Window* text_window=SDL_GetWindowFromID(window);
+        if (!text_window) return false;
+        struct StopSdlText {
+            SDL_Window* window;
+            ~StopSdlText() { if (SDL_TextInputActive(window)) SDL_StopTextInput(window); }
+        } stop_sdl_text{text_window};
+        Word opened=0;
+        bool attempted=false;
+        bool text_focused=(SDL_GetWindowFlags(text_window)&SDL_WINDOW_INPUT_FOCUS)!=0;
+        const auto sync_sdl_text=[&]() {
+            if (opened!=text_opened) {
+                // Release movement touches before arbitrary keys become text.
+                opened=text_opened;
+                attempted=false;
+                if (text_entry.active() && !cancel_input()) return false;
+            }
+            const bool wanted=text_entry.active() && text_focused && !minimized;
+            if (!wanted) {
+                if (SDL_TextInputActive(text_window)) SDL_StopTextInput(text_window);
+                attempted=false;
+            } else if (!attempted && !SDL_TextInputActive(text_window)) {
+                attempted=true;
+                if (!SDL_StartTextInput(text_window))
+                    std::cerr<<"Legacy text input: "<<SDL_GetError()<<'\n';
             }
             return true;
         };
@@ -1227,8 +1375,10 @@ public:
             std::error_code stop_error;
             if (stop_file && std::filesystem::exists(stop_file,stop_error)) break;
             if (!minimized) apply_display_command();
+            if (!sync_sdl_text()) return false;
             SDL_Event event{};
             while (SDL_PollEvent(&event)) {
+                if (!sync_sdl_text()) return false;
                 if (event.type == SDL_EVENT_QUIT ||
                     (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == window)) {
                     quit = true;
@@ -1241,7 +1391,15 @@ public:
                             event.type == SDL_EVENT_WINDOW_MAXIMIZED) && event.window.windowID == window) {
                     minimized=false;
                 } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && event.window.windowID == window) {
+                    text_focused=false;
                     if (!minimized && !cancel_input()) return false;
+                } else if (event.type==SDL_EVENT_WINDOW_FOCUS_GAINED && event.window.windowID==window) {
+                    text_focused=true;
+                } else if (text_entry.active() && text_focused && !minimized &&
+                           ((event.type==SDL_EVENT_TEXT_INPUT && event.text.windowID==window) ||
+                            ((event.type==SDL_EVENT_KEY_DOWN || event.type==SDL_EVENT_KEY_UP) &&
+                             event.key.windowID==window))) {
+                    if (!text_event(base,event)) return false;
                 } else if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
                            event.key.windowID == window && !event.key.repeat && !minimized) {
                     const bool pressed=event.type==SDL_EVENT_KEY_DOWN;
@@ -1441,6 +1599,8 @@ public:
     std::string failure, guest_abort_message;
     std::string display_resolution = "auto";
     bool tablet_hud = true;
+    swordfare::runner::TextEntry text_entry;
+    Word text_opened=0,text_changed=0,text_finished=0;
 };
 
 using swordfare::loader::Plan;

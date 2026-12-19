@@ -158,6 +158,7 @@ struct Runtime::State {
         }
         manager=make(Kind::Manager);
     }
+    Word callback_string=0,callback_scratch=0;
     Result fail(std::string text){error=std::move(text);return {};}
     Word ref(const std::shared_ptr<Object>& p) {
         if(!p || handles.size()>=65536 || id==std::numeric_limits<Word>::max()) return 0;
@@ -294,6 +295,20 @@ Word Runtime::make_string(std::string text){
     Word c=register_class("java/lang/String");if(!c)return 0;
     Word ref=s.make(Kind::String,c);if(ref)s.lookup(ref)->text=std::move(text);return ref;
 }
+Word Runtime::begin_text_callback(std::string text,Word scratch,std::size_t capacity) {
+    auto& s=*state_;
+    if (s.callback_string || !scratch || text.size()>=capacity ||
+        !s.bytes_out(scratch,text.c_str(),text.size()+1)) return 0;
+    const Word r=make_string(std::move(text));
+    if (r) { s.callback_string=r;s.callback_scratch=scratch; }
+    return r;
+}
+void Runtime::end_text_callback(Word handle) {
+    auto& s=*state_;
+    if (!handle || handle!=s.callback_string) return;
+    s.handles.erase(handle);
+    s.callback_string=s.callback_scratch=0;
+}
 std::optional<std::string> Runtime::string_value(Word ref) const {
     auto o=state_->lookup(ref,Kind::String);if(!o)return {};
     return o->text;
@@ -357,7 +372,9 @@ Result Runtime::jni(unsigned index,const Arguments& a){
     }
     case 21: case 25:{
         if(!a[1])return 0;
-        auto o=s.lookup(a[1]);return o?Result{s.ref(o)}:s.fail("invalid JNI reference");
+        auto o=s.lookup(a[1]);
+        if (o && o->id==s.callback_string) return s.fail("cannot retain callback-local text");
+        return o?Result{s.ref(o)}:s.fail("invalid JNI reference");
     }
     case 22: case 23:{
         if(!a[1] || a[1]==s.manager)return 0;
@@ -415,13 +432,20 @@ Result Runtime::jni(unsigned index,const Arguments& a){
     case 168:case 169:{
         auto p=s.lookup(a[1],Kind::String);if(!p)return s.fail("invalid JNI string");
         if(index==168)return p->text.size();
+        if (p->id==s.callback_string) {
+            const std::uint8_t yes=1;
+            if (a[2] && !s.bytes_out(a[2],&yes,1)) return s.fail("cannot pin callback text");
+            return s.callback_scratch;
+        }
         Word dest=s.alloc(p->text.size()+1);const std::uint8_t yes=1;
         if(!dest || !s.bytes_out(dest,p->text.c_str(),p->text.size()+1) ||
            (a[2] && !s.bytes_out(a[2],&yes,1)))return s.fail("cannot copy JNI string");
         s.pins.emplace(dest,std::pair{p->id,false});return dest;
     }
     case 170:{
-        auto p=s.lookup(a[1],Kind::String);auto it=s.pins.find(a[2]);
+        auto p=s.lookup(a[1],Kind::String);
+        if (p && p->id==s.callback_string && a[2]==s.callback_scratch) return 0;
+        auto it=s.pins.find(a[2]);
         if(!p || it==s.pins.end() || it->second!=std::pair{p->id,false})return s.fail("invalid JNI string release");
         s.pins.erase(it);return 0;
     }

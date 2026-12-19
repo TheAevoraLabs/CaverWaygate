@@ -56,3 +56,19 @@ defaults, cannot open `armory.toml` through that path, and cannot persist its
 `.rd` inventory there. Feedback submission was not exercised. Do not read
 this as complete Kiwi feature or save compatibility; native Windows was
 not tested. No user save or installed mod was modified.
+
+## Desktop text input
+
+Legacy handles the original Android `startTextInput(String)` and
+`stopTextInput()` JNI methods. SDL committed text runs through the game's
+existing native text-change callback; Enter invokes its native Done action.
+If the stock name dialog remains open, click **Set name** to save or
+**Cancel** to discard. The game's own font and field rules still decide
+which characters and lengths it accepts. The bridge uses a scoped guest
+UTF buffer because the audited stock callback copies but does not release
+the JNI UTF chars.
+
+A Fedora replay on the unchanged RLSwordigo module opened **Set name**,
+edited the value using select-all and Backspace, sent Enter, and clicked
+**Set name**. The new value persisted in a disposable save. Reopening and
+cancelling with a different draft left the saved name unchanged.

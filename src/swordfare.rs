@@ -379,7 +379,7 @@ pub(crate) fn launch_registered(
             .env("SWORDF_DISPLAY_CONTROL", &display_file.0)
             .env_remove("SWORDF_DEV_PLUGIN_DIR").env_remove("SWORDF_DEV_PLUGIN_PLAN")
             .env_remove("SWORDF_DEV_GLOBAL_ASSETS").env_remove("SWORDF_DEV_SELECTED_ASSETS")
-            .env_remove("SWORDF_SMOKE_TOUCHES").env_remove("SWORDF_SMOKE_FRAMES")
+            .env_remove("SWORDF_SMOKE_TOUCHES").env_remove("SWORDF_SMOKE_KEYS").env_remove("SWORDF_SMOKE_FRAMES")
             .env_remove("SWORDF_SMOKE_FRAME").env_remove("SWORDF_TEST_MOD_INIT_RESULT");
         let output = fs::File::create(log_path)?;
         command.stdout(Stdio::piped()).stderr(output.try_clone()?);
