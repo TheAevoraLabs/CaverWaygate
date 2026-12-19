@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace swordfare::cpu {
@@ -66,6 +67,12 @@ public:
     bool can_write(Address, std::size_t) const;
     bool configure_thread(Address stack_top, Address tls = 0);
     bool bind_import(Address, Import);
+    // Runner-owned gameplay redirection. Code bytes and memory permissions
+    // are unchanged. The original entry is a guest-only continuation.
+    std::optional<Address> install_guest_detour(Address target, Address replacement);
+    bool set_guest_detour_enabled(Address original, bool enabled);
+    bool remove_guest_detour(Address original);
+    std::optional<Address> pristine_guest_entry(Address original) const;
     // From an import handler, call a guest function on the current guest stack.
     // On a normal return, finish publishes the host service result in guest x0.
     bool schedule_callback(Address entry, std::array<std::uint64_t, 8> args, Import finish);

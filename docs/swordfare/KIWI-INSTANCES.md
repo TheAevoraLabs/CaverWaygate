@@ -28,7 +28,8 @@ For a controlled check with disposable saves:
 packages you trust. Without the flag, the diagnostic runs vanilla.
 The prototype CLI remains a separate test path with separate state.
 
-Not full Kiwi parity: arbitrary native hooks, APK Java code, the Kiwi Lua
+Not full Kiwi parity: [scoped gameplay hooks](GAMEPLAY-HOOKS.md) are available,
+but arbitrary native hooks, APK Java code, and the Kiwi Lua
 Files/ExternalFiles layer and merged directory enumeration are not provided
 by this handoff. A ZIP can install successfully but still
 require one of those capabilities. Native Windows remains unqualified.

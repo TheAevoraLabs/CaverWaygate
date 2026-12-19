@@ -12,6 +12,7 @@
 #include "../loader/plan.h"
 #include "../loader/multi_link.h"
 #include "../sre/lifecycle.h"
+#include "../sre/gameplay_hooks.h"
 #include "../platform/bionic.h"
 #include "../platform/guest_locale.h"
 #include "../platform/guest_math.h"
@@ -1064,6 +1065,7 @@ public:
 
     GuestMachine guest;
     swordfare::sre::Lifecycle sre_hooks;
+    swordfare::sre::GameplayHooks gameplay_hooks{guest};
     std::uint64_t sre_callbacks_run=0;
     swordfare::platform::Bionic libc;
     std::map<std::string, Word> bound;
@@ -1123,7 +1125,7 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
     return true;
 }
 
-bool load_guest_plugins(const char* directory,const char* single,Probe& runtime) {
+bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,const Plan& stock) {
     std::vector<std::filesystem::path> paths;
     if (directory) {
         for (unsigned i=0;i<swordfare::sre::Lifecycle::max_modules;++i) {
@@ -1154,13 +1156,16 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime)
         return guest.write_register(0,runtime.sre_hooks.subscribe(
             static_cast<std::uint32_t>(guest.read_register(0)), guest.read_register(1)));
     })) return false;
+    if (!runtime.gameplay_hooks.configure(stock,plans)) return false;
     const auto order=swordfare::loader::link_modules(modules,
         [](std::string_view name) {
-            return name=="libc.so" || name=="libm.so" || name=="libdl.so" || name=="libswordigo.so";
+            return name=="libc.so" || name=="libm.so" || name=="libdl.so" || name=="libswordigo.so" ||
+                   swordfare::sre::GameplayHooks::runtime_library(name);
         },
         [&](const Import& imp)->std::optional<Word> {
             if(imp.type!=2) return std::nullopt;
             if(imp.name=="swordfare_sre_subscribe_v1") return sre_subscribe_gate;
+            if (const auto hook=runtime.gameplay_hooks.resolve(imp.name)) return hook;
             // Exact API verified against stock ARM64 IDA and dynamic symbols.
             if(imp.name=="_ZNK5Caver7Vector25AngleEv") return runtime.image_base+0x539bb4;
             const auto& libc=swordfare::platform::Bionic::supported_imports();
@@ -1180,10 +1185,12 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime)
     for (const auto i:order) {
         const auto& plugin=plans[i];
         runtime.sre_hooks.begin_module(plugin);
+        runtime.gameplay_hooks.begin_module(i);
         for (const auto pc:plugin.initializers) {
             if (!runtime.call("guest-plugin-init",callbacks++,pc,{}, {}, 10'000'000)) return false;
         }
         runtime.sre_hooks.end_module();
+        runtime.gameplay_hooks.end_module();
     }
     if (const auto expected=std::getenv("SWORDF_TEST_MOD_INIT_RESULT")) {
         char* end=nullptr;
@@ -1381,7 +1388,7 @@ int main(int argc, char** argv) {
             if (instance && std::filesystem::exists(instance_plans/"0.plan"))
                 plugin_dir=instance_plans.c_str();
             const auto plugin=std::getenv("SWORDF_DEV_PLUGIN_PLAN");
-            if ((plugin_dir || plugin) && !load_guest_plugins(plugin_dir,plugin,runtime)) return 1;
+            if ((plugin_dir || plugin) && !load_guest_plugins(plugin_dir,plugin,runtime,image)) return 1;
             if (draw) {
                 if (!runtime.view_and_frame(image.base, play, smoke ? 120 : 1)) return 1;
                 std::cout << "stock_first_frame_and_quit_returned=true\n";

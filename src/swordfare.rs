@@ -227,7 +227,8 @@ impl InstanceMods {
                 let item = item?;
                 let name = item.file_name();
                 let Some(name) = name.to_str() else { return Err(fail("invalid library filename").into()); };
-                if name.starts_with('.') || !name.ends_with(".so") { continue; }
+                if name.starts_with('.') || !name.ends_with(".so") ||
+                    matches!(name, "libGlossHook.so" | "libProHook.so") { continue; }
                 if !item.file_type()?.is_file() { return Err(fail("native library must be a regular file").into()); }
                 let mut header = [0u8; 20];
                 fs::File::open(item.path())?.read_exact(&mut header)?;

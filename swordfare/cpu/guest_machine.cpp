@@ -25,6 +25,9 @@ constexpr std::uint32_t gate_instruction = 0xd4200000; // BRK #0, synthetic gate
 constexpr std::uint64_t guest_limit = 1ull << 48;
 constexpr VAddr callback_return = GuestMachine::return_address + 4;
 constexpr VAddr reserved_end = GuestMachine::import_end;
+constexpr VAddr detour_begin = GuestMachine::import_begin + 0x8000;
+constexpr VAddr pristine_begin = detour_begin + 64 * 4;
+constexpr VAddr detour_end = pristine_begin + 64 * 4;
 constexpr std::size_t import_trace_capacity = 24;
 constexpr std::size_t pc_sample_capacity = 512;
 constexpr std::size_t page_bits = 12;
@@ -58,6 +61,12 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
     std::map<VAddr, std::unique_ptr<Region>> regions;
     mutable std::array<View, 3> views{};
     std::map<VAddr, Import> imports;
+    struct Detour { VAddr original, replacement; bool enabled=true; };
+    std::map<VAddr,std::vector<Detour>> detours;
+    // Continuations remain callable until guest teardown, even after deletion.
+    std::vector<VAddr> original_entries;
+    std::optional<VAddr> original_step;
+    bool cache_pending=false;
     Dynarmic::ExclusiveMonitor monitor{1};
     // The JIT is destroyed first, before the stable owning table or buffers.
     std::vector<void*> rw_pages;
@@ -280,7 +289,29 @@ struct GuestMachine::Impl final : Dynarmic::A64::UserCallbacks {
         return !stop;
     }
 
-    bool is_gate(VAddr addr) const { return addr == return_address || addr == callback_return || imports.count(addr); }
+    std::optional<VAddr> original_target(VAddr addr) const {
+        if (addr<detour_begin || addr>=detour_end || addr%4) return {};
+        const auto index=(addr-(addr>=pristine_begin?pristine_begin:detour_begin))/4;
+        if (index>=original_entries.size()) return {};
+        return original_entries[index];
+    }
+    const Detour* destination(VAddr target,VAddr before=detour_end) const {
+        const auto it=detours.find(target);
+        if (it==detours.end()) return nullptr;
+        for (auto hook=it->second.rbegin();hook!=it->second.rend();++hook)
+            if (hook->enabled && hook->original<before) return &*hook;
+        return nullptr;
+    }
+    void invalidate_code(VAddr addr) {
+        jit->InvalidateCacheRange(addr,4);
+        cache_pending=true;
+    }
+    bool is_gate(VAddr addr) const {
+        if (addr==return_address || addr==callback_return || imports.count(addr) ||
+            original_target(addr)) return true;
+        if (original_step==addr || detours.empty()) return false;
+        return destination(addr)!=nullptr;
+    }
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr addr) override {
         if (addr % 4) return std::nullopt;
@@ -374,6 +405,7 @@ bool GuestMachine::map_region(Address base, std::size_t size, Permissions permis
         return false;
     }
     impl_->jit->ClearCache();
+    impl_->cache_pending=true;
     return true;
 }
 
@@ -401,11 +433,67 @@ bool GuestMachine::configure_thread(Address stack_top, Address tls) {
 }
 
 bool GuestMachine::bind_import(Address address, Import fn) {
-    if (impl_->running || !fn || address < import_begin || address >= import_end || address % 4)
+    if (impl_->running || !fn || address < import_begin || address >= import_end || address % 4 ||
+        (address>=detour_begin && address<detour_end))
         return false;
     if (!impl_->imports.emplace(address, std::move(fn)).second) return false;
     impl_->jit->ClearCache();
+    impl_->cache_pending=true;
     return true;
+}
+
+std::optional<GuestMachine::Address> GuestMachine::install_guest_detour(Address target, Address replacement) {
+    auto& m=*impl_;
+    if ((m.running && !m.dispatching) || target%4 || replacement%4 || target==replacement ||
+        m.original_entries.size()>=(pristine_begin-detour_begin)/4 ||
+        !m.allowed(target,4,Access::execute) || !m.allowed(replacement,4,Access::execute))
+        return {};
+    auto& chain=m.detours[target];
+    if (std::any_of(chain.begin(),chain.end(),[replacement](const auto& h){return h.replacement==replacement;}))
+        return {};
+    const auto original=detour_begin+4*m.original_entries.size();
+    m.original_entries.push_back(target);
+    try { chain.push_back(Impl::Detour{original,replacement}); }
+    catch (...) { m.original_entries.pop_back(); throw; }
+    m.invalidate_code(target);
+    return original;
+}
+
+bool GuestMachine::set_guest_detour_enabled(Address original, bool enabled) {
+    auto& m=*impl_;
+    if (m.running && !m.dispatching) return false;
+    const auto target=m.original_target(original);
+    if (!target) return false;
+    const auto it=m.detours.find(*target);
+    if (it==m.detours.end()) return false;
+    auto hook=std::find_if(it->second.begin(),it->second.end(),[original](const auto& h){return h.original==original;});
+    if (hook==it->second.end()) return false;
+    if (hook->enabled!=enabled) {
+        hook->enabled=enabled;
+        m.invalidate_code(*target);
+    }
+    return true;
+}
+
+bool GuestMachine::remove_guest_detour(Address original) {
+    auto& m=*impl_;
+    if (m.running && !m.dispatching) return false;
+    const auto target=m.original_target(original);
+    if (!target) return false;
+    const auto it=m.detours.find(*target);
+    if (it==m.detours.end()) return false;
+    auto& chain=it->second;
+    const auto hook=std::find_if(chain.begin(),chain.end(),[original](const auto& h){return h.original==original;});
+    if (hook==chain.end()) return false;
+    chain.erase(hook);
+    if (chain.empty()) m.detours.erase(it);
+    m.invalidate_code(*target);
+    return true;
+}
+
+std::optional<GuestMachine::Address> GuestMachine::pristine_guest_entry(Address original) const {
+    if (original>=pristine_begin || !impl_->original_target(original)) return {};
+    return pristine_begin+original-detour_begin;
 }
 
 bool GuestMachine::schedule_callback(Address entry, std::array<std::uint64_t, 8> args,
@@ -498,7 +586,7 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
     if (m.profile_slice || !m.import_times.empty()) m.import_times.clear();
     m.profile_ticks_left = m.profile_slice ? m.profile_slice : UINT64_MAX;
     if (!m.stack_top) return {CallStatus::invalid_thread, 0, entry};
-    if (entry % 4 || !m.allowed(entry, 4, Access::execute))
+    if (entry % 4 || (!m.allowed(entry, 4, Access::execute) && !m.original_target(entry)))
         return {CallStatus::invalid_entry, 0, entry, entry};
     if (!tick_budget) return {CallStatus::tick_limit, 0, entry};
 
@@ -511,6 +599,9 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
     m.continuations.clear();
     m.dispatching = false;
     m.jit->Reset();
+    // Dynarmic Reset clears its CPU halt flag, which may be carrying an
+    // invalidation queued between calls. Reissue it before the next Run.
+    if (m.cache_pending) m.jit->ClearCache();
     m.monitor.Clear();
     m.stop.reset();
     m.gate.reset();
@@ -526,6 +617,7 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
 
     while (m.ticks) {
         m.jit->Run();
+        m.cache_pending=false;
         const auto pc = m.jit->GetPC();
         if (m.stop) return {*m.stop, 0, m.fault_pc.value_or(pc), m.fault_address};
         if (m.gate == return_address) return {CallStatus::returned, read_register(0), return_address};
@@ -543,6 +635,35 @@ CallResult GuestMachine::call(Address entry, std::array<std::uint64_t, 8> args,
         if (!m.gate || !m.ticks) break;
         const auto address = *m.gate;
         m.gate.reset();
+        if (const auto original=m.original_target(address)) {
+            --m.ticks;
+            if (!m.ticks) break;
+            if (address<pristine_begin) {
+                if (const auto lower=m.destination(*original,address)) {
+                    m.jit->SetPC(lower->replacement);
+                    continue;
+                }
+            }
+            // Execute exactly one real instruction at its own PC. No
+            // relocator, register scratch convention or writable code page.
+            m.original_step=*original;
+            m.invalidate_code(*original);
+            m.jit->SetPC(*original);
+            m.jit->Step();
+            m.original_step.reset();
+            m.invalidate_code(*original);
+            if (m.stop)
+                return {*m.stop,0,m.fault_pc.value_or(m.jit->GetPC()),m.fault_address};
+            if (m.gate)
+                return {CallStatus::guest_exception,0,*m.gate,*m.gate};
+            if (!m.profile_ticks_left) m.profile_ticks_left=m.profile_slice;
+            continue;
+        }
+        if (const auto detour=m.destination(address)) {
+            --m.ticks;
+            m.jit->SetPC(detour->replacement);
+            continue;
+        }
         auto link = m.jit->GetRegister(30);
         Import completed;
         if (address == callback_return) {

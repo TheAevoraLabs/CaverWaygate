@@ -105,6 +105,36 @@ int main(int argc, char** argv) {
                "unbound gate fetch fault")) return 1;
     if (!check(guest.call(stack).status == CallStatus::invalid_entry, "non-executable entry")) return 1;
     if (!check(guest.call(code, {8, import}).value == 10, "reuse after faults")) return 1;
+    // Warm the original JIT block, then exercise redirection, one-instruction
+    // original continuation, enable/disable, deletion and unchanged RX bytes.
+    const auto detour_target=code+29*4;
+    const auto calls_as=[&](std::uint64_t addr,std::uint64_t value,const char* phase) {
+        const auto run=guest.call(addr,{40});
+        if (run.status!=CallStatus::returned || run.value!=value)
+            std::fprintf(stderr,"detour %s status=%d value=%llu pc=%#llx\n",phase,
+                         static_cast<int>(run.status),static_cast<unsigned long long>(run.value),
+                         static_cast<unsigned long long>(run.pc));
+        return check(run.status==CallStatus::returned && run.value==value,phase);
+    };
+    if (!calls_as(detour_target,42,"warm entry")) return 1;
+    const auto original=guest.install_guest_detour(detour_target,code+14*4);
+    std::uint32_t instruction=0;
+    if (!check(original && guest.read(detour_target,&instruction,4) && instruction==words[29],
+               "install hook without changing code")) return 1;
+    if (!calls_as(detour_target,40,"redirect entry") || !calls_as(*original,42,"call original")) return 1;
+    const auto upper=guest.install_guest_detour(detour_target,code+3*4);
+    const auto pristine=upper?guest.pristine_guest_entry(*upper):std::nullopt;
+    if (!check(upper && pristine,"stack gameplay detours") ||
+        !calls_as(*upper,40,"upper old function calls lower detour") ||
+        !calls_as(*pristine,42,"pristine entry skips detour chain") ||
+        !check(guest.remove_guest_detour(*upper),"remove upper detour")) return 1;
+    if (!check(guest.set_guest_detour_enabled(*original,false),"disable") ||
+        !calls_as(detour_target,42,"disabled entry")) return 1;
+    if (!check(guest.set_guest_detour_enabled(*original,true),"enable") ||
+        !calls_as(detour_target,40,"reenabled entry")) return 1;
+    if (!check(guest.remove_guest_detour(*original),"delete") ||
+        !calls_as(detour_target,42,"restored entry") || !calls_as(*original,42,"retained original") ||
+        !check(!guest.set_guest_detour_enabled(*original,true),"deleted handle rejected")) return 1;
     const auto atomic = guest.call(code + 36, {atomic_data});
     std::array<std::uint8_t, 4> value{};
     if (!check(atomic.status == CallStatus::returned && atomic.value == 0 &&
