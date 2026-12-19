@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! File-backed ELF64 load image. Does not resolve imports or execute code.
+use crate::Result;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const RELATIVE: u64 = 1027; // R_AARCH64_RELATIVE
+const IMAGE_LIMIT: u64 = 64 << 20;
+
+#[derive(Clone, Copy)]
+struct Segment {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    address: u64,
+    file_len: u64,
+    mem_len: u64,
+    align: u64,
+}
+
+pub(crate) struct Image {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) load_segments: usize,
+    pub(crate) relatives: usize,
+    pub(crate) local_symbols: usize,
+    pub(crate) imports_pending: usize,
+    pub(crate) imports: std::collections::BTreeSet<String>,
+    loads: Vec<Segment>,
+    pub(crate) needed: Vec<String>,
+}
+
+impl Image {
+    // Build-49-only probe; caller must verify the complete image fingerprint.
+    pub(crate) fn vector2_probe(&self) -> Result<&[u8]> {
+        const PC: u64 = 0x53988c;
+        if !self.loads.iter().any(|s|
+            s.flags & PF_X != 0 && includes(s.address, s.file_len, PC, 12)) {
+            return Err("Vector2 probe is not backed by an executable ELF segment".into());
+        }
+        range(&self.bytes, PC, 12)
+    }
+}
+
+fn range(bytes: &[u8], start: u64, len: u64) -> Result<&[u8]> {
+    let end = start.checked_add(len).ok_or("ELF range overflow")?;
+    bytes
+        .get(usize::try_from(start)?..usize::try_from(end)?)
+        .ok_or_else(|| "ELF range exceeds image".into())
+}
+
+fn u16_at(b: &[u8], off: u64) -> Result<u16> {
+    Ok(u16::from_le_bytes(range(b, off, 2)?.try_into()?))
+}
+
+fn u32_at(b: &[u8], off: u64) -> Result<u32> {
+    Ok(u32::from_le_bytes(range(b, off, 4)?.try_into()?))
+}
+
+fn u64_at(b: &[u8], off: u64) -> Result<u64> {
+    Ok(u64::from_le_bytes(range(b, off, 8)?.try_into()?))
+}
+
+fn includes(start: u64, len: u64, addr: u64, size: u64) -> bool {
+    addr.checked_sub(start)
+        .and_then(|offset| offset.checked_add(size))
+        .is_some_and(|end| end <= len)
+}
+
+fn file_range<'a>(file: &'a [u8], loads: &[Segment], addr: u64, len: u64) -> Result<&'a [u8]> {
+    let seg = loads.iter()
+        .find(|s| includes(s.address, s.file_len, addr, len))
+        .ok_or("Dynamic address is not file-backed")?;
+    range(file, seg.offset + (addr - seg.address), len)
+}
+
+pub(crate) fn load(file: &[u8], base: u64) -> Result<Image> {
+    crate::validate_elf(file)?;
+    let phoff = u64_at(file, 32)?;
+    let phnum = u64::from(u16_at(file, 56)?);
+    if u16_at(file, 52)? != 64 || u16_at(file, 54)? != 56 || !(1..=128).contains(&phnum) {
+        return Err("Unsupported ELF program header geometry".into());
+    }
+
+    let mut loads: Vec<Segment> = Vec::new();
+    let mut dynamic = None;
+    for ph in range(file, phoff, phnum * 56)?.chunks_exact(56) {
+        let s = Segment {
+            kind: u32_at(ph, 0)?,
+            flags: u32_at(ph, 4)?,
+            offset: u64_at(ph, 8)?,
+            address: u64_at(ph, 16)?,
+            file_len: u64_at(ph, 32)?,
+            mem_len: u64_at(ph, 40)?,
+            align: u64_at(ph, 48)?,
+        };
+        match s.kind {
+            PT_LOAD => {
+                let end = s.address.checked_add(s.mem_len).ok_or("ELF memory overflow")?;
+                if s.file_len > s.mem_len || end > IMAGE_LIMIT || s.mem_len == 0 {
+                    return Err("Invalid or oversized ELF load segment".into());
+                }
+                if s.align > 1 && (!s.align.is_power_of_two() ||
+                    s.address % s.align != s.offset % s.align || base % s.align != 0) {
+                    return Err("Misaligned ELF load segment".into());
+                }
+                if loads.iter().any(|p| s.address < p.address + p.mem_len && p.address < end) {
+                    return Err("Overlapping ELF load segments".into());
+                }
+                range(file, s.offset, s.file_len)?;
+                loads.push(s);
+            }
+            PT_DYNAMIC if dynamic.is_none() => dynamic = Some(s),
+            PT_DYNAMIC => return Err("Duplicate ELF dynamic segment".into()),
+            _ => {}
+        }
+    }
+    let image_len = loads.iter().map(|s| s.address + s.mem_len).max().ok_or("No load segments")?;
+    base.checked_add(image_len).ok_or("Guest address space overflow")?;
+    let mut bytes = vec![0; usize::try_from(image_len)?];
+    for s in &loads {
+        let start = usize::try_from(s.address)?;
+        let length = usize::try_from(s.file_len)?;
+        bytes[start..start + length].copy_from_slice(range(file, s.offset, s.file_len)?);
+    }
+
+    let dynamic = dynamic.ok_or("No PT_DYNAMIC")?;
+    if dynamic.file_len % 16 != 0 {
+        return Err("Invalid ELF dynamic entry size".into());
+    }
+    let mut tags = std::collections::BTreeMap::new();
+    let mut needed_offsets = Vec::new();
+    let mut ended = false;
+    for entry in file_range(file, &loads, dynamic.address, dynamic.file_len)?.chunks_exact(16) {
+        let tag = u64_at(entry, 0)?;
+        let val = u64_at(entry, 8)?;
+        match tag {
+            0 => { ended = true; break; }
+            1 => needed_offsets.push(val),
+            2 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 20 | 23 => {
+                if tags.insert(tag, val).is_some() {
+                    return Err("Duplicate ELF dynamic metadata".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !ended {
+        return Err("Unterminated ELF dynamic table".into());
+    }
+    let tag = |n| tags.get(&n).copied().ok_or("Missing ELF dynamic metadata");
+    let strings = file_range(file, &loads, tag(5)?, tag(10)?)?;
+    let mut needed = Vec::new();
+    for offset in needed_offsets {
+        let tail = strings.get(usize::try_from(offset)?..).ok_or("Bad DT_NEEDED offset")?;
+        let end = tail.iter().position(|b| *b == 0).ok_or("Unterminated DT_NEEDED")?;
+        needed.push(std::str::from_utf8(&tail[..end])?.to_owned());
+    }
+    if tag(11)? != 24 || tag(9)? != 24 || tag(20)? != 7 || tag(8)? % 24 != 0 || tag(2)? % 24 != 0 {
+        return Err("Expected standard AArch64 RELA tables".into());
+    }
+
+    let symtab = tag(6)?;
+    let mut relatives = 0;
+    let mut local_symbols = 0;
+    let mut imports = std::collections::BTreeSet::new();
+    let mut imports_pending = 0;
+    for (addr, len) in [(tag(7)?, tag(8)?), (tag(23)?, tag(2)?)] {
+        for entry in file_range(file, &loads, addr, len)?.chunks_exact(24) {
+            let dest = u64_at(entry, 0)?;
+            let info = u64_at(entry, 8)?;
+            if !loads.iter().any(|s| s.flags & PF_W != 0 && includes(s.address, s.mem_len, dest, 8)) {
+                return Err("Relocation target is outside writable guest segments".into());
+            }
+            let addend = u64_at(entry, 16)? as i64;
+            let kind = info & 0xffff_ffff;
+            let symbol_index = info >> 32;
+            let value = match (kind, symbol_index) {
+                (RELATIVE, 0) => {
+                    relatives += 1;
+                    base.checked_add_signed(addend)
+                }
+                // ABS64, GLOB_DAT, JUMP_SLOT for the fingerprinted image.
+                (257 | 1025 | 1026, index) if index != 0 => {
+                    let offset = symtab.checked_add(index * 24).ok_or("ELF symbol offset overflow")?;
+                    let symbol = file_range(file, &loads, offset, 24)?;
+                    let section = u16_at(symbol, 6)?;
+                    if section == 0 {
+                        let name = usize::try_from(u32_at(symbol, 0)?)?;
+                        let tail = strings.get(name..).ok_or("Bad imported symbol name offset")?;
+                        let end = tail.iter().position(|b| *b == 0).ok_or("Unterminated import name")?;
+                        if end == 0 {
+                            return Err("Empty imported symbol name".into());
+                        }
+                        imports.insert(std::str::from_utf8(&tail[..end])?.to_owned());
+                        imports_pending += 1;
+                        continue;
+                    }
+                    if section >= 0xff00 || symbol[4] & 0xf == 10 {
+                        return Err("Unsupported special ELF symbol".into());
+                    }
+                    let symbol_address = u64_at(symbol, 8)?;
+                    local_symbols += 1;
+                    base.checked_add(symbol_address).and_then(|n| n.checked_add_signed(addend))
+                }
+                _ => return Err(format!("Unsupported AArch64 relocation: {kind}").into()),
+            }.ok_or("Guest relocation overflow")?;
+            let dest = usize::try_from(dest)?;
+            bytes[dest..dest + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(Image { bytes, load_segments: loads.len(), relatives, local_symbols, imports_pending, imports, needed, loads })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(file: &mut [u8], off: usize, value: u64) {
+        file[off..off + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn fixture() -> Vec<u8> {
+        let mut f = vec![0; 0x500];
+        f[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        f[16..24].copy_from_slice(&[3, 0, 183, 0, 1, 0, 0, 0]);
+        put(&mut f, 32, 64);
+        f[52..58].copy_from_slice(&[64, 0, 56, 0, 2, 0]);
+        // One synthetic RW load span and one PT_DYNAMIC inside it.
+        put(&mut f, 64, 1 | (6 << 32));
+        put(&mut f, 96, 0x500);
+        put(&mut f, 104, 0x600);
+        put(&mut f, 112, 0x1000);
+        put(&mut f, 120, 2);
+        put(&mut f, 128, 0x100);
+        put(&mut f, 136, 0x100);
+        let tags = [(1, 1), (2, 0), (5, 0x200), (6, 0x280), (7, 0x300),
+                    (8, 72), (9, 24), (10, 20), (11, 24), (20, 7), (23, 0x348), (0, 0)];
+        put(&mut f, 152, (tags.len() * 16) as u64);
+        put(&mut f, 160, (tags.len() * 16) as u64);
+        for (i, (tag, val)) in tags.into_iter().enumerate() {
+            put(&mut f, 0x100 + 16 * i, tag);
+            put(&mut f, 0x108 + 16 * i, val);
+        }
+        f[0x200..0x20f].copy_from_slice(b"\0libx.so\0thing\0");
+        // Symbol 1 is local; symbol 2 is undefined and names “thing”.
+        f[0x280 + 24 + 6] = 1;
+        put(&mut f, 0x280 + 24 + 8, 0x400);
+        put(&mut f, 0x280 + 48, 9);
+        for (i, (dest, info, value)) in
+            [(0x400, RELATIVE, 0x450), (0x408, (1 << 32) | 257, 8),
+             (0x410, (2 << 32) | 1025, 0)].into_iter().enumerate() {
+            put(&mut f, 0x300 + 24 * i, dest);
+            put(&mut f, 0x308 + 24 * i, info);
+            put(&mut f, 0x310 + 24 * i, value);
+        }
+        f
+    }
+
+    #[test]
+    fn maps_zeros_relocates_and_records_undefined_import() {
+        let mapped = load(&fixture(), 0x10000).unwrap();
+        assert_eq!(mapped.load_segments, 1);
+        assert_eq!(mapped.needed, ["libx.so"]);
+        assert_eq!(mapped.relatives, 1);
+        assert_eq!(mapped.local_symbols, 1);
+        assert_eq!(mapped.imports_pending, 1);
+        assert_eq!(mapped.imports.into_iter().collect::<Vec<_>>(), ["thing"]);
+        assert_eq!(u64_at(&mapped.bytes, 0x400).unwrap(), 0x10450);
+        assert_eq!(u64_at(&mapped.bytes, 0x408).unwrap(), 0x10408);
+        assert_eq!(u64_at(&mapped.bytes, 0x410).unwrap(), 0);
+        assert_eq!(&mapped.bytes[0x500..], &[0; 0x100]);
+    }
+
+    #[test]
+    fn rejects_non_writable_and_outside_relocation_targets() {
+        let mut f = fixture();
+        put(&mut f, 64, 1 | (5 << 32));
+        assert!(load(&f, 0x10000).err().is_some_and(|e| e.to_string().contains("writable")));
+        let mut f = fixture();
+        put(&mut f, 0x300, 0x5fc);
+        assert!(load(&f, 0x10000).err().is_some_and(|e| e.to_string().contains("writable")));
+    }
+
+}
