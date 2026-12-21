@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Quantum Creeper / Aevora Labs
 // SPDX-License-Identifier: GPL-3.0-only
 
+#[path = "diagnostics.rs"]
+pub mod diagnostics;
+pub mod asset_manager;
+pub mod engine_panel;
+pub mod graphics_compat;
+pub mod health_panel;
+pub mod import_progress;
+pub mod recovery;
+
 use crate::desktop;
 use crate::engine_settings::{self, Change, GlPreset, Renderer, VulkanPreset, WindowMode};
 use crate::horizon::{self, icon, white};
@@ -53,6 +62,9 @@ enum CommandUi {
     DeleteProfileDecision(bool),
     Folder,
     Pick(bool),
+    PickReplacement,
+    CopyLog,
+    VerifyEngine,
 }
 struct Hint(String);
 impl Render for Hint {
@@ -70,7 +82,7 @@ impl Render for Hint {
 }
 enum UiSessionEvent {
     Status(LaunchStatus),
-    Ended(String),
+    Ended(std::result::Result<String, String>),
 }
 
 struct Home {
@@ -98,6 +110,15 @@ struct Home {
     busy: bool,
     checked: [bool; 2],
     play_after_check: bool,
+    recovery: recovery::RecoveryUiState,
+    import_state: import_progress::ImportProgressSnapshot,
+    graphics_report: Option<graphics_compat::GraphicsCompatReport>,
+    verified_assets: Option<(PathBuf, String)>,
+    verified_engine: Option<PathBuf>,
+    engine_version: Option<(PathBuf, Option<String>)>,
+    engine_version_loading: Option<PathBuf>,
+    confirm_remove_stale: bool,
+    health: health_panel::HealthMonitorState,
 }
 impl Home {
     fn action(&mut self, action: CommandUi, cx: &mut Context<Self>) {
@@ -197,6 +218,133 @@ impl Home {
                 cx.reveal_path(&self.lib.dir());
                 return;
             }
+            CopyLog => {
+                let exe = self.lib.engine(self.lib.profile().light);
+                let roots = [
+                    (self.lib.assets.as_path(), "<resources>"),
+                    (self.lib.root.as_path(), "<library>"),
+                    (exe, "<engine>"),
+                ];
+                let redacted = diagnostics::redact_text_with_roots(&self.log, &roots);
+                cx.write_to_clipboard(ClipboardItem::new_string(redacted));
+                self.message = "Redacted session log copied to clipboard".into();
+                return;
+            }
+            VerifyEngine => {
+                let light = self.lib.profile().light;
+                let path = self.lib.engine(light).to_path_buf();
+                let selected = self.lib.selected;
+                let req_rev = self.health.revision;
+                let managed = !self.lib.runtimes.external;
+                let runtime_label = if light { "ReCaver Light" } else { "ReCaver Nightly" }.to_owned();
+                let profile_name = self.lib.profile().title.clone();
+                if self.busy || self.stop.is_some() {
+                    return;
+                }
+                self.busy = true;
+                self.message = "Verifying engine installation…".into();
+                let lib = self.lib.clone();
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match lib.verified_engine_capabilities(light) {
+                                Ok((probed_light, preflight, _structured, version)) => {
+                                    Ok((path, probed_light, preflight, version))
+                                }
+                                Err(err) => {
+                                    let exists = path.is_file();
+                                    Err((path, exists, err.to_string()))
+                                }
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.busy = false;
+                        // Discard stale verification results if selection or revision changed.
+                        if s.lib.selected != selected || s.health.revision != req_rev {
+                            cx.notify();
+                            return;
+                        }
+                        match result {
+                            Ok((verified_path, probed_light, preflight, version)) => {
+                                s.verified_engine = Some(verified_path.clone());
+                                s.engine_version = Some((verified_path, version));
+                                s.message = format!(
+                                    "Engine verified ({}, native preflight: {})",
+                                    if probed_light { "Light" } else { "Nightly" },
+                                    if preflight { "yes" } else { "no" }
+                                );
+                            }
+                            Err((bad_path, bad_exists, err_text)) => {
+                                s.verified_engine = None;
+                                s.engine_version = None;
+                                s.message = "Engine verification failed".into();
+                                let mut actions = vec![diagnostics::RecoveryActionDescriptor {
+                                    id: "open_engine_settings".into(),
+                                    label: "Open engine settings".into(),
+                                    description: "Review or re-register the configured runtime.".into(),
+                                    primary: !managed,
+                                    destructive: false,
+                                }];
+                                if managed {
+                                    actions.insert(
+                                        0,
+                                        diagnostics::RecoveryActionDescriptor {
+                                            id: "repair_engine".into(),
+                                            label: "Repair managed engine".into(),
+                                            description: "Reinstall the managed engine executable.".into(),
+                                            primary: true,
+                                            destructive: false,
+                                        },
+                                    );
+                                }
+                                s.recovery.open(diagnostics::DiagnosticReport {
+                                    title: "Engine verification failed".into(),
+                                    explanation: format!(
+                                        "{runtime_label} could not be verified. Check the installed path, re-register, or repair the managed engine."
+                                    ),
+                                    timestamp: format!("{}", crate::library::stamp()),
+                                    waygate_version: env!("CARGO_PKG_VERSION").into(),
+                                    profile_name,
+                                    runtime_label,
+                                    checks: vec![
+                                        diagnostics::DiagnosticCheck {
+                                            id: "engine-exists".into(),
+                                            title: "Executable present".into(),
+                                            status: if bad_exists {
+                                                diagnostics::CheckStatus::Passed
+                                            } else {
+                                                diagnostics::CheckStatus::Failed
+                                            },
+                                            summary: bad_path.display().to_string(),
+                                            technical_detail: None,
+                                        },
+                                        diagnostics::DiagnosticCheck {
+                                            id: "engine-probe".into(),
+                                            title: "Trusted identity & capabilities check".into(),
+                                            status: diagnostics::CheckStatus::Failed,
+                                            summary: "Verification did not complete successfully.".into(),
+                                            technical_detail: Some(err_text),
+                                        },
+                                    ],
+                                    actions,
+                                    technical_log: format!(
+                                        "Target: {}\nPath: {}",
+                                        env!("WAYGATE_TARGET"),
+                                        bad_path.display()
+                                    ),
+                                });
+                            }
+                        }
+                        s.refresh_health(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
             RegisterDesktop => {
                 self.message = match desktop::register() {
                     Ok(message) => message.into(),
@@ -232,16 +380,64 @@ impl Home {
                         return;
                     }
                 }
-                let idx = usize::from(choice == EngineProfile::Light);
                 if choice.uses_recaver_settings()
-                    && !self.lib.runtimes.external
-                    && !self.checked[idx]
+                    && let Some(h) = self.health.current_for(self.lib.selected)
                 {
-                    self.checked[idx] = true;
-                    self.play_after_check = true;
-                    self.action(Update(false), cx);
-                    return;
+                    use crate::installation_health::HealthState;
+                    if h.registration == HealthState::StaleRegistration
+                        || matches!(
+                            h.assets.state,
+                            HealthState::Missing | HealthState::NotFile | HealthState::Unreadable
+                        )
+                        || matches!(
+                            h.startup_scene.state,
+                            HealthState::Missing | HealthState::NotFile | HealthState::Unreadable
+                        )
+                        || matches!(
+                            h.engine.state,
+                            HealthState::Missing
+                                | HealthState::NotFile
+                                | HealthState::Unreadable
+                                | HealthState::Changed
+                                | HealthState::Unverified
+                        )
+                    {
+                        let reason = if h.registration == HealthState::StaleRegistration {
+                            "Library metadata changed externally. Reload library before launching."
+                        } else if matches!(
+                            h.startup_scene.state,
+                            HealthState::Missing | HealthState::NotFile | HealthState::Unreadable
+                        ) {
+                            "Startup scene (menu.scene) is missing or unreadable."
+                        } else if matches!(
+                            h.engine.state,
+                            HealthState::Missing
+                                | HealthState::NotFile
+                                | HealthState::Unreadable
+                                | HealthState::Changed
+                                | HealthState::Unverified
+                        ) {
+                            "Selected engine requires verification, re-registration, or managed repair."
+                        } else {
+                            "Configured assets directory is missing or unreadable."
+                        };
+                        self.message = reason.into();
+                        let report = recovery::report_from_health_snapshot(
+                            h,
+                            reason,
+                            env!("CARGO_PKG_VERSION"),
+                            &self.lib.profile().title,
+                            choice.label(),
+                            !self.lib.runtimes.external,
+                            format!("{}", crate::library::stamp()),
+                        );
+                        self.recovery.open(report);
+                        return;
+                    }
                 }
+                let _ = self.play_after_check;
+                self.play_after_check = false;
+                self.graphics_report = None;
                 let lib = self.lib.clone();
                 let events = self.sender.clone();
                 let (tx, rx) = channel();
@@ -260,9 +456,9 @@ impl Home {
                         rx,
                     );
                     let _ = events.send(UiSessionEvent::Ended(match result {
-                        Ok(LaunchOutcome::Closed) => "Game closed".into(),
-                        Ok(LaunchOutcome::Cancelled) => "Launch cancelled".into(),
-                        Err(e) => e.to_string(),
+                        Ok(LaunchOutcome::Closed) => Ok("Game closed".into()),
+                        Ok(LaunchOutcome::Cancelled) => Ok("Launch cancelled".into()),
+                        Err(e) => Err(e.to_string()),
                     }));
                 });
                 self.watch(cx);
@@ -272,10 +468,16 @@ impl Home {
                 self.message = "Stop the game to change profiles".into();
                 return;
             }
-            External(mode) => self.lib.runtimes.external = mode,
+            External(mode) => {
+                self.lib.runtimes.external = mode;
+                self.save_and_invalidate_health(cx);
+                return;
+            }
             Beta(beta) => {
                 self.lib.beta = beta;
                 self.checked = [false; 2];
+                self.save_and_invalidate_health(cx);
+                return;
             }
             Update(launcher) => {
                 let (tx, rx) = channel();
@@ -315,6 +517,8 @@ impl Home {
                 self.lib.profiles[self.lib.selected].choose_engine(
                     if e.light { EngineProfile::Light } else { EngineProfile::Nightly });
                 self.lib.runtimes.external = true;
+                self.save_and_invalidate_health(cx);
+                return;
             }
             RegisterEngine(manage) => {
                 let paths = cx.prompt_for_paths(PathPromptOptions {
@@ -341,7 +545,9 @@ impl Home {
                 .detach();
                 return;
             }
-            Pick(folder) => {
+            Pick(_) | PickReplacement => {
+                let folder=matches!(action,Pick(true));
+                let assets_only=matches!(action,PickReplacement);
                 let paths = cx.prompt_for_paths(PathPromptOptions {
                     files: !folder,
                     directories: folder,
@@ -350,7 +556,7 @@ impl Home {
                 });
                 cx.spawn(async move |this, cx| {
                     if let Ok(Ok(Some(p))) = paths.await {
-                        let _ = this.update(cx, |s, cx| s.import(p, cx));
+                        let _ = this.update(cx, |s, cx| s.import(p, assets_only, cx));
                     }
                 })
                 .detach();
@@ -377,7 +583,11 @@ impl Home {
                 });
                 return;
             }
-            Engine(engine) => self.lib.profiles[self.lib.selected].choose_engine(engine),
+            Engine(engine) => {
+                self.lib.profiles[self.lib.selected].choose_engine(engine);
+                self.save_and_invalidate_health(cx);
+                return;
+            }
             RegisterLegacy => {
                 let package = cx.prompt_for_paths(PathPromptOptions {
                     files: true, directories: false, multiple: false,
@@ -443,6 +653,8 @@ impl Home {
                 self.lib.selected = i;
                 self.page = 0;
                 self.message = "Profile selected".into();
+                self.save_and_invalidate_health(cx);
+                return;
             }
             op @ (Backup | Restore(_) | Add(_) | Duplicate) => {
                 self.work(cx, move |lib| match op {
@@ -497,21 +709,30 @@ impl Home {
                 s.lib = lib;
                 s.message = msg;
                 s.busy = false;
-                if std::mem::take(&mut s.play_after_check)
-                    && s.lib.engine(s.lib.profile().light).is_file()
-                {
-                    s.action(CommandUi::Play, cx);
-                }
+                s.play_after_check = false;
+                s.health.bump_revision();
+                s.refresh_health(cx);
                 cx.notify()
             });
         })
         .detach();
     }
-    fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn import(&mut self, paths: Vec<PathBuf>, assets_only: bool, cx: &mut Context<Self>) {
         if self.busy || self.stop.is_some() {
             return;
         }
-        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source_label = paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{} item(s)", paths.len()));
+        self.import_state = import_progress::ImportProgressSnapshot {
+            phase: import_progress::ImportPhase::Discovering,
+            source_label,
+            message: "Inspecting archive structure…".into(),
+            ..Default::default()
+        };
+        let count = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0u64, String::new(), false)));
         let progress = count.clone();
         cx.spawn(async move |this, cx| {
             loop {
@@ -520,9 +741,18 @@ impl Home {
                     .await;
                 if !this
                     .update(cx, |s, cx| {
-                        let n = progress.load(std::sync::atomic::Ordering::Relaxed);
-                        if s.busy && n > 0 {
-                            s.message = format!("Extracting Swordigo · {n} files");
+                        if let Ok(state) = progress.lock() && s.busy && state.0 > 0 {
+                            let (files, bytes, item, validating) = &*state;
+                            s.import_state.phase = if *validating {
+                                import_progress::ImportPhase::Validating
+                            } else {
+                                import_progress::ImportPhase::Extracting
+                            };
+                            s.import_state.files_done = *files;
+                            s.import_state.bytes_done = *bytes;
+                            s.import_state.current_item = item.clone();
+                            s.import_state.message = s.import_state.phase.label().to_owned();
+                            s.message = s.import_state.message.clone();
                             cx.notify();
                         }
                         s.busy
@@ -534,15 +764,410 @@ impl Home {
             }
         })
         .detach();
-        self.work(cx, move |lib| {
-            let mut message = "Import complete";
-            for path in paths {
-                message = lib.import_progress(&path, &|n| {
-                    count.store(n, std::sync::atomic::Ordering::Relaxed)
-                })?;
-            }
-            Ok(message)
+        self.busy = true;
+        self.message = "Working…".into();
+        cx.notify();
+        let mut lib = self.lib.clone();
+        let count_bg = count.clone();
+        cx.spawn(async move |this, cx| {
+            let (lib, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res: std::result::Result<&'static str, String> = (|| {
+                        let mut message = "Import complete";
+                        for path in paths {
+                            let progress=|files, bytes, item:&str, validating| {
+                                    if let Ok(mut snapshot) = count_bg.lock() {
+                                        *snapshot = (files, bytes, item.to_owned(), validating);
+                                    }
+                                };
+                            message = if assets_only {lib.import_assets_detailed(&path,&progress)} else {lib.import_detailed(&path,&progress)}
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok(message)
+                    })();
+                    (lib, res)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.lib = lib;
+                s.busy = false;
+                let (files_done, bytes, _, _) = count.lock().map(|state| state.clone()).unwrap_or_default();
+                s.import_state.bytes_done = bytes;
+                s.import_state.current_item.clear();
+                match result {
+                    Ok(msg) => {
+                        s.message = msg.to_string();
+                        s.import_state.phase = import_progress::ImportPhase::Completed;
+                        s.import_state.files_done = files_done;
+                        s.import_state.message = msg.to_string();
+                        s.import_state.error = None;
+                    }
+                    Err(err) => {
+                        let err_text = err.to_string();
+                        s.message = err_text.clone();
+                        s.import_state.phase = import_progress::ImportPhase::Failed;
+                        s.import_state.files_done = files_done;
+                        s.import_state.message = "Import could not finish.".into();
+                        s.import_state.error = Some(import_progress::ImportErrorInfo {
+                            summary: "Archive import failed".into(),
+                            hint: "Verify the file is a valid Swordigo APK, bundle, ZIP, or stock ARM64 library.".into(),
+                            technical: Some(err_text),
+                        });
+                    }
+                }
+                cx.notify();
+            });
         })
+        .detach();
+    }
+    fn report_for_display(&self, report: &diagnostics::DiagnosticReport) -> diagnostics::DiagnosticReport {
+        if self.recovery.redact_paths {
+            let exe = self.lib.engine(self.lib.profile().light);
+            let roots = [
+                (self.lib.assets.as_path(), "<resources>"),
+                (self.lib.root.as_path(), "<library>"),
+                (exe, "<engine>"),
+            ];
+            let mut output = diagnostics::redact_report_with_roots(report, &roots);
+            output.profile_name = "<profile>".into();
+            output
+        } else {
+            report.clone()
+        }
+    }
+    fn run_verify_assets(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.stop.is_some() {
+            return;
+        }
+        self.busy = true;
+        self.message = "Verifying asset integrity…".into();
+        let lib = self.lib.clone();
+        let checked_path = self.lib.assets.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { lib.verify_assets().map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match res {
+                    Ok(msg) => {
+                        s.verified_assets = Some((checked_path, msg.clone()));
+                        s.message = msg;
+                    }
+                    Err(err) => {
+                        s.verified_assets = None;
+                        s.message = format!("Asset verification failed: {err}");
+                        s.recovery.open(diagnostics::DiagnosticReport {
+                            title: "Asset verification failed".into(),
+                            explanation: "One or more registered Swordigo asset files are missing or corrupted.".into(),
+                            timestamp: format!("{}", crate::library::stamp()),
+                            waygate_version: env!("CARGO_PKG_VERSION").into(),
+                            profile_name: s.lib.profile().title.clone(),
+                            runtime_label: s.lib.profile().engine_profile().label().into(),
+                            checks: vec![diagnostics::DiagnosticCheck {
+                                id: "asset-integrity".into(),
+                                title: "Asset integrity check".into(),
+                                status: diagnostics::CheckStatus::Failed,
+                                summary: err.clone(),
+                                technical_detail: Some(format!("Registered path: {}", s.lib.assets.display())),
+                            }],
+                            actions: vec![
+                                diagnostics::RecoveryActionDescriptor {
+                                    id: "locate_assets".into(),
+                                    label: "Locate resources".into(),
+                                    description: "Select an extracted Swordigo resources folder.".into(),
+                                    primary: true,
+                                    destructive: false,
+                                },
+                                diagnostics::RecoveryActionDescriptor {
+                                    id: "force_reimport".into(),
+                                    label: "Reimport archive".into(),
+                                    description: "Extract assets fresh from an APK or bundle.".into(),
+                                    primary: false,
+                                    destructive: false,
+                                },
+                            ],
+                            technical_log: err,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn run_locate_assets(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select extracted Swordigo resources folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(list))) = paths.await else {
+                return;
+            };
+            let Some(chosen) = list.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.verified_assets = None;
+                s.confirm_remove_stale = false;
+                s.work(cx, move |lib| {
+                    lib.register_assets(&chosen)?;
+                    Ok("Assets registered. Run Verify assets to check integrity.")
+                });
+            });
+        })
+        .detach();
+    }
+    fn handle_recovery_event(&mut self, event: recovery::RecoveryUiEvent, cx: &mut Context<Self>) {
+        use recovery::RecoveryUiEvent::*;
+        match event {
+            Close => self.recovery.close(),
+            ToggleDetails => {
+                self.recovery.details_expanded = !self.recovery.details_expanded;
+            }
+            ToggleRedaction => {
+                self.recovery.redact_paths = !self.recovery.redact_paths;
+                self.recovery.unredacted_confirmed = false;
+            }
+            CopyReport => {
+                if !self.recovery.redact_paths && !self.recovery.unredacted_confirmed {
+                    self.recovery.unredacted_confirmed = true;
+                    self.recovery.status_note = Some(
+                        "Click Copy report again to confirm copying unredacted paths.".into(),
+                    );
+                } else if let Some(report) = &self.recovery.report {
+                    let displayed = self.report_for_display(report);
+                    let text = diagnostics::format_report_plain(&displayed, false);
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.recovery.unredacted_confirmed = false;
+                    self.recovery.status_note = Some(if self.recovery.redact_paths {
+                        "Redacted diagnostic report copied to clipboard.".into()
+                    } else {
+                        "Unredacted diagnostic report copied to clipboard.".into()
+                    });
+                }
+            }
+            ExportPlain | ExportJson => {
+                let is_json = matches!(event, ExportJson);
+                if !self.recovery.redact_paths && !self.recovery.unredacted_confirmed {
+                    self.recovery.unredacted_confirmed = true;
+                    self.recovery.status_note = Some(
+                        "Click Export again to confirm saving unredacted paths.".into(),
+                    );
+                } else if let Some(report) = self.recovery.report.as_ref().map(|r| self.report_for_display(r)) {
+                    self.recovery.unredacted_confirmed = false;
+                    let suggested = if is_json {
+                        "waygate-diagnostics.json"
+                    } else {
+                        "waygate-diagnostics.txt"
+                    };
+                    let dir = self.lib.dir();
+                    let path_future = cx.prompt_for_new_path(&dir, Some(suggested));
+                    cx.spawn(async move |this, cx| {
+                        let Ok(Ok(Some(dest))) = path_future.await else {
+                            return;
+                        };
+                        let res = diagnostics::export_report_to_file(&dest, &report, is_json, false);
+                        let _ = this.update(cx, |s, cx| {
+                            s.recovery.status_note = Some(match res {
+                                Ok(()) => format!(
+                                    "Exported diagnostic report to {}",
+                                    dest.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                                Err(err) => format!("Export failed: {err}"),
+                            });
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            InvokeAction(action_id) => {
+                match action_id.as_str() {
+                    "open_engine_settings" | "renderer_settings" | "open_asset_settings" => {
+                        self.recovery.close();
+                        self.page = 6;
+                        self.engine_tab = action_id != "open_asset_settings";
+                    }
+                    "verify_engine" => {
+                        self.recovery.close();
+                        self.action(CommandUi::VerifyEngine, cx);
+                    }
+                    "verify_assets" => {
+                        self.recovery.close();
+                        self.run_verify_assets(cx);
+                    }
+                    "locate_assets" => {
+                        self.recovery.close();
+                        self.run_locate_assets(cx);
+                    }
+                    "force_reimport" => {
+                        self.recovery.close();
+                        self.action(CommandUi::PickReplacement, cx);
+                    }
+                    "repair_engine" => {
+                        if self.lib.runtimes.external {
+                            self.recovery.status_note = Some(
+                                "External engines are not repaired by Waygate. Open Engine settings to verify or change it.".into(),
+                            );
+                        } else {
+                            self.recovery.close();
+                            self.verified_engine = None;
+                            self.work(cx, |lib| lib.reinstall_engine());
+                        }
+                    }
+                    _ => self.recovery.status_note = Some("Unknown recovery action".into()),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Save in-app library mutations FIRST so `saved_registration` matches disk before
+    /// invalidating caches, bumping `health.revision`, and refreshing from the post-save snapshot.
+    fn save_and_invalidate_health(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.lib.save() {
+            self.message = e.to_string();
+        }
+        self.verified_engine = None;
+        self.engine_version = None;
+        self.confirm_remove_stale = false;
+        self.health.bump_revision();
+        self.refresh_health(cx);
+    }
+    fn refresh_health(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.stop.is_some() {
+            return;
+        }
+        let Some(req_rev) = self.health.try_begin() else {
+            return;
+        };
+        let selected = self.lib.selected;
+        let lib = self.lib.clone();
+        cx.spawn(async move |this, cx| {
+            let health = cx
+                .background_executor()
+                .spawn(async move { lib.installation_health() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let (_accepted, run_queued) =
+                    s.health.finish(selected, req_rev, s.lib.selected, health);
+                if run_queued && !s.busy && s.stop.is_none() {
+                    s.refresh_health(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn reload_library(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.stop.is_some() {
+            return;
+        }
+        self.busy = true;
+        self.message = "Reloading library metadata…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { Library::open().map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match res {
+                    Ok(fresh) => {
+                        s.lib = fresh;
+                        s.verified_assets = None;
+                        s.verified_engine = None;
+                        s.engine_version = None;
+                        s.confirm_remove_stale = false;
+                        s.health.bump_revision();
+                        s.message = "Library metadata reloaded".into();
+                        s.refresh_health(cx);
+                    }
+                    Err(err) => {
+                        s.message = format!("Could not reload library: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn open_installation_folder(
+        &mut self,
+        kind: crate::installation_health::FolderKind,
+        cx: &mut Context<Self>,
+    ) {
+        let configured = self.lib.installation_folder(kind);
+        let selected = self.lib.selected;
+        let req_rev = self.health.revision;
+        cx.spawn(async move |this, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    if configured.is_dir() {
+                        (configured, None, true)
+                    } else if let Some(parent) = health_panel::nearest_existing_parent(&configured) {
+                        (
+                            configured,
+                            Some((
+                                parent,
+                                "Configured folder missing; opened nearest parent (registration preserved).",
+                            )),
+                            false,
+                        )
+                    } else {
+                        (configured, None, false)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.lib.selected != selected || s.health.revision != req_rev {
+                    return;
+                }
+                let (orig, fallback, exists) = resolved;
+                if let Some((parent, note)) = fallback {
+                    s.message = note.into();
+                    cx.reveal_path(&parent);
+                } else if exists {
+                    cx.reveal_path(&orig);
+                } else if orig.as_os_str().is_empty() {
+                    s.message = "Folder is not configured.".into();
+                } else {
+                    s.message = format!("Folder not found: {}", orig.display());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn start_health_monitor(&mut self, cx: &mut Context<Self>) {
+        self.refresh_health(cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let keep_going = this
+                    .update(cx, |s, cx| {
+                        if !s.busy && s.stop.is_none() && !s.health.in_flight {
+                            s.refresh_health(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     fn read_log(&mut self) {
         use std::io::{Read, Seek, SeekFrom};
@@ -576,7 +1201,30 @@ impl Home {
                                     }
                                     s.native_warning = None;
                                     s.elapsed = None;
-                                    s.message = message;
+                                    s.graphics_report = graphics_compat::last_session(&s.lib.dir().join("engine.log"));
+                                    s.message = match message {
+                                        Ok(status) => status,
+                                        Err(error) if s.lib.profile().engine_profile() == EngineProfile::Legacy => error,
+                                        Err(error) => {
+                                            let lib = s.lib.clone();
+                                            let selected = s.lib.selected;
+                                            let req_rev = s.health.revision;
+                                            cx.spawn(async move |this, cx| {
+                                                let report = cx
+                                                    .background_executor()
+                                                    .spawn(async move { crate::startup::recovery(&lib, error) })
+                                                    .await;
+                                                let _ = this.update(cx, |s, cx| {
+                                                    if s.lib.selected == selected && s.health.revision == req_rev {
+                                                        s.recovery.open(report);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .detach();
+                                            "ReCaver session failed".into()
+                                        }
+                                    };
                                 }
                                 UiSessionEvent::Status(LaunchStatus::NativeWarning(warning)) => {
                                     s.message = "Waiting for native compatibility decision".into();
@@ -1032,10 +1680,19 @@ impl Render for Home {
             .enumerate()
             .filter(|(i, _)| !p.disabled.contains(i))
             .count();
-        let resources = !l.assets.as_os_str().is_empty() && l.assets.join("menu.scene").is_file();
+        let health_snap = self.health.current_for(l.selected);
+        let resources = health_snap.is_some_and(|h| {
+            h.startup_scene.state == crate::installation_health::HealthState::Present
+        });
         let choice = p.engine_profile();
         let swordfare = !choice.uses_recaver_settings();
-        let engine = l.engine(p.light).is_file();
+        let engine = health_snap.is_some_and(|h| {
+            matches!(
+                h.engine.state,
+                crate::installation_health::HealthState::Present
+                    | crate::installation_health::HealthState::Unverified
+            )
+        });
         let runtime = choice.label();
         let settings = l.engine_settings();
         let renderer = settings.renderer(p.light);
@@ -1261,6 +1918,92 @@ impl Render for Home {
                     )
                     .child(self.engine_choices(choice, cx)),
                 );
+                let active_path = l.engine(p.light);
+                let active_reg = l
+                    .runtimes
+                    .registered
+                    .iter()
+                    .find(|e| e.path == active_path);
+                let engine_is_verified = self.verified_engine.as_deref() == Some(active_path);
+                let active_version = self
+                    .engine_version
+                    .as_ref()
+                    .filter(|(p, _)| p.as_path() == active_path)
+                    .and_then(|(_, v)| v.clone());
+                let health_info = engine_panel::inspect_engine_from_health(
+                    runtime,
+                    active_path,
+                    !l.runtimes.external,
+                    active_version,
+                    active_reg.map(|e| e.sha256.as_str()),
+                    active_reg
+                        .map(|e| e.platform.as_str())
+                        .unwrap_or(env!("WAYGATE_TARGET")),
+                    engine_is_verified,
+                    health_snap.map(|h| h.engine.state),
+                );
+                let health_entity = cx.entity().clone();
+                let health_idle = !self.busy && self.stop.is_none();
+                let health_managed = !l.runtimes.external;
+                let health_in_flight = self.health.in_flight;
+                page = page.child(health_panel::render_installation_health(
+                    self.health.current_for(l.selected),
+                    health_idle,
+                    health_managed,
+                    health_in_flight,
+                    move |action, _, cx| {
+                        let _ = health_entity.update(cx, |s, cx| {
+                            use health_panel::HealthPanelAction::*;
+                            match action {
+                                Refresh => s.refresh_health(cx),
+                                ReloadLibrary => s.reload_library(cx),
+                                VerifyAssets => s.run_verify_assets(cx),
+                                VerifyEngine => s.action(CommandUi::VerifyEngine, cx),
+                                LocateAssets => s.run_locate_assets(cx),
+                                RepairEngine => {
+                                    if !s.lib.runtimes.external {
+                                        s.verified_engine = None;
+                                        s.engine_version = None;
+                                        s.work(cx, |lib| lib.reinstall_engine());
+                                    }
+                                }
+                                ReimportAssets => s.action(CommandUi::Pick(false), cx),
+                                OpenFolder(kind) => s.open_installation_folder(kind, cx),
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
+                let handle_entity = cx.entity().clone();
+                let managed_mode = !l.runtimes.external;
+                let engine_actions_idle = !self.busy && self.stop.is_none();
+                page = page.child(engine_panel::render_engine_health_card(
+                    &health_info,
+                    engine_actions_idle && engine,
+                    engine_actions_idle && managed_mode,
+                    move |action, _, cx| {
+                        let _ = handle_entity.update(cx, |s, cx| {
+                            if s.busy || s.stop.is_some() {
+                                return;
+                            }
+                            match action {
+                                engine_panel::EnginePanelAction::OpenDirectory(_) => {
+                                    s.open_installation_folder(
+                                        crate::installation_health::FolderKind::Engine,
+                                        cx,
+                                    );
+                                }
+                                engine_panel::EnginePanelAction::VerifyInstallation => {
+                                    s.action(CommandUi::VerifyEngine, cx);
+                                }
+                                engine_panel::EnginePanelAction::RepairOrReinstall => {
+                                    s.work(cx, |lib| lib.reinstall_engine());
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
                 page = page.child(
                     row("Engine management", l.engine(p.light).display().to_string())
                         .child(self.button("Managed", External(false), !l.runtimes.external, cx))
@@ -1365,6 +2108,13 @@ impl Render for Home {
                             cx,
                         )),
                     );
+                }
+                if let Some(report) = &self.graphics_report {
+                    page = page.child(graphics_compat::render_graphics_compat(report, renderer));
+                } else {
+                    page = page.child(caption(
+                        "Launch a game to record first-frame and graphics information. Untested renderers remain available for manual selection.",
+                    ));
                 }
                 page = page.child(
                     row("Window mode", "How the game window opens on desktop.").children(
@@ -1599,6 +2349,81 @@ impl Render for Home {
                             cx,
                         )),
                     );
+                let verified_detail = self
+                    .verified_assets
+                    .as_ref()
+                    .filter(|(p, _)| *p == l.assets)
+                    .map(|(_, msg)| msg.as_str());
+                let asset_rows = asset_manager::describe_assets_from_health(
+                    &l.assets,
+                    health_snap,
+                    verified_detail,
+                );
+                let asset_idle = !self.busy && self.stop.is_none();
+                let asset_missing = health_snap.is_some_and(|h| {
+                    h.assets.state == crate::installation_health::HealthState::Missing
+                });
+                let asset_caps = asset_manager::AssetBackendCapabilities {
+                    can_verify: asset_idle && !l.assets.as_os_str().is_empty(),
+                    can_repair_registration: asset_idle,
+                    can_force_reimport: asset_idle,
+                    can_reregister_extracted: asset_idle,
+                    can_locate_manually: asset_idle,
+                    can_remove_stale: asset_idle && !l.assets.as_os_str().is_empty() && asset_missing,
+                    can_replace_existing: asset_idle,
+                };
+                let asset_entity = cx.entity().clone();
+                let confirm_rm = self.confirm_remove_stale;
+                page = page.child(asset_manager::render_asset_manager(
+                    &asset_rows,
+                    asset_caps,
+                    confirm_rm,
+                    move |action, _, cx| {
+                        let _ = asset_entity.update(cx, |s, cx| {
+                            if s.busy || s.stop.is_some() {
+                                return;
+                            }
+                            match action {
+                                asset_manager::AssetAction::OpenDirectory(_) => {
+                                    s.open_installation_folder(
+                                        crate::installation_health::FolderKind::Assets,
+                                        cx,
+                                    );
+                                }
+                                asset_manager::AssetAction::VerifyAssets => {
+                                    s.confirm_remove_stale = false;
+                                    s.run_verify_assets(cx);
+                                }
+                                asset_manager::AssetAction::RepairRegistration
+                                | asset_manager::AssetAction::ReRegisterExtracted
+                                | asset_manager::AssetAction::LocateManually => {
+                                    s.confirm_remove_stale = false;
+                                    s.run_locate_assets(cx);
+                                }
+                                asset_manager::AssetAction::RemoveStale(_) => {
+                                    if !s.confirm_remove_stale {
+                                        s.confirm_remove_stale = true;
+                                        s.message = "Click 'Confirm forget' to remove the missing asset registration (no files are deleted).".into();
+                                    } else {
+                                        s.confirm_remove_stale = false;
+                                        s.verified_assets = None;
+                                        s.work(cx, |lib| {
+                                            lib.remove_stale_assets()?;
+                                            Ok("Stale asset registration removed")
+                                        });
+                                    }
+                                }
+                                asset_manager::AssetAction::ForceReimport
+                                | asset_manager::AssetAction::ReplaceExisting => {
+                                    s.confirm_remove_stale = false;
+                                    s.verified_assets = None;
+                                    s.action(CommandUi::PickReplacement, cx);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
             }
             1 => {
                 page = page.child(caption("ACTIVE PROFILE").mt_3());
@@ -1880,6 +2705,7 @@ impl Render for Home {
                             "Session log",
                             l.dir().join("engine.log").display().to_string(),
                         )
+                        .child(self.button("Copy redacted", CopyLog, false, cx))
                         .child(self.button("Refresh", Page(3), false, cx)),
                     )
                     .child(
@@ -2112,6 +2938,12 @@ impl Render for Home {
             .id("home")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                if s.recovery.is_open() {
+                    if e.keystroke.key == "escape" {
+                        s.handle_recovery_event(recovery::RecoveryUiEvent::Close, cx);
+                    }
+                    return;
+                }
                 if s.delete_profile.is_some() {
                     if e.keystroke.key == "escape" {
                         s.action(CommandUi::DeleteProfileDecision(false), cx);
@@ -2155,7 +2987,7 @@ impl Render for Home {
             .child(self.scene.clone())
             .on_drop(
                 cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    if s.delete_profile.is_none() && !s.legacy_warning && s.native_warning.is_none() { s.import(paths.paths().to_vec(), cx); }
+                    if s.delete_profile.is_none() && !s.legacy_warning && s.native_warning.is_none() { s.import(paths.paths().to_vec(), false, cx); }
                 }),
             )
             .child(
@@ -2181,6 +3013,25 @@ impl Render for Home {
                                     .flex_col()
                                     .gap(px(8.))
                                     .child(header)
+                                    .when(self.import_state.is_visible(), |d| {
+                                        let dismiss_entity = cx.entity().clone();
+                                        let toggle_entity = cx.entity().clone();
+                                        d.child(import_progress::render_import_progress(
+                                            &self.import_state,
+                                            move |_, cx| {
+                                                let _ = dismiss_entity.update(cx, |s, cx| {
+                                                    s.import_state = import_progress::ImportProgressSnapshot::default();
+                                                    cx.notify();
+                                                });
+                                            },
+                                            move |_, cx| {
+                                                let _ = toggle_entity.update(cx, |s, cx| {
+                                                    s.import_state.show_error_detail = !s.import_state.show_error_detail;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ))
+                                    })
                                     .when(self.page == 0, |d| d.child(hero))
                                     .child(panel)
                                     .child(footer),
@@ -2218,6 +3069,16 @@ impl Render for Home {
             })
             .when_some(self.native_warning.as_ref(), |root, warning| {
                 root.child(self.native_warning_overlay(warning, cx))
+            })
+            .when_some(self.recovery.report.as_ref(), |root, report| {
+                let entity = cx.entity().clone();
+                root.child(recovery::render_recovery_overlay(
+                    &self.recovery,
+                    &self.report_for_display(report),
+                    move |event, _, cx| {
+                        let _ = entity.update(cx, |s, cx| s.handle_recovery_event(event, cx));
+                    },
+                ))
             })
     }
 }
@@ -2280,7 +3141,7 @@ pub fn run(lib: Library) {
                         })
                         .detach();
                         let (sender, events) = channel();
-                        Home {
+                        let mut home = Home {
                             detail: None,
                             query: String::new(),
                             focus: cx.focus_handle(),
@@ -2311,7 +3172,18 @@ pub fn run(lib: Library) {
                             busy: false,
                             checked: [false; 2],
                             play_after_check: false,
-                        }
+                            recovery: recovery::RecoveryUiState::default(),
+                            import_state: import_progress::ImportProgressSnapshot::default(),
+                            graphics_report: None,
+                            verified_assets: None,
+                            verified_engine: None,
+                            engine_version: None,
+                            engine_version_loading: None,
+                            confirm_remove_stale: false,
+                            health: health_panel::HealthMonitorState::default(),
+                        };
+                        home.start_health_monitor(cx);
+                        home
                     })
                 },
             ) {

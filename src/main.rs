@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Quantum Creeper / Aevora Labs
 // SPDX-License-Identifier: GPL-3.0-only
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod archive_helpers;
+mod session_pipe;
+mod zip_guard;
+mod startup;
+mod installation_health;
 mod assets;
 mod desktop;
 mod engine_settings;
@@ -15,6 +22,21 @@ mod ui;
 mod update;
 use library::*;
 fn main() -> Result<()> {
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        use std::io::Write;
+        if let Some(dirs) = directories::ProjectDirs::from("org", "Aevora", "CaverWaygate") {
+            let root = dirs.data_local_dir();
+            let _ = std::fs::create_dir_all(root);
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(root.join("startup.log")) {
+                let _ = writeln!(log, "{} {error}", stamp());
+            }
+        }
+    }
+    result
+}
+fn run() -> Result<()> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--version-json")
@@ -95,9 +117,17 @@ fn main() -> Result<()> {
             if args.next().is_some() { return Err("Expected: archive-profile INDEX (zero-based)".into()); }
             println!("{}", lib.archive_profile(index)?.display());
         }
+        Some("installation-health") => println!("{}", serde_json::to_string(&lib.installation_health())?),
+        Some("verify-engine") => {
+            let (light, _, _, version) = lib.verified_engine_capabilities(lib.profile().light)?;
+            println!("{}", serde_json::json!({"light":light,"version":version}));
+        }
+        Some("verify-assets") => println!("{}", lib.verify_assets()?),
+        Some("register-assets") => lib.register_assets(std::path::Path::new(&args.next().ok_or("Expected resources directory")?))?,
+        Some("remove-stale-assets") => lib.remove_stale_assets()?,
         Some("import") => {
             for p in args {
-                lib.import(std::path::Path::new(&p))?;
+                println!("{}", lib.import_progress(std::path::Path::new(&p), &|_| {})?);
             }
         }
         Some("smoke") => {

@@ -9,7 +9,6 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -199,7 +198,7 @@ fn extract(dir: &Path, c: &Catalog) -> Result<String> {
             return Err("Incorrect engine edition".into());
         }
     } else {
-        let output = Command::new(&path).arg("--version-json").output()?;
+        let output = crate::library::engine_command(&path).arg("--version-json").output()?;
         let v: serde_json::Value = serde_json::from_slice(&output.stdout)?;
         if !output.status.success()
             || v["product"] != "waygate"
@@ -243,6 +242,7 @@ fn accept(dir: &Path, c: &Catalog) -> Result<()> {
 impl Library {
     pub fn manage_local(&mut self, path: &Path) -> Result<&'static str> {
         let source = path.canonicalize()?;
+        let expected = crate::engines::identity(&source)?;
         let (light, _) = crate::engines::probe(&source)?;
         let dir = self.root.join("engines");
         fs::create_dir_all(&dir)?;
@@ -258,7 +258,8 @@ impl Library {
                 stage.0.join("SDL3.dll"),
             )?;
         }
-        if crate::engines::probe(&stage.0.join(&name))?.0 != light {
+        if crate::engines::identity(&stage.0.join(&name))? != expected
+            || crate::engines::probe(&stage.0.join(&name))?.0 != light {
             return Err("Engine edition changed during installation".into());
         }
         let installed = dir.join(format!("{edition}-{}", stamp()));
@@ -266,11 +267,20 @@ impl Library {
         let mut updated = self.clone();
         updated.runtimes.external = false;
         updated.profiles[updated.selected].light = light;
-        updated.activate_engine(light as usize, installed.join(name))?;
+        if let Err(e) = updated.activate_engine(light as usize, installed.join(name)) {
+            let _ = fs::remove_dir_all(&installed);
+            return Err(e);
+        }
         *self = updated;
         Ok("Installed a managed copy")
     }
     pub fn update(&mut self, launcher: bool, progress: &dyn Fn(u64, u64)) -> Result<&'static str> {
+        self.update_checked(launcher, false, progress)
+    }
+    pub fn reinstall_engine(&mut self) -> Result<&'static str> {
+        self.update_checked(false, true, &|_, _| {})
+    }
+    fn update_checked(&mut self, launcher: bool, force: bool, progress: &dyn Fn(u64, u64)) -> Result<&'static str> {
         if !launcher && self.runtimes.external {
             return Err("External engines are updated by their owner".into());
         }
@@ -316,12 +326,15 @@ impl Library {
         if launcher && c.build <= env!("WAYGATE_BUILD").parse::<u64>()? {
             return Ok("Waygate is current");
         }
-        if !launcher
+        if !launcher && !force
+            && !self.runtimes.external
             && self.runtimes.managed[i].is_file()
             && self.runtimes.managed[i]
                 .parent()
                 .and_then(Path::file_name)
                 .is_some_and(|s| s.to_string_lossy().starts_with(&c.sha256))
+            && (!cfg!(windows) || self.runtimes.managed[i].with_file_name("SDL3.dll").is_file())
+            && self.verified_engine_capabilities(i == 1).is_ok()
         {
             return Ok("Engine is current");
         }
@@ -349,18 +362,25 @@ impl Library {
             if current.file_name() != exe.file_name() {
                 return Err("Self-update requires the standard Waygate filename".into());
             }
-            Command::new(&exe)
+            crate::library::engine_command(&exe)
                 .arg("--replace-waygate")
                 .arg(current)
                 .spawn()?;
             return Ok("Update ready · close Waygate within two minutes to finish");
         }
-        self.activate_engine(i, exe)
+        if let Err(e) = self.activate_engine(i, exe) {
+            let _ = fs::remove_dir_all(&target);
+            return Err(e);
+        }
+        Ok("Managed engine installed")
     }
     fn activate_engine(&mut self, i: usize, exe: PathBuf) -> Result<&'static str> {
+        let identity = crate::engines::identity(&exe)?;
         let old = std::mem::replace(&mut self.runtimes.managed[i], exe);
+        let old_identity = self.runtimes.managed_identity[i].replace(identity);
         if let Err(e) = self.save() {
             self.runtimes.managed[i] = old;
+            self.runtimes.managed_identity[i] = old_identity;
             return Err(e);
         }
         Ok("Managed engine installed")
@@ -418,7 +438,7 @@ fn install_launcher(source: &Path, dest: &Path, lock: File) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    if !Command::new(dest)
+    if !crate::library::engine_command(dest)
         .arg("--version-json")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -427,7 +447,7 @@ fn install_launcher(source: &Path, dest: &Path, lock: File) -> Result<()> {
         return Err("Launcher restored after failed startup check".into());
     }
     drop(lock);
-    if let Err(e) = Command::new(dest).spawn() {
+    if let Err(e) = crate::library::engine_command(dest).spawn() {
         fs::rename(backup, dest)?;
         return Err(e.into());
     }
@@ -548,7 +568,7 @@ echo '{"variant":"nightly","explicitMods":true,"rcsp":1}'
         let payload = dir.0.join("payload");
         fs::write(&payload, serde_json::to_vec(&fixture())?)?;
         assert!(
-            Command::new("openssl")
+            std::process::Command::new("openssl")
                 .args(["genrsa", "-out"])
                 .arg(&key)
                 .arg("2048")
@@ -556,13 +576,13 @@ echo '{"variant":"nightly","explicitMods":true,"rcsp":1}'
                 .status
                 .success()
         );
-        let public = Command::new("openssl")
+        let public = std::process::Command::new("openssl")
             .args(["rsa", "-in"])
             .arg(&key)
             .args(["-RSAPublicKey_out", "-outform", "DER"])
             .output()?
             .stdout;
-        let sig = Command::new("openssl")
+        let sig = std::process::Command::new("openssl")
             .args(["dgst", "-sha256", "-sign"])
             .arg(&key)
             .arg(&payload)

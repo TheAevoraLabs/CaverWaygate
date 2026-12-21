@@ -5,7 +5,7 @@ use crate::engine_settings::{self, Change, LaunchOptions, NativeSettings, Render
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -149,6 +149,8 @@ impl Profile {
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Library {
+    #[serde(skip)]
+    pub(crate) saved_registration: Option<Vec<u8>>,
     pub profiles: Vec<Profile>,
     pub selected: usize,
     pub assets: PathBuf,
@@ -413,7 +415,7 @@ fn resources(p: &Path) -> Option<PathBuf> {
         })
 }
 fn unpack(file: &Path, dst: &Path) -> Result<()> {
-    let mut archive = zip::ZipArchive::new(fs::File::open(file)?)?;
+    let mut archive = crate::zip_guard::open(fs::File::open(file)?,50000)?;
     let mut remaining = 4u64 << 30;
     if archive.len() > 100000 {
         return Err("Too many files".into());
@@ -432,7 +434,10 @@ fn unpack(file: &Path, dst: &Path) -> Result<()> {
         let path = dst.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         let mut f = fs::File::create_new(path)?;
-        let n = io::copy(&mut entry.take(remaining + 1), &mut f)?;
+        let expected=entry.size();
+        if expected>remaining {return Err("Archive exceeds 4 GiB".into())}
+        let n = io::copy(&mut entry.take(expected + 1), &mut f)?;
+        if n!=expected {return Err("Inconsistent ZIP entry length".into())}
         remaining = remaining.checked_sub(n).ok_or("Archive exceeds 4 GiB")?;
     }
     Ok(())
@@ -450,15 +455,28 @@ pub(crate) fn engine_command(exe: &Path) -> Command {
     Command::new(exe)
 }
 
+fn read_registration(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl Library {
+    pub(crate) fn registration_current(&self) -> Result<bool> {
+        Ok(read_registration(&self.root.join("library.json"))? == self.saved_registration)
+    }
+
     pub fn open() -> Result<Self> {
         let dirs = directories::ProjectDirs::from("org", "Aevora", "CaverWaygate")
             .ok_or("No home directory")?;
         let root = dirs.data_local_dir().to_owned();
         fs::create_dir_all(&root)?;
         let file = root.join("library.json");
-        let mut lib: Self = if file.exists() {
-            let data: serde_json::Value = serde_json::from_slice(&fs::read(file)?)?;
+        let registration = read_registration(&file)?;
+        let mut lib: Self = if let Some(bytes) = &registration {
+            let data: serde_json::Value = serde_json::from_slice(bytes)?;
             let legacy = data.get("runtimes").is_none();
             let mut saved: Self = serde_json::from_value(data)?;
             if legacy && saved.engines.iter().any(|e| !e.as_os_str().is_empty()) {
@@ -475,6 +493,7 @@ impl Library {
             }
         };
         lib.root = root;
+        lib.saved_registration = registration;
         if lib.selected >= lib.profiles.len() {
             return Err("Invalid profile index".into());
         }
@@ -490,21 +509,14 @@ impl Library {
             roots.insert(0, dir.into())
         }
         for dir in roots {
-            for (i, n) in ["nightly", "light"].iter().enumerate() {
-                let exe = dir.join(format!("ReCaver-{n}{}", env::consts::EXE_SUFFIX));
-                if !lib.engines[i].is_file() && exe.is_file() {
-                    lib.engines[i] = exe.canonicalize()?;
-                }
-            }
             if lib.assets.as_os_str().is_empty() {
                 if let Some(a) = resources(&dir) {
                     lib.assets = a.canonicalize()?
                 }
             }
         }
-        if crate::assets::validate(&lib.assets).is_err() {
-            lib.assets.clear();
-        }
+        lib.initialize_installation_folders()?;
+        // Preserve missing registrations for explicit recovery and diagnosis.
         // Earlier builds kept an archive. Migrate it opportunistically
         // during library setup, never pass it to a Legacy game session.
         if lib.legacy_engine().is_none()
@@ -572,19 +584,88 @@ impl Library {
         }
         Ok(())
     }
-    pub fn save(&self) -> Result<()> {
+    fn library_lock(&self) -> Result<fs::File> {
+        let lock = fs::File::options().create(true).truncate(false).write(true)
+            .open(self.root.join("library.lock"))?;
+        for _ in 0..100 {
+            match lock.try_lock() {
+                Ok(())=>return Ok(lock),
+                Err(fs::TryLockError::WouldBlock)=>std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(fs::TryLockError::Error(e))=>return Err(e.into()),
+            }
+        }
+        lock.try_lock().map_err(|_| "Another Waygate operation is saving. Retry in a moment.")?;
+        Ok(lock)
+    }
+
+    pub(crate) fn activate_assets(&mut self, path: PathBuf) -> Result<()> {
+        let _lock = self.library_lock()?;
+        let mut next = self.clone();
+        let current = read_registration(&self.root.join("library.json"))?;
+        if current != self.saved_registration {
+            // Rebase only this single field. In particular, do not undo an
+            // engine registration completed during a long extraction.
+            let bytes = current.as_deref().ok_or("Library was removed during import")?;
+            let mut latest: Self = serde_json::from_slice(bytes)?;
+            let previous: PathBuf = match &self.saved_registration {
+                Some(old) => serde_json::from_slice::<Self>(old)?.assets,
+                None => PathBuf::new(),
+            };
+            if latest.assets != previous || latest.selected >= latest.profiles.len() {
+                return Err("Active assets or profiles changed during import. Reopen Waygate and retry.".into());
+            }
+            latest.root = self.root.clone();
+            latest.catalog = self.catalog.clone();
+            latest.feed_status = self.feed_status.clone();
+            next = latest;
+        }
+        next.assets = path;
+        next.write_locked()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        let _lock = self.library_lock()?;
+        let current = read_registration(&self.root.join("library.json"))?;
+        if current != self.saved_registration {
+            let conflict="Library changed in another session. Reopen Waygate before saving.";
+            let mut latest:Self=serde_json::from_slice(current.as_deref().ok_or(conflict)?)?;
+            let previous:Self=serde_json::from_slice(self.saved_registration.as_deref().ok_or(conflict)?)?;
+            // Only a concurrent change of the independent assets field may be
+            // rebased. Profile selection and runtime lists must stay coherent.
+            let selected=std::mem::replace(&mut latest.assets,previous.assets.clone());
+            if self.assets!=previous.assets || serde_json::to_value(&latest)?!=serde_json::to_value(&previous)? {return Err(conflict.into())}
+            let mut next=self.clone();
+            next.assets=selected;
+            next.write_locked()?;
+            *self=next;
+            return Ok(());
+        }
+        self.write_locked()
+    }
+
+    fn write_locked(&mut self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
         let tmp = self.root.join(format!("library-{}.tmp", stamp()));
         let mut output = fs::File::create_new(&tmp)?;
-        output.write_all(&serde_json::to_vec_pretty(self)?)?;
-        output.sync_all()?;
-        drop(output);
-        fs::rename(tmp, self.root.join("library.json"))?;
+        let result = (|| -> io::Result<()> {
+            output.write_all(&bytes)?;
+            output.sync_all()?;
+            drop(output);
+            fs::rename(&tmp, self.root.join("library.json"))
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(tmp);
+            return Err(error.into());
+        }
+        self.saved_registration = Some(bytes);
         Ok(())
     }
     fn profile_slot(&self, index: usize) -> usize {
         self.profiles[index].storage_slot.unwrap_or(index)
     }
-    fn profile_dir(&self, index: usize) -> PathBuf {
+    pub(crate) fn profile_dir(&self, index: usize) -> PathBuf {
         self.root.join(format!("profile-{}", self.profile_slot(index)))
     }
     pub fn dir(&self) -> PathBuf {
@@ -824,6 +905,14 @@ impl Library {
             // contrast, startup auto-discovery requires a recognizable layout.
             let selected = resources(&p).unwrap_or(p);
             crate::assets::validate(&selected)?;
+            if crate::assets::startup(&selected).is_err() {
+                let partial = fs::read_dir(&selected)?.flatten().any(|entry| {
+                    entry.path().extension().is_some_and(|ext| ext == "scl") && entry.path().is_file()
+                });
+                if !partial || crate::assets::startup(&self.assets).is_ok() {
+                    return Err("No readable startup scene. Existing assets unchanged.".into());
+                }
+            }
             let old = self.assets.clone();
             self.assets = selected;
             if let Some(stage) = extracted.take() {
@@ -979,6 +1068,9 @@ impl Library {
         let profile = self.profile();
         let d = self.dir();
         let choice = profile.engine_profile();
+        if !self.registration_current()? {
+            return Err("Library changed in another session. Refresh Waygate before launching.".into());
+        }
         if choice == EngineProfile::Legacy {
             if !crate::swordfare::available() {
                 return Err(crate::swordfare::unavailable_message().into());
@@ -989,6 +1081,7 @@ impl Library {
             if !smoke && !matches!(consent, Some(SessionCommand::LegacySaveRiskAccepted)) {
                 return Err("Acknowledge the Legacy save warning and mod notice before launching".into());
             }
+            crate::assets::startup(&self.assets)?;
             let mods = if !smoke || matches!(consent, Some(SessionCommand::LegacySmokeTrustInstalledMods)) {
                 legacy_instance_mods(profile, &d)?
             } else {
@@ -1026,14 +1119,12 @@ impl Library {
         if !exe.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());
         }
-        let (actual_light, native_preflight) = crate::engines::probe(exe)?;
-        if actual_light != light {
-            return Err("Wrong engine edition for this profile".into());
-        }
         if self.assets.as_os_str().is_empty() {
             return Err("Import game assets first".into());
         }
         let assets = &self.assets;
+        crate::assets::startup(assets)?;
+        let (_, native_preflight, structured, _) = self.verified_engine_capabilities(light)?;
         let mut cmd = engine_command(exe);
         for (flag, dir) in [
             ("--data-dir", "data"),
@@ -1072,39 +1163,24 @@ impl Library {
         if smoke {
             cmd.args(["--window", "480x320", "--frames", "600"]);
         }
-        let mut log = fs::File::create(d.join("engine.log"))?;
+        let launch_id = format!("{}-{}", std::process::id(), stamp());
+        cmd.env("WAYGATE_LAUNCH_ID", &launch_id);
+        let log_path = d.join("engine.log");
+        let mut log = fs::File::create(log_path)?;
+        writeln!(log, "Launch {launch_id} executable={} cwd={} renderer={} assets={}",
+                 exe.display(), d.display(), renderer.token(), assets.display())?;
+        let mut startup_log = log.try_clone()?;
+        let mut startup = crate::startup::Startup::default();
         let mut game = cmd
             .stderr(Stdio::piped())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let mut input = game.stdin.take().unwrap();
-        let stdout = game.stdout.take().unwrap();
-        let stderr = game.stderr.take().unwrap();
-        let (events, rx) = std::sync::mpsc::channel();
-        let (render_events, renders) = std::sync::mpsc::channel();
-        let diagnostics = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut line = Vec::new();
-            while let Ok(n) = reader.read_until(b'\n', &mut line) {
-                if n == 0 {
-                    break;
-                }
-                let _ = log.write_all(&line);
-                let text = String::from_utf8_lossy(&line);
-                if let Some(signal) = backend_line(&text) {
-                    let _ = render_events.send(signal);
-                }
-                line.clear();
-            }
-        });
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(|x| x.ok()) {
-                if let Some(event) = line.strip_prefix("RCSP/1 ") {
-                    let _ = events.send(event.to_owned());
-                }
-            }
-        });
+        let mut stdout = game.stdout.take().unwrap();
+        let mut stderr = game.stderr.take().unwrap();
+        let mut output = crate::session_pipe::Lines::default();
+        let mut errors = crate::session_pipe::Lines::default();
         let mut confirmed = false;
         let mut pong = false;
         let mut connected = false;
@@ -1117,7 +1193,26 @@ impl Library {
         let mut stopping = None;
         let shutdown_timeout = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 15 });
         loop {
-            for signal in renders.try_iter() {
+            let exited = game.try_wait()?;
+            let mut signals = Vec::new();
+            let mut events = Vec::new();
+            let read = errors.pump(&mut stderr, exited.is_some(), |line| {
+                let _ = log.write_all(line);
+                if let Some(signal) = backend_line(&String::from_utf8_lossy(line)) {
+                    signals.push(signal);
+                }
+            }).and_then(|_| output.pump(&mut stdout, exited.is_some(), |line| {
+                if let Some(raw) = line.strip_prefix(b"RCSP/1 ") {
+                    let event = String::from_utf8_lossy(raw);
+                    events.push(event.trim_end_matches(['\r','\n']).to_owned());
+                }
+            }));
+            if let Err(error) = read {
+                let _ = game.kill();
+                let _ = game.wait();
+                return Err(format!("Reading ReCaver diagnostics failed: {error}").into());
+            }
+            for signal in signals {
                 // In-game settings may intentionally switch backends after a successful boot.
                 if confirmed {
                     continue;
@@ -1125,7 +1220,6 @@ impl Library {
                 if signal != Some(renderer) {
                     let _ = game.kill();
                     let _ = game.wait();
-                    let _ = diagnostics.join();
                     return Err(backend_failure(renderer).into());
                 }
                 confirmed = true;
@@ -1134,7 +1228,11 @@ impl Library {
                     renderer.label()
                 )));
             }
-            for event in rx.try_iter() {
+            for event in events {
+                if let Some(raw) = event.strip_prefix("startup-v1 ") {
+                    startup.record(raw, &launch_id, &mut startup_log);
+                    continue;
+                }
                 match event.as_str() {
                     "ready" => {
                         let _ = input.write_all(b"?");
@@ -1148,7 +1246,6 @@ impl Library {
                             if !native_preflight || warned || connected || cancelled {
                                 let _ = game.kill();
                                 let _ = game.wait();
-                                let _ = diagnostics.join();
                                 return Err(
                                     "Unexpected native compatibility warning from ReCaver".into()
                                 );
@@ -1158,7 +1255,6 @@ impl Library {
                                 Err(_) => {
                                     let _ = game.kill();
                                     let _ = game.wait();
-                                    let _ = diagnostics.join();
                                     return Err(
                                         "Invalid native compatibility warning from ReCaver".into(),
                                     );
@@ -1180,7 +1276,7 @@ impl Library {
                     }
                 }
             }
-            if pong && confirmed && !connected && !awaiting_decision && !cancelled {
+            if pong && confirmed && startup.ready(structured) && !connected && !awaiting_decision && !cancelled {
                 connected = true;
                 if smoke {
                     stopping = Some(std::time::Instant::now() + shutdown_timeout);
@@ -1215,18 +1311,16 @@ impl Library {
                 }
                 _ => {}
             }
-            if let Some(code) = game.try_wait()? {
-                let _ = diagnostics.join();
-                let _ = reader.join();
+            if let Some(code) = exited {
                 if let Some(message) = refusal {
                     return Err(message.into());
                 }
                 if cancelled
-                    || (native_preflight
-                        && !connected
-                        && rx.try_iter().any(|event| event == "cancelled"))
                 {
                     return Ok(LaunchOutcome::Cancelled);
+                }
+                if !connected && let Some(failure) = startup.failure(assets) {
+                    return Err(format!("{failure} ({code})").into());
                 }
                 if !confirmed && code.success() {
                     return Err(backend_failure(renderer).into());
@@ -1244,12 +1338,14 @@ impl Library {
             if !connected && std::time::Instant::now() >= deadline {
                 let _ = game.kill();
                 let _ = game.wait();
-                let _ = diagnostics.join();
                 if let Some(message) = refusal {
                     return Err(message.into());
                 }
                 if cancelled || awaiting_decision {
                     return Ok(LaunchOutcome::Cancelled);
+                }
+                if let Some(failure) = startup.failure(assets) {
+                    return Err(failure.into());
                 }
                 return Err(
                     "The engine did not confirm a ready session. Check the session log.".into(),
@@ -1348,6 +1444,7 @@ mod tests {
         assert_eq!(lib.dir(), root.join("profile-2"));
         assert_eq!(fs::read(lib.dir().join("saves/test.gplayer"))?, [2]);
         let mut saved: Library = serde_json::from_slice(&fs::read(root.join("library.json"))?)?;
+        saved.saved_registration = read_registration(&root.join("library.json"))?;
         saved.root = root;
         assert_eq!(saved.dir(), lib.dir());
         assert_eq!(saved.next_profile_slot()?, 3);
@@ -1408,7 +1505,7 @@ mod tests {
         let root = env::temp_dir().join(format!("waygate-handshake-{}", stamp()));
         let _stage = Stage(root.clone());
         fs::create_dir_all(root.join("assets"))?;
-        fs::write(root.join("assets/menu.scene"), b"")?;
+        fs::write(root.join("assets/menu.scene"), b"fixture")?;
         fs::write(root.join("assets/gamedata.gdata"), b"")?;
         let exe = root.join("mock-engine");
         fs::write(
@@ -1444,13 +1541,13 @@ if [ -f hang ]; then exec sleep 30; fi
         android[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         android[16..20].copy_from_slice(&[3,0,183,0]);
         fs::write(pkg.join("libraries/arm64-v8a/libfixture.so"),android)?;
-        let lib = Library {
+        let mut lib = Library {
             root: root.clone(),
             assets: root.join("assets"),
-            engines: [exe, PathBuf::new()],
             profiles: vec![Profile { mods:vec![pkg], ..Profile::default() }],
             ..Default::default()
         };
+        lib.register(&exe)?;
         let marker = lib.dir().join("initialized");
         for command in [SessionCommand::Stop, SessionCommand::Continue] {
             let approve = matches!(command, SessionCommand::Continue);

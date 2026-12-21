@@ -1,6 +1,6 @@
 [package]
 name = "waygate"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["Quantum Creeper / Aevora Labs"]
@@ -13,6 +13,7 @@ default = ["legacy-swordfare"]
 legacy-swordfare = ["dep:swordfare-preflight"]
 
 [dependencies]
+libc = "0.2"
 swordfare-preflight = { path = "swordfare/preflight", optional = true }
 gpui = {package="gpui-fast", version="=0.1.15"}
 gpui_platform = {package="gpui-fast-platform",version="=0.1.15", features=["wayland","x11","font-kit"]}
@@ -28,8 +29,10 @@ serde_json = "=1.0.157"
 serde = {version="=1.0.230",features=["derive"]}
 directories = "=6.0.0"
 zip = {version="=4.6.1",default-features=false,features=["deflate"]}
+# Keep accidental dev builds free of DWARF. Use --release for normal builds.
+# Set CARGO_PROFILE_DEV_DEBUG explicitly for an isolated diagnostic build.
 [profile.dev]
-debug = 2
+debug = 0
 debug-assertions = true
 strip = "none"
 incremental=false

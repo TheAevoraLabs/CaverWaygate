@@ -48,6 +48,12 @@ with tempfile.TemporaryDirectory() as temp:
     partial = root / "partial.apk"
     with zipfile.ZipFile(partial, "w") as z:
         z.writestr("assets/resources/mod/custom.scl", b"scene fixture")
+    if apk is not None:
+        # Partial mod inputs must never displace a working default installation.
+        before = library.read_bytes()
+        assert load(partial, False) == active and library.read_bytes() == before
+        env["XDG_DATA_HOME"] = str(root / "partial-profile")
+        library = root / "partial-profile/caverwaygate/library.json"
     active = load(partial)
     assert (active / "mod/custom.scl").read_bytes() == b"scene fixture"
     assert not (active / "menu.scene").exists()

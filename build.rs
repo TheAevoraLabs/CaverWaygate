@@ -11,23 +11,31 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    let lock = fs::File::options()
-        .create(true)
-        .append(true)
-        .open(".waygate-build.lock")
-        .unwrap();
-    lock.lock().unwrap();
-    let previous = match fs::read_to_string(".waygate-build") {
-        Ok(n) => n
-            .trim()
-            .parse::<u64>()
-            .expect("Invalid Waygate build counter"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => panic!("{e}"),
+    println!("cargo:rerun-if-env-changed=WAYGATE_VERIFY_NO_RESERVE");
+    let verification = env::var_os("WAYGATE_VERIFY_NO_RESERVE").is_some();
+    let absolute = if verification {
+        assert!(matches!(env::var("WAYGATE_DISTRIBUTION").as_deref(), Err(_) | Ok("local")));
+        0 // Unreserved local verification only; not a release identity.
+    } else {
+        let lock = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(".waygate-build.lock")
+            .unwrap();
+        lock.lock().unwrap();
+        let previous = match fs::read_to_string(".waygate-build") {
+            Ok(n) => n
+                .trim()
+                .parse::<u64>()
+                .expect("Invalid Waygate build counter"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("{e}"),
+        };
+        let absolute = previous.checked_add(1).unwrap();
+        fs::write(".waygate-build.tmp", absolute.to_string()).unwrap();
+        fs::rename(".waygate-build.tmp", ".waygate-build").unwrap();
+        absolute
     };
-    let absolute = previous.checked_add(1).unwrap();
-    fs::write(".waygate-build.tmp", absolute.to_string()).unwrap();
-    fs::rename(".waygate-build.tmp", ".waygate-build").unwrap();
     let release = fs::read_to_string("release-build")
         .unwrap()
         .trim()
