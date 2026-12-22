@@ -32,6 +32,7 @@ pub(crate) enum ForeignModAction {
 pub(crate) enum LaunchStatus {
     Message(String),
     NativeWarning(NativeModWarning),
+    EngineWarning(String),
     LegacyDisplay(crate::swordfare::DisplayRequest),
 }
 pub(crate) enum SessionCommand {
@@ -44,6 +45,7 @@ pub(crate) enum SessionCommand {
 #[derive(Debug, PartialEq)]
 pub(crate) enum LaunchOutcome {
     Closed,
+    Detached,
     Cancelled,
 }
 
@@ -869,13 +871,12 @@ impl Library {
         .and_then(|n| n.to_str())
         .ok_or("Invalid import name")?
         .to_owned();
-        if listing.is_none()
-            && p.is_file()
-            && matches!(name.as_str(), "ReCaver-nightly" | "ReCaver-light")
+        if listing.is_none() && p.is_file()
+            && (p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                || matches!(name.as_str(), "ReCaver-nightly" | "ReCaver-light")
+                || (!cfg!(windows) && crate::engines::verify_executable_format(&p).is_ok()))
         {
-            self.runtimes.external = true;
-            self.engines[name.ends_with("light") as usize] = p;
-            return self.save();
+            return self.register(&p);
         }
         let mut extracted = None;
         if p.is_file() {
@@ -905,14 +906,6 @@ impl Library {
             // contrast, startup auto-discovery requires a recognizable layout.
             let selected = resources(&p).unwrap_or(p);
             crate::assets::validate(&selected)?;
-            if crate::assets::startup(&selected).is_err() {
-                let partial = fs::read_dir(&selected)?.flatten().any(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "scl") && entry.path().is_file()
-                });
-                if !partial || crate::assets::startup(&self.assets).is_ok() {
-                    return Err("No readable startup scene. Existing assets unchanged.".into());
-                }
-            }
             let old = self.assets.clone();
             self.assets = selected;
             if let Some(stage) = extracted.take() {
@@ -1119,12 +1112,71 @@ impl Library {
         if !exe.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());
         }
-        if self.assets.as_os_str().is_empty() {
-            return Err("Import game assets first".into());
-        }
         let assets = &self.assets;
-        crate::assets::startup(assets)?;
-        let (_, native_preflight, structured, _) = self.verified_engine_capabilities(light)?;
+        let (identity, warning) = self.launch_engine_identity(light)?;
+        if let Some(warning) = warning {
+            if smoke { return Err(format!("Manual engine confirmation required: {warning}").into()); }
+            status(LaunchStatus::EngineWarning(warning));
+            match controls.recv() {
+                Ok(SessionCommand::Continue) => {},
+                Ok(_) => return Ok(LaunchOutcome::Cancelled),
+                Err(_) => return Err("Manual engine changed or lacks a recorded identity; explicit confirmation required.".into()),
+            }
+        }
+        let detected = self.launch_engine_capabilities(light, &identity);
+        let standalone_reason = match &detected {
+            Err(err) => Some(format!("Could not establish Waygate protocol compatibility: {err}.")),
+            Ok(_) if crate::assets::validate(assets).is_err() => Some("No shared resource directory is available.".into()),
+            _ => None,
+        };
+        if let Some(reason) = standalone_reason {
+            if smoke { return Err(format!("Standalone confirmation required: {reason}").into()); }
+            self.recheck_launch_identity(light, &identity)?;
+            status(LaunchStatus::EngineWarning(format!("{reason} Continue to open the executable directly as a standalone application. Waygate profile assets, mods, saves and settings will not be passed. Close the game normally to save progress; Stop only stops tracking the process.")));
+            match controls.recv() {
+                Ok(SessionCommand::Continue) => {},
+                Ok(_) => return Ok(LaunchOutcome::Cancelled),
+                Err(_) => return Err("Standalone execution requires explicit confirmation.".into()),
+            }
+            self.recheck_launch_identity(light, &identity)?;
+            let mut child = Command::new(exe).current_dir(exe.parent().ok_or("Engine has no parent directory")?).spawn()?;
+            status(LaunchStatus::Message("Standalone process running (launcher protocol unavailable). Close it normally.".into()));
+            loop {
+                if let Some(code) = child.try_wait()? {
+                    return if code.success() { Ok(LaunchOutcome::Closed) } else {
+                        Err(format!("Standalone engine exited ({code})").into())
+                    };
+                }
+                match controls.try_recv() {
+                    Ok(SessionCommand::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // An unqualified process may be saving. Never force-kill
+                        // it merely because Waygate stopped tracking it.
+                        std::thread::spawn(move || { let _ = child.wait(); });
+                        return Ok(LaunchOutcome::Detached);
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let (_, native_preflight, structured, _) = detected?;
+        let lacks_menu = crate::assets::startup(assets).is_err();
+        let lacks_gamedata = !assets.join("gamedata.gdata").is_file();
+        if lacks_menu || lacks_gamedata {
+            if smoke { return Err("Incomplete startup resources require explicit confirmation.".into()); }
+            let missing = match (lacks_menu, lacks_gamedata) {
+                (true,true) => "menu.scene and gamedata.gdata",
+                (true,false) => "menu.scene",
+                _ => "gamedata.gdata",
+            };
+            status(LaunchStatus::EngineWarning(format!("Resources appear incomplete: {missing}. Continue to let the engine attempt loading them; the previous installation remains untouched.")));
+            match controls.recv() {
+                Ok(SessionCommand::Continue) => {},
+                Ok(_) => return Ok(LaunchOutcome::Cancelled),
+                Err(_) => return Err("Incomplete startup resources require explicit confirmation.".into()),
+            }
+            self.recheck_launch_identity(light, &identity)?;
+        }
         let mut cmd = engine_command(exe);
         for (flag, dir) in [
             ("--data-dir", "data"),
@@ -1507,12 +1559,12 @@ mod tests {
         fs::create_dir_all(root.join("assets"))?;
         fs::write(root.join("assets/menu.scene"), b"fixture")?;
         fs::write(root.join("assets/gamedata.gdata"), b"")?;
-        let exe = root.join("mock-engine");
+        let exe = root.join("ReCaver-nightly");
         fs::write(
             &exe,
             r#"#!/bin/sh
 if [ "$1" = "--capabilities-json" ]; then
-    printf '%s\n' '{"rcsp":1,"variant":"nightly","explicitMods":true,"nativeModPreflight":true}'
+    printf '%s\n' '[Developer build] Diagnostic banner' '{"rcsp":1,"variant":"nightly","explicitMods":true,"nativeModPreflight":true}'
     exit 0
 fi
 case " $* " in
@@ -1547,7 +1599,12 @@ if [ -f hang ]; then exec sleep 30; fi
             profiles: vec![Profile { mods:vec![pkg], ..Profile::default() }],
             ..Default::default()
         };
-        lib.register(&exe)?;
+        lib.import(&exe)?;
+        assert_eq!(lib.runtimes.registered.len(), 1);
+        assert_eq!(lib.engine(false), exe.canonicalize()?);
+        assert!(lib.verified_engine_capabilities(false).is_ok());
+        let saved: Library = serde_json::from_slice(&fs::read(root.join("library.json"))?)?;
+        assert_eq!(saved.runtimes.registered[0].sha256, lib.runtimes.registered[0].sha256);
         let marker = lib.dir().join("initialized");
         for command in [SessionCommand::Stop, SessionCommand::Continue] {
             let approve = matches!(command, SessionCommand::Continue);
@@ -1580,6 +1637,45 @@ if [ -f hang ]; then exec sleep 30; fi
                 assert!(!marker.exists());
             }
         }
+        // A compatible manual replacement is not an authorization failure.
+        let original = fs::read(&exe)?;
+        let mut replacement = original.clone();
+        replacement.extend_from_slice(b"\n# A different developer build\n");
+        fs::write(&exe, &replacement)?;
+        assert!(lib.verified_engine_capabilities(false).is_err());
+        for approve in [false, true] {
+            let (tx, rx) = channel();
+            let mut warned = false;
+            let result = lib.launch(false, |event| match event {
+                LaunchStatus::EngineWarning(_) => {
+                    assert!(!marker.exists());
+                    warned = true;
+                    tx.send(if approve { SessionCommand::Continue } else { SessionCommand::Stop }).unwrap();
+                }
+                LaunchStatus::NativeWarning(_) => tx.send(SessionCommand::Continue).unwrap(),
+                LaunchStatus::Message(m) if m == "pong" => tx.send(SessionCommand::Stop).unwrap(),
+                _ => {}
+            }, rx)?;
+            assert!(warned);
+            if approve {
+                assert_eq!(result, LaunchOutcome::Closed);
+                assert!(marker.is_file());
+                fs::remove_file(&marker)?;
+            } else {
+                assert_eq!(result, LaunchOutcome::Cancelled);
+                assert!(!marker.exists());
+            }
+        }
+        let (tx, rx) = channel();
+        let error = lib.launch(false, |event| {
+            if let LaunchStatus::EngineWarning(_) = event {
+                fs::write(&exe, b"#!/bin/sh\n# Changed during approval\nexit 1").unwrap();
+                tx.send(SessionCommand::Continue).unwrap();
+            }
+        }, rx).unwrap_err();
+        assert!(error.to_string().contains("changed during approval"));
+        assert!(!marker.exists());
+        fs::write(&exe, original)?;
         let (_tx, rx) = channel();
         let error = lib.launch(true, |_| {}, rx).unwrap_err();
         assert!(error.to_string().contains("cannot approve"));
@@ -1602,6 +1698,39 @@ if [ -f hang ]; then exec sleep 30; fi
         assert!(error.to_string().contains("terminated"));
         fs::remove_file(&marker)?;
         assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrecognized_manual_engine_is_not_rejected_and_can_launch_standalone() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let root = env::temp_dir().join(format!("waygate-unknown-engine-{}", stamp()));
+        let _stage = Stage(root.clone());
+        fs::create_dir_all(root.join("assets"))?;
+        fs::write(root.join("assets/menu.scene"), b"fixture")?;
+        let exe = root.join("custom-light");
+        fs::write(&exe, b"#!/bin/sh\nif [ \"$#\" != 0 ]; then exit 5; fi\ntouch launched-standalone\nexit 0\n")?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+        let mut lib = Library {
+            root: root.clone(), assets: root.join("assets"),
+            profiles: vec![Profile::default()], ..Default::default()
+        };
+        lib.import(&exe)?;
+        assert!(lib.profile().light);
+        assert!(lib.runtimes.registered[0].detection_warning.is_some());
+        assert!(lib.inspect_selected_engine(true).is_err());
+        for allow in [false, true] {
+            let (tx, rx) = channel();
+            let outcome = lib.launch(false, |event| {
+                if let LaunchStatus::EngineWarning(_) = event {
+                    tx.send(if allow { SessionCommand::Continue } else { SessionCommand::Stop }).unwrap();
+                }
+            }, rx)?;
+            assert_eq!(outcome, if allow { LaunchOutcome::Closed } else { LaunchOutcome::Cancelled });
+            assert_eq!(root.join("launched-standalone").exists(), allow);
+        }
         Ok(())
     }
 

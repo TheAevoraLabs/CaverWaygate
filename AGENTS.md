@@ -17,24 +17,29 @@ ReLaunch and Swordfare sharing a team and an ARM64 target does not imply
 mod compatibility. Recommend the upstream Kiwi ARM64 build, unchanged,
 for Legacy and qualify it against the supported [Kiwi surface](docs/swordfare/KIWI-INSTANCES.md).
 
-## Always build both Debug and Release
+## Release is the default launcher build
 
-After any change that affects the launcher, build both profiles from the same
-final source tree before reporting completion. Run these commands from the
-repository root.
+Use `cargo build --locked --release --target-dir target` for routine launcher
+builds. The old multi-gigabyte Cargo Debug cache was deliberately removed. Do
+not recreate it by routinely running a bare `cargo build` or `cargo test`.
+Use `cargo test --locked --release` for normal tests. For an issue that needs
+debug assertions and source lines, use an explicit, disposable target:
 
 ```sh
-cargo build --locked --target-dir target
-cargo build --locked --release --target-dir target
+CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo build --locked --target-dir /path/to/scratch-target
 ```
 
-Verify that `target/debug/waygate` and `target/release/waygate` are current
-(use `waygate.exe` on Windows). If you build in a separate directory, copy each
-successful build to its matching path above. Keep Debug and Release distinct.
+The dev profile emits no debug symbols by default. Override it with
+`CARGO_PROFILE_DEV_DEBUG=2` only for a specific full-symbol investigation. This policy is
+for the Rust launcher, not the Swordfare runner. Do not wipe all of
+`target/debug`: an installed shortcut, engine links, and Swordfare helpers
+may still use files there. Locally, `target/debug/waygate` is a compatibility
+symlink to `../release/waygate`, not a Debug build. Never build the dev profile
+into that target tree; use an isolated target directory for diagnostics.
 
-If a desktop shortcut exists, check its executable path and launch that exact
-binary for a smoke test. Report both build results, the executable tested and
-any stale shortcut or failed verification.
+After launcher changes, verify the Release executable (use `waygate.exe`
+on Windows). If a desktop shortcut exists, check its executable path and
+report whether that exact build was smoke-tested or is stale.
 
 ## Keep Linux runtime links current
 
@@ -63,3 +68,69 @@ promotion without explicit approval. Run the offline publisher, asset and
 session tests with disposable state. Preserve custom external engines and
 keep assets, profiles, mods and saves outside staging and replacement paths.
 Validate both channel pins against the ReLaunch public PEMs when rotating keys.
+
+## User-controlled compatibility
+
+Manual external engines are user-selected executables, not signed catalog
+entries. Unknown hashes, versions, and distribution sources alone are not
+incompatibility. A changed or unrecorded manual engine must receive an
+advisory Continue Anyway / Cancel before it is executed; approval is scoped
+to the captured identity and current session. Missing optional metadata
+does not authorize inventing capabilities. Report process, architecture,
+protocol, and dependency failures accurately. Managed signed downloads keep
+their integrity and recovery checks. Explicit consent to a one-time launch
+of changed installed bytes does not approve those bytes as a signed package. An external engine can be registered
+without a store or catalog. ReCaver must remain independently runnable.
+
+Test the complete ordinary-user GUI installation path: begin with a fresh
+library, import real assets and an executable through the same general file
+handler as drag-and-drop, press Play, examine diagnostics, bind/select via
+Engine settings, restart, and verify selected path persistence. Exercise
+actual rendered dialogs, not only CLI/API tests; check wrapping, scroll,
+button reachability and resizing/DPI. Distinguish detected protocol features,
+recorded identity, chosen executable, and signed distribution verification.
+Unknown compatibility is advisory. If protocol detection fails, the user may
+explicitly open a standalone process without launcher profile paths; stop
+tracking without force-killing an unmanaged application.
+
+Import available recognized resources and soundtrack entries even when the
+package lacks expected startup assets. Tell users which known startup files
+are missing; allow an intentional partial selection and preserve previous
+installation generations. Missing resource completeness is not an archive
+safety failure. Keep archive traversal/link protections, extraction budgets,
+atomic activation and verified signed catalog download integrity intact.
+
+## Stable launcher and independent release lifecycles
+
+Waygate 0.2.1 becomes the long-lived stable desktop launcher baseline only
+after native Windows qualification of the frozen build 121 and the applicable
+Linux release checks. After its release, freeze unnecessary launcher feature
+development. Continue maintenance, genuine bug fixes, security corrections and
+necessary compatibility work; prioritize ReCaver and Waygate Connect instead
+of continuous launcher expansion.
+
+ReCaver and Waygate have independent versions, build identities, release
+cadences, downloads, update channels and qualification gates. Sharing a
+distribution repository does not couple their release numbers. Do not require
+a new launcher for each engine or mod update. Future engines should retain
+the latest stable Waygate interface wherever practical. Preserve RCSP v1 and
+existing capabilities; introduce optional, additive extensions and negotiate
+them by capability, not version strings. Version/build/hash are useful
+diagnostics and signed-package integrity evidence, not a manual launch allowlist.
+
+Unknown engine versions and optional unavailable integration features must not
+prevent intentional manual execution. Attempt supported integration based on
+detected capabilities, otherwise explain which features are unavailable and
+allow a standalone launch of the user-selected executable without invented
+flags, forced session ownership or automatic process termination. Genuine
+architecture, missing-file/dependency, unsafe path and signed package integrity
+failures remain distinct. Preserve engine-only operation permanently: no
+Waygate, store, profiles, RCSP or network service is required to run ReCaver.
+
+Keep the store, asset registration, installation health and profile/mod/save
+infrastructure data-driven and compatible with independently updated packages;
+avoid hardcoded engine/mod release lists. Preserve user data and previous
+installation generations during recovery and updates. Release and automatic
+channel promotion are separate authorization and qualification decisions.
+Never modify immutable published artifacts; keep native hardware evidence
+separate from Wine or software-renderer tests.

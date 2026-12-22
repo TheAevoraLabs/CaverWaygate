@@ -26,6 +26,8 @@ pub struct Engine {
     pub sha256: String,
     pub preflight: bool,
     #[serde(default)]
+    pub detection_warning: Option<String>,
+    #[serde(default)]
     pub companion_sha256: Option<String>,
 }
 
@@ -43,7 +45,7 @@ fn hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn verify_executable_format(path: &Path) -> Result<()> {
+pub(crate) fn verify_executable_format(path: &Path) -> Result<()> {
     let mut file = File::open(path)?;
     let mut magic = [0u8; 20];
     file.read_exact(&mut magic)?;
@@ -77,13 +79,18 @@ fn verify_executable_format(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn identity(path: &Path) -> Result<EngineIdentity> {
+fn engine_identity(path: &Path, require_companion: bool) -> Result<EngineIdentity> {
     verify_executable_format(path)?;
     let companion = if cfg!(windows) {
-        Some(hash(&path.with_file_name("SDL3.dll"))
-            .map_err(|e| format!("Required engine companion SDL3.dll is missing or unreadable: {e}"))?)
+        let dll = path.with_file_name("SDL3.dll");
+        if !require_companion && !dll.exists() { None } else {
+            Some(hash(&dll).map_err(|e| format!("Engine companion SDL3.dll is unreadable: {e}"))?)
+        }
     } else { None };
     Ok(EngineIdentity { executable: hash(path)?, companion })
+}
+pub(crate) fn identity(path: &Path) -> Result<EngineIdentity> {
+    engine_identity(path, true)
 }
 pub fn probe(path: &Path) -> Result<(bool, bool)> {
     capabilities(path).map(|(light, preflight, _, _)| (light, preflight))
@@ -119,7 +126,7 @@ pub(crate) fn capabilities(path: &Path) -> Result<(bool, bool, bool, Option<Stri
         }
         if let Some(code) = exited {
             if !code.success() {
-                return Err("Engine capability check failed".into());
+                return Err(format!("Engine capability probe exited with {code}. Check its runtime dependencies and try running --capabilities-json directly.").into());
             }
             break;
         }
@@ -130,7 +137,19 @@ pub(crate) fn capabilities(path: &Path) -> Result<(bool, bool, bool, Option<Stri
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let info: serde_json::Value = serde_json::from_slice(&bytes)?;
+    // Accept a single capabilities record among ordinary informational lines.
+    // Never invent protocol fields or silently choose between conflicting records.
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let info = if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        value
+    } else {
+        let mut records = bytes.split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .filter(|value| value.get("rcsp").is_some());
+        let info = records.next().ok_or("No RCSP capabilities record returned by engine")?;
+        if records.next().is_some() { return Err("Multiple engine capabilities records".into()); }
+        info
+    };
     if bytes.len() > 65536 || info["rcsp"] != 1 || info["explicitMods"] != true {
         return Err("Engine lacks RCSP/1 explicit mods".into());
     }
@@ -174,46 +193,111 @@ impl Library {
         self.expected_engine_identity(light).map(|i| i.executable)
     }
 
-    pub(crate) fn verified_engine_capabilities(
-        &self, light: bool,
-    ) -> Result<(bool, bool, bool, Option<String>)> {
+    fn selected_engine_is_managed(&self, light: bool) -> bool {
+        !self.runtimes.external && !self.runtimes.managed[light as usize].as_os_str().is_empty()
+    }
+
+    /// Capture exact bytes before asking for consent; consent is only for that snapshot.
+    pub(crate) fn launch_engine_identity(&self, light: bool) -> Result<(EngineIdentity, Option<String>)> {
         if !self.registration_current()? {
             return Err("Library changed in another session. Refresh Waygate before verifying.".into());
         }
+        let managed = self.selected_engine_is_managed(light);
+        let found = engine_identity(self.engine(light), managed)?;
+        let expected = self.expected_engine_identity(light);
+        let warning = match expected {
+            Some(expected) if expected == found => None,
+            _ if managed => Some("This managed engine does not match its recorded installation identity. Repair is recommended; continuing runs the current copy for this session without approving it as a catalog download.".into()),
+            Some(_) => Some("The manually selected engine executable or companion has changed since registration. Run this copy only if you trust it.".into()),
+            None => Some("The manually selected engine has no recorded identity. Run this copy only if you trust it.".into()),
+        };
+        Ok((found, warning))
+    }
+
+    pub(crate) fn recheck_launch_identity(&self, light: bool, accepted: &EngineIdentity) -> Result<()> {
+        if engine_identity(self.engine(light), self.selected_engine_is_managed(light))? != *accepted
+            || !self.registration_current()? {
+            return Err("Engine or registration changed during approval. Refresh and try again.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn launch_engine_capabilities(&self, light: bool, accepted: &EngineIdentity) -> Result<(bool, bool, bool, Option<String>)> {
         let selected = self.engine(light);
-        if !selected.is_file() { return Err("Selected engine is missing. Locate or repair it.".into()); }
-        let expected = self.expected_engine_identity(light).ok_or(
-            "Engine has no verified identity. Explicitly re-register or repair it before it can run.")?;
-        if identity(selected)? != expected {
-            return Err("Engine executable or companion changed. Verify and explicitly re-register or repair it.".into());
+        let managed = self.selected_engine_is_managed(light);
+        if engine_identity(selected, managed)? != *accepted || !self.registration_current()? {
+            return Err("Engine or registration changed during approval. Refresh and try again.".into());
         }
         let info = capabilities(selected)?;
-        if info.0 != light { return Err("Wrong engine edition for this profile".into()); }
-        if identity(selected)? != expected || !self.registration_current()? {
+        if info.0 != light { return Err("Detected edition differs from selected engine slot".into()); }
+        if engine_identity(selected, managed)? != *accepted || !self.registration_current()? {
             return Err("Engine or registration changed during verification. Refresh and try again.".into());
         }
         Ok(info)
     }
 
+    pub(crate) fn verified_engine_capabilities(
+        &self, light: bool,
+    ) -> Result<(bool, bool, bool, Option<String>)> {
+        let (found, warning) = self.launch_engine_identity(light)?;
+        if let Some(warning) = warning { return Err(warning.into()); }
+        self.launch_engine_capabilities(light, &found)
+    }
+
+    pub(crate) fn inspect_selected_engine(&self, light: bool) -> Result<(bool, bool, bool, Option<String>, Option<String>)> {
+        let (found, warning) = self.launch_engine_identity(light)?;
+        // User explicitly requested a diagnostic probe. Do not require an old
+        // checksum to match, and do not change registered identity.
+        let (edition, preflight, structured, version) = self.launch_engine_capabilities(light, &found)?;
+        Ok((edition, preflight, structured, version, warning))
+    }
+
+    fn bind_external(&mut self, light: bool, path: PathBuf) {
+        self.engines[light as usize] = path;
+        self.runtimes.external = true;
+        self.profiles[self.selected].choose_engine(if light {
+            crate::library::EngineProfile::Light
+        } else {
+            crate::library::EngineProfile::Nightly
+        });
+    }
+
+    pub(crate) fn select_registered_engine(&mut self, index: usize) -> Result<()> {
+        let e = self.runtimes.registered.get(index).ok_or("Engine is no longer registered")?.clone();
+        let mut next = self.clone();
+        next.bind_external(e.light, e.path);
+        next.save()?;
+        *self = next;
+        Ok(())
+    }
+
     pub fn register(&mut self, path: &Path) -> Result<()> {
         let path = path.canonicalize()?;
-        let expected = identity(&path)?;
-        let (light, preflight) = probe(&path)?;
-        if identity(&path)? != expected { return Err("Engine changed during registration".into()); }
+        let expected = engine_identity(&path, false)?;
+        let (light, preflight, detection_warning) = match probe(&path) {
+            Ok((light, preflight)) => (light, preflight, None),
+            Err(e) => {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                let light = if stem.contains("light") { true }
+                    else if stem.contains("nightly") { false }
+                    else { self.profile().light };
+                (light, false, Some(e.to_string()))
+            }
+        };
+        if engine_identity(&path, false)? != expected { return Err("Engine changed during registration".into()); }
         let engine = Engine {
             path: path.clone(),
             light,
             platform: env!("WAYGATE_TARGET").into(),
             sha256: expected.executable,
             preflight,
+            detection_warning,
             companion_sha256: expected.companion,
         };
         let mut next = self.clone();
         next.runtimes.registered.retain(|e| e.path != path);
         next.runtimes.registered.push(engine);
-        next.engines[light as usize] = path;
-        next.runtimes.external = true;
-        next.profiles[next.selected].light = light;
+        next.bind_external(light, path);
         next.save()?;
         *self = next;
         Ok(())

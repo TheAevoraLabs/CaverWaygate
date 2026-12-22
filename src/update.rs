@@ -266,7 +266,7 @@ impl Library {
         fs::rename(&stage.0, &installed)?;
         let mut updated = self.clone();
         updated.runtimes.external = false;
-        updated.profiles[updated.selected].light = light;
+        updated.profiles[updated.selected].choose_engine(if light { crate::library::EngineProfile::Light } else { crate::library::EngineProfile::Nightly });
         if let Err(e) = updated.activate_engine(light as usize, installed.join(name)) {
             let _ = fs::remove_dir_all(&installed);
             return Err(e);

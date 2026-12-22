@@ -96,21 +96,20 @@ def run(exe, root, strict):
     before = lib.read_bytes()
     partial = fixture("Only music.apk", audio)
     result = call("import", partial)
-    partial_replaced = active() != installed
-    if partial_replaced:
-        assert result.returncode == 0 and not (active() / "menu.scene").is_file()
-        print("GAP music-only package displaced a playable-shaped registration")
-        passed(replacement, b"B")
-    else:
-        assert lib.read_bytes() == before
-        print("PASS music-only package leaves previous registration untouched")
+    assert result.returncode == 0
+    selected_partial = active()
+    assert selected_partial != installed and not (selected_partial / "menu.scene").is_file()
+    assert (selected_partial.parent / "music/example_track.ogg").read_bytes() == b"audio-marker"
+    assert (installed / "menu.scene").read_bytes() == b"SPLIT"
+    assert "Missing menu.scene" in result.stdout
+    print("PASS music-only package accepted, missing resources reported, prior generation preserved")
     nested = fixture("Nested.apkm", archive({"inner.container": one_layer}))
     result = call("import", nested)
     nested_supported = result.returncode == 0 and (active() / "menu.scene").read_bytes() == b"SPLIT"
     print(("PASS" if nested_supported else "GAP") + " content discovery across two nested levels")
     assert saved_probe.read_bytes() == b"unchanged-save"
     print("PASS isolated profile marker preserved")
-    return int(strict and (partial_replaced or not nested_supported))
+    return int(strict and not nested_supported)
 
 
 def main():

@@ -63,6 +63,20 @@ fn status_colors(status: CheckStatus) -> (Rgba, Rgba, Rgba) {
     }
 }
 
+/// Display-only wrapping for unusually long path/error tokens. The report
+/// and copy/export retain original text.
+pub fn readable_text(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    let mut run = 0usize;
+    for ch in value.chars() {
+        if ch.is_whitespace() { run = 0; }
+        else if run >= 28 { result.push('\u{200b}'); run = 0; }
+        result.push(ch);
+        if !ch.is_whitespace() { run += 1; }
+    }
+    result
+}
+
 fn render_check_row(check: &DiagnosticCheck, redact: bool) -> Div {
     let (fg, bg, border) = status_colors(check.status);
     let summary = if redact {
@@ -81,6 +95,7 @@ fn render_check_row(check: &DiagnosticCheck, redact: bool) -> Div {
         .flex()
         .flex_col()
         .gap_1()
+        .flex_none().min_w_0().w_full()
         .p_3()
         .rounded(px(10.))
         .border_1()
@@ -91,6 +106,7 @@ fn render_check_row(check: &DiagnosticCheck, redact: bool) -> Div {
                 .flex()
                 .items_center()
                 .gap_2()
+                .flex_wrap()
                 .child(
                     div()
                         .px_2()
@@ -109,14 +125,14 @@ fn render_check_row(check: &DiagnosticCheck, redact: bool) -> Div {
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(white(0.95))
-                        .child(check.title.clone()),
+                        .min_w_0().child(readable_text(&check.title)),
                 ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(white(0.75))
-                .child(summary),
+                .min_w_0().w_full().child(readable_text(&summary)),
         )
         .when_some(detail.filter(|s| !s.is_empty()), |d, text| {
             d.child(
@@ -125,7 +141,7 @@ fn render_check_row(check: &DiagnosticCheck, redact: bool) -> Div {
                     .text_xs()
                     .font_family("monospace")
                     .text_color(rgb(0xabc7dc))
-                    .child(text),
+                    .min_w_0().w_full().child(readable_text(&text)),
             )
         })
 }
@@ -304,8 +320,8 @@ pub fn render_recovery_overlay(
 
     let mut checks_list = div()
         .id("recovery-checks-list")
-        .max_h(px(210.))
-        .overflow_y_scroll()
+        .w_full().min_w_0()
+        .flex_none()
         .flex()
         .flex_col()
         .gap_2();
@@ -313,7 +329,7 @@ pub fn render_recovery_overlay(
         checks_list = checks_list.child(render_check_row(check, state.redact_paths));
     }
 
-    let mut recovery_actions = div().flex().flex_wrap().gap_2();
+    let mut recovery_actions = div().flex().flex_none().flex_wrap().gap_2();
     for act in &report.actions {
         let cb = on_event.clone();
         let action_id = act.id.clone();
@@ -342,15 +358,19 @@ pub fn render_recovery_overlay(
         .flex()
         .items_center()
         .justify_center()
+        .p_3()
         .bg(gpui::black().opacity(0.76))
         .child(
             div()
+                .id("recovery-dialog")
                 .flex()
                 .flex_col()
-                .gap_4()
-                .w(px(680.))
-                .max_h(px(610.))
-                .p_6()
+                .gap_3()
+                .w_full().min_w_0()
+                .max_w(px(680.))
+                .max_h(relative(0.96))
+                .overflow_y_scroll()
+                .p_4()
                 .rounded(px(16.))
                 .border_1()
                 .border_color(rgb(0x7c6140))
@@ -360,10 +380,11 @@ pub fn render_recovery_overlay(
                     div()
                         .flex()
                         .items_start()
+                        .flex_wrap()
                         .gap_3()
                         .child(
                             div()
-                                .flex_1()
+                                .w_full().min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -379,13 +400,13 @@ pub fn render_recovery_overlay(
                                         .text_xl()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(white(0.98))
-                                        .child(report.title.clone()),
+                                        .child(readable_text(&report.title)),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(white(0.76))
-                                        .child(explanation),
+                                        .child(readable_text(&explanation)),
                                 ),
                         )
                         .child(
@@ -422,6 +443,7 @@ pub fn render_recovery_overlay(
                             div()
                                 .flex()
                                 .items_center()
+                                .flex_wrap()
                                 .gap_2()
                                 .child(
                                     action_pill(
@@ -479,7 +501,7 @@ pub fn render_recovery_overlay(
                                     .child(if tech_log.is_empty() {
                                         "No technical log output captured.".to_owned()
                                     } else {
-                                        tech_log
+                                        readable_text(&tech_log)
                                     }),
                             )
                         }),
@@ -491,6 +513,7 @@ pub fn render_recovery_overlay(
                     div()
                         .flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .pt_1()
                         .child(

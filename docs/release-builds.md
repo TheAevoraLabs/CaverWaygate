@@ -103,3 +103,11 @@ heartbeat and clean shutdown. No real saves were used.
 Windows and macOS runtime builds are unverified, as are live store downloads
 in this pass. The Windows/macOS target standard libraries and required
 accessibility crates were not available in the offline Fedora toolchain.
+
+## Independent release qualification
+
+See [the stable launcher and independent release contract](RCSP.md#stable-launcher-and-independent-release-lifecycles).
+Once the 0.2.1 native Windows gate passes, maintenance is the default scope.
+The version of the engine is neither a launcher release trigger nor a manual
+execution requirement; test the negotiated protocol and graceful standalone
+fallback instead.

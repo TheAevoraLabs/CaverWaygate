@@ -49,11 +49,11 @@ with tempfile.TemporaryDirectory() as temp:
     with zipfile.ZipFile(partial, "w") as z:
         z.writestr("assets/resources/mod/custom.scl", b"scene fixture")
     if apk is not None:
-        # Partial mod inputs must never displace a working default installation.
-        before = library.read_bytes()
-        assert load(partial, False) == active and library.read_bytes() == before
-        env["XDG_DATA_HOME"] = str(root / "partial-profile")
-        library = root / "partial-profile/caverwaygate/library.json"
+        # Explicit partial selections are allowed; earlier generation remains.
+        previous = active
+        previous_menu = (previous / "menu.scene").read_bytes()
+        partial_root = load(partial)
+        assert partial_root != previous and (previous / "menu.scene").read_bytes() == previous_menu
     active = load(partial)
     assert (active / "mod/custom.scl").read_bytes() == b"scene fixture"
     assert not (active / "menu.scene").exists()
@@ -98,6 +98,12 @@ with tempfile.TemporaryDirectory() as temp:
         bad = root / "bad.apks"
         with zipfile.ZipFile(bad,"w") as z:
             z.writestr(name,b"broken")
-        assert load(bad,False)==active and library.read_bytes()==before
+        # A well-formed package with no recognized entries is a harmless no-op.
+        # Unrecognized non-ZIP inner payloads are ignored; reserved names and
+        # traversal remain errors, and the selected assets never change.
+        assert load(bad, name in ("bad.apk", "unrelated.txt"))==active and library.read_bytes()==before
+    invalid = root / "invalid.apks"
+    invalid.write_bytes(b"not an archive")
+    assert load(invalid,False)==active and library.read_bytes()==before
     assert not (root / "escape").exists()
     print("Partial APK, direct folder, XAPK/APKS/APKM, optional music and rollback passed")

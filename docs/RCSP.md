@@ -5,7 +5,7 @@ integrate with Waygate; Swordfare's Legacy runner implements the launcher
 lifecycle for an original Android ARM64 guest. RCSP does not give that guest
 access to the ReCaver SDK. See [Legacy mod compatibility](swordfare/KIWI-INSTANCES.md).
 
-Probe trusted binaries with --capabilities-json. Require rcsp 1 and explicitMods true. Pass --assets, --data-dir, --save-dir and --cache-dir with absolute existing directories. Pass --strict-mods even for vanilla. Repeat --mod-path in initialization order for selected mod directories. Existing asset mount ordering is retained.
+Probe user-selected trusted binaries with --capabilities-json. Managed RCSP v1 sessions require rcsp 1 and explicitMods true; ordinary standalone launch does not. Engine release numbers are not a compatibility gate. Pass --assets, --data-dir, --save-dir and --cache-dir with absolute existing directories. Pass --strict-mods even for vanilla. Repeat --mod-path in initialization order for selected mod directories. Existing asset mount ordering is retained.
 
 --rcsp-stdio-v1 enables inherited pipes. Commands are single bytes on stdin. Send ? for pong or Q for graceful shutdown. Read stdout continuously, ignoring lines without the RCSP/1 prefix. Events are hello, ready (frame loop entered), pong, stopped and failed. The process exit status is authoritative. stderr is the engine log. No public listener or command interpreter is used.
 
@@ -58,3 +58,38 @@ Continue keeps the mod's Lua and assets if present, without its native
 features. Older desktop directory names are still accepted. A shared ZIP
 layout does not make native binaries or APIs interchangeable between OSes,
 architectures, or engines.
+
+## Stable launcher and independent release lifecycles
+
+Waygate 0.2.1 becomes the long-lived stable desktop launcher baseline only
+after native Windows qualification of the frozen build 121 and the applicable
+Linux release checks. After its release, freeze unnecessary launcher feature
+development. Continue maintenance, genuine bug fixes, security corrections and
+necessary compatibility work; prioritize ReCaver and Waygate Connect instead
+of continuous launcher expansion.
+
+ReCaver and Waygate have independent versions, build identities, release
+cadences, downloads, update channels and qualification gates. Sharing a
+distribution repository does not couple their release numbers. Do not require
+a new launcher for each engine or mod update. Future engines should retain
+the latest stable Waygate interface wherever practical. Preserve RCSP v1 and
+existing capabilities; introduce optional, additive extensions and negotiate
+them by capability, not version strings. Version/build/hash are useful
+diagnostics and signed-package integrity evidence, not a manual launch allowlist.
+
+Unknown engine versions and optional unavailable integration features must not
+prevent intentional manual execution. Attempt supported integration based on
+detected capabilities, otherwise explain which features are unavailable and
+allow a standalone launch of the user-selected executable without invented
+flags, forced session ownership or automatic process termination. Genuine
+architecture, missing-file/dependency, unsafe path and signed package integrity
+failures remain distinct. Preserve engine-only operation permanently: no
+Waygate, store, profiles, RCSP or network service is required to run ReCaver.
+
+Keep the store, asset registration, installation health and profile/mod/save
+infrastructure data-driven and compatible with independently updated packages;
+avoid hardcoded engine/mod release lists. Preserve user data and previous
+installation generations during recovery and updates. Release and automatic
+channel promotion are separate authorization and qualification decisions.
+Never modify immutable published artifacts; keep native hardware evidence
+separate from Wine or software-renderer tests.

@@ -119,11 +119,15 @@ fn run() -> Result<()> {
         }
         Some("installation-health") => println!("{}", serde_json::to_string(&lib.installation_health())?),
         Some("verify-engine") => {
-            let (light, _, _, version) = lib.verified_engine_capabilities(lib.profile().light)?;
-            println!("{}", serde_json::json!({"light":light,"version":version}));
+            let (light, preflight, structured, version, integrity_warning) = lib.inspect_selected_engine(lib.profile().light)?;
+            println!("{}", serde_json::json!({"light":light,"version":version,"nativePreflight":preflight,
+                "structuredStartup":structured,"integrityWarning":integrity_warning}));
         }
         Some("verify-assets") => println!("{}", lib.verify_assets()?),
-        Some("register-assets") => lib.register_assets(std::path::Path::new(&args.next().ok_or("Expected resources directory")?))?,
+        Some("register-assets") => {
+            lib.register_assets(std::path::Path::new(&args.next().ok_or("Expected resources directory")?))?;
+            println!("{}", assets::import_summary(&lib.assets));
+        }
         Some("remove-stale-assets") => lib.remove_stale_assets()?,
         Some("import") => {
             for p in args {

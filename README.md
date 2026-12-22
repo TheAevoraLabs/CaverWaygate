@@ -2,7 +2,7 @@
 
 **Aevora Labs’ desktop launcher for Swordigo and Caver-family runtimes.**
 
-Waygate manages shared Swordigo assets, profiles, saves, and mod ZIPs independently of the engine. ReCaver Nightly and Light are first-class backends with [RCSP v1](docs/RCSP.md) integration. The Linux **Legacy** backend uses **Swordfare**, a reconstruction of the Android runtime environment, to run the original Android ARM64 `libswordigo.so`. Other engine reconstruction projects can be integrated as backends in the future; they are not automatically supported.
+Waygate manages shared Swordigo assets, profiles, saves, and mod ZIPs independently of the engine. Waygate and ReCaver have independent release lifecycles. The stable launcher uses capability detection rather than requiring a matching engine version; manual standalone execution remains available. See [the release compatibility contract](docs/RCSP.md#stable-launcher-and-independent-release-lifecycles). ReCaver Nightly and Light are first-class backends with [RCSP v1](docs/RCSP.md) integration. The Linux **Legacy** backend uses **Swordfare**, a reconstruction of the Android runtime environment, to run the original Android ARM64 `libswordigo.so`. Other engine reconstruction projects can be integrated as backends in the future; they are not automatically supported.
 
 Built with Rust and [GPUI Fast](https://github.com/longbridge/gpui-fast) 0.1.15. Licensed under [GPLv3](LICENSE).
 
@@ -70,31 +70,23 @@ With the game closed, select **Back up saves** to copy the engine's Documents tr
 
 ## Development
 
-Debug includes full symbols and debug assertions. Release uses size optimization,
-ThinLTO and symbol stripping. It keeps panic unwinding. The two builds can share
-a checkout without replacing the existing `target/debug/waygate`:
+Use Release for routine launcher builds and tests. It uses size optimization,
+ThinLTO, and symbol stripping, and keeps panic unwinding.
 
 ```sh
-cargo build --locked --target-dir target/waygate-builds
 cargo build --locked --release --target-dir target/waygate-builds
-cp target/waygate-builds/debug/waygate target/waygate-builds/waygate-debug
-cp target/waygate-builds/release/waygate target/waygate-builds/waygate-release
+cargo test --locked --release --target-dir target/waygate-builds
+./target/waygate-builds/release/waygate import /path/to/assets /path/to/mod
+./target/waygate-builds/release/waygate smoke
 ```
 
-On Windows, use the same Cargo commands and copy the `.exe` outputs. Set
-`RUST_BACKTRACE=1` to display Rust backtraces in Debug. See
-[release measurements](docs/release-builds.md) for the build choices and test scope.
-
-
-```sh
-cargo test --locked --target-dir target/waygate-builds
-./target/waygate-builds/waygate-debug import /path/to/assets /path/to/mod
-./target/waygate-builds/waygate-debug smoke
-```
+Full-symbol Debug is for targeted investigations only. See [the build
+policy](AGENTS.md#release-is-the-default-launcher-build) for a lean diagnostic build
+and [release measurements](docs/release-builds.md) for benchmark results.
 
 The smoke command starts every configured profile, checks the engine connection and requests shutdown. It runs actual mods and may write game settings. For isolated testing, set a temporary `XDG_DATA_HOME` before both import and smoke. Nightly smoke tests request Vulkan.
 
-Run `cargo test --locked live_catalogs -- --ignored --nocapture` to fetch both live catalogs, verify packages and test installation in temporary storage. This test expects the current Co-Ops and SwCLI listings.
+Run `cargo test --locked --release live_catalogs -- --ignored --nocapture` to fetch both live catalogs, verify packages and test installation in temporary storage. This test expects the current Co-Ops and SwCLI listings.
 
 Waygate adapts Horizon's glass rendering and uses its fonts and icons. See [credits, adaptations and third-party licenses](CREDITS.md).
 
@@ -112,13 +104,12 @@ can switch to Nightly or Light without reimporting its assets.
 ### Windows x64
 
 Use the MSVC Rust toolchain, Visual Studio C++ build tools and a Windows SDK
-with FXC for native Release builds. Run `cargo build --locked` and
-`cargo build --locked --release`. Install the x64 Visual C++ runtime on the
+with FXC for native Release builds. Run `cargo build --locked --release`. Install the x64 Visual C++ runtime on the
 destination. Keep SDL3.dll beside the matching libc++ ReCaver-nightly.exe
 and ReCaver-light.exe. Set RECAVER_HOME to that folder or place them beside
 waygate.exe. Waygate uses %LOCALAPPDATA%\Aevora\CaverWaygate\data.
 
-Run `tools/windows-cross.sh` and `tools/windows-cross.sh --release` with the
+Run `tools/windows-cross.sh --release` with the
 following prerequisites. Set RECAVER_SOURCE for a checkout outside ~/CaverEngine.
 
 For Linux cross builds, install the x86_64-pc-windows-msvc Rust standard
@@ -127,7 +118,7 @@ Cargo's target linker and llvm-rc on PATH. Supply the CRT, UCRT, shared and
 UM include paths in target CFLAGS and CXXFLAGS, and the CRT, UCRT and UM x64
 library directories via target Rust flags (-Lnative). ReCaver's
 windows/build/msvc-sysroot supplies these directories. Add
-`--target x86_64-pc-windows-msvc` to both Cargo commands. Debug and
+`--target x86_64-pc-windows-msvc` to the Cargo command. Debug and
 cross builds embed the generated HLSL and compile it on the destination.
 
 Run `python tools/session_smoke.py LAUNCHER ENGINE_DIR RESOURCES` in a

@@ -110,7 +110,7 @@ pub fn nearest_existing_parent(path: &Path) -> Option<PathBuf> {
 pub fn state_badge(state: HealthState) -> (&'static str, Rgba, Rgba, Rgba) {
     match state {
         HealthState::Present => ("PRESENT", rgb(0x85d1b7), rgba(0x85d1b71f), rgba(0x85d1b755)),
-        HealthState::Unverified => ("UNVERIFIED", rgb(0xf3ce99), rgba(0xf3ce991f), rgba(0xf3ce9955)),
+        HealthState::Unverified => ("UNCHECKED", rgb(0xf3ce99), rgba(0xf3ce991f), rgba(0xf3ce9955)),
         HealthState::Changed | HealthState::StaleRegistration => {
             ("CHANGED", rgb(0xf3ce99), rgba(0xf3ce9926), rgba(0xf3ce9966))
         }
@@ -126,8 +126,8 @@ pub fn state_badge(state: HealthState) -> (&'static str, Rgba, Rgba, Rgba) {
 fn state_hint(state: HealthState) -> &'static str {
     match state {
         HealthState::Present => "Metadata check passed (run Verify for integrity).",
-        HealthState::Unverified => "No verified trust record stored; re-register or verify explicitly.",
-        HealthState::Changed => "File changed since registration; verify or re-register.",
+        HealthState::Unverified => "Identity not recorded; manual launch may be approved.",
+        HealthState::Changed => "File changed; manual launch may be approved.",
         HealthState::StaleRegistration => "Library metadata changed in another session. Click Refresh.",
         HealthState::Missing => "Path not found on disk (registration preserved).",
         HealthState::NotFile => "Unexpected entry type at configured path.",

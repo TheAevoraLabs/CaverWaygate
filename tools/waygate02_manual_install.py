@@ -62,19 +62,20 @@ def run(exe, work, strict):
     assets.mkdir(parents=True)
     menu = assets / "menu.scene"
     menu.write_bytes(b"synthetic scene marker")
+    (assets / "gamedata.gdata").write_bytes(b"synthetic data")
     call("register-assets", str(asset_parent), ok=True)
     base = state()
     assert Path(base["assets"]) == assets
     call("verify-assets", ok=True)
     menu.unlink()
-    call("verify-assets", ok=False)
+    assert "Missing menu.scene" in call("verify-assets", ok=True).stdout
     assert state() == base
     menu.write_bytes(b"")
-    call("verify-assets", ok=False)
+    assert "Missing menu.scene" in call("verify-assets", ok=True).stdout
     menu.write_bytes(b"restored marker")
     call("verify-assets", ok=True)
     assert state() == base
-    check("deleted/empty startup scene rejected; manual restore needs no reimport", True)
+    check("deleted/empty startup scene reported; manual restore needs no reimport", True)
 
     moved = assets.with_name("resources-moved")
     assets.rename(moved)
@@ -130,9 +131,9 @@ def run(exe, work, strict):
     good.write_bytes(before_replace + b"\n# Different replacement fixture\n")
     marker.unlink(missing_ok=True)
     replacement = call("smoke", ok=False)
-    check("changed registered engine is held for explicit verification before game execution",
+    check("changed registered engine awaits explicit confirmation before game execution",
           not marker.exists() and any(word in replacement.stderr.lower() for word in
-                                      ("changed", "replac", "verif", "hash", "integrity")), True)
+                                      ("changed", "replac", "verif", "hash", "integrity", "confirmation")), True)
     assert state() == registered
     good.write_bytes(before_replace)
 

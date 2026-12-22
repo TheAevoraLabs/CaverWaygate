@@ -101,6 +101,7 @@ struct Home {
     message: String,
     stop: Option<Sender<SessionCommand>>,
     native_warning: Option<NativeModWarning>,
+    engine_warning: Option<String>,
     legacy_display_window: Option<AnyWindowHandle>,
     delete_profile: Option<usize>,
     legacy_warning: bool,
@@ -151,7 +152,7 @@ impl Home {
             return;
         }
         if let CommandUi::NativeDecision(allow) = action {
-            if self.native_warning.take().is_some()
+            if (self.native_warning.take().is_some() || self.engine_warning.take().is_some())
                 && let Some(stop) = &self.stop
             {
                 let _ = stop.send(if allow {
@@ -168,7 +169,7 @@ impl Home {
             }
             return;
         }
-        if self.native_warning.is_some() {
+        if self.native_warning.is_some() || self.engine_warning.is_some() {
             return;
         }
         if self.busy && !matches!(action, CommandUi::Page(_) | CommandUi::SettingsTab(_)) {
@@ -249,9 +250,9 @@ impl Home {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
-                            match lib.verified_engine_capabilities(light) {
-                                Ok((probed_light, preflight, _structured, version)) => {
-                                    Ok((path, probed_light, preflight, version))
+                            match lib.inspect_selected_engine(light) {
+                                Ok((probed_light, preflight, _structured, version, warning)) => {
+                                    Ok((path, probed_light, preflight, version, warning))
                                 }
                                 Err(err) => {
                                     let exists = path.is_file();
@@ -268,19 +269,20 @@ impl Home {
                             return;
                         }
                         match result {
-                            Ok((verified_path, probed_light, preflight, version)) => {
-                                s.verified_engine = Some(verified_path.clone());
+                            Ok((verified_path, probed_light, preflight, version, warning)) => {
+                                s.verified_engine = warning.is_none().then(|| verified_path.clone());
                                 s.engine_version = Some((verified_path, version));
                                 s.message = format!(
-                                    "Engine verified ({}, native preflight: {})",
+                                    "Engine detected ({}, native preflight: {}){}",
                                     if probed_light { "Light" } else { "Nightly" },
-                                    if preflight { "yes" } else { "no" }
+                                    if preflight { "yes" } else { "no" },
+                                    warning.map(|w| format!(" · {w}")).unwrap_or_default()
                                 );
                             }
                             Err((bad_path, bad_exists, err_text)) => {
                                 s.verified_engine = None;
                                 s.engine_version = None;
-                                s.message = "Engine verification failed".into();
+                                s.message = "Engine detection incomplete; manual launch remains available".into();
                                 let mut actions = vec![diagnostics::RecoveryActionDescriptor {
                                     id: "open_engine_settings".into(),
                                     label: "Open engine settings".into(),
@@ -303,7 +305,7 @@ impl Home {
                                 s.recovery.open(diagnostics::DiagnosticReport {
                                     title: "Engine verification failed".into(),
                                     explanation: format!(
-                                        "{runtime_label} could not be verified. Check the installed path, re-register, or repair the managed engine."
+                                        "{runtime_label} could not be fully detected. Play remains available for a manually selected executable; repair or inspect genuine errors."
                                     ),
                                     timestamp: format!("{}", crate::library::stamp()),
                                     waygate_version: env!("CARGO_PKG_VERSION").into(),
@@ -386,38 +388,21 @@ impl Home {
                     use crate::installation_health::HealthState;
                     if h.registration == HealthState::StaleRegistration
                         || matches!(
-                            h.assets.state,
-                            HealthState::Missing | HealthState::NotFile | HealthState::Unreadable
-                        )
-                        || matches!(
-                            h.startup_scene.state,
-                            HealthState::Missing | HealthState::NotFile | HealthState::Unreadable
-                        )
-                        || matches!(
                             h.engine.state,
                             HealthState::Missing
                                 | HealthState::NotFile
                                 | HealthState::Unreadable
-                                | HealthState::Changed
-                                | HealthState::Unverified
                         )
                     {
                         let reason = if h.registration == HealthState::StaleRegistration {
                             "Library metadata changed externally. Reload library before launching."
                         } else if matches!(
-                            h.startup_scene.state,
-                            HealthState::Missing | HealthState::NotFile | HealthState::Unreadable
-                        ) {
-                            "Startup scene (menu.scene) is missing or unreadable."
-                        } else if matches!(
                             h.engine.state,
                             HealthState::Missing
                                 | HealthState::NotFile
                                 | HealthState::Unreadable
-                                | HealthState::Changed
-                                | HealthState::Unverified
                         ) {
-                            "Selected engine requires verification, re-registration, or managed repair."
+                            "The selected engine file is missing or unreadable. Locate or select another executable."
                         } else {
                             "Configured assets directory is missing or unreadable."
                         };
@@ -458,6 +443,7 @@ impl Home {
                     let _ = events.send(UiSessionEvent::Ended(match result {
                         Ok(LaunchOutcome::Closed) => Ok("Game closed".into()),
                         Ok(LaunchOutcome::Cancelled) => Ok("Launch cancelled".into()),
+                        Ok(LaunchOutcome::Detached) => Ok("Standalone process left running; close it normally".into()),
                         Err(e) => Err(e.to_string()),
                     }));
                 });
@@ -512,12 +498,14 @@ impl Home {
                 return;
             }
             SelectEngine(index) => {
-                let e = &self.lib.runtimes.registered[index];
-                self.lib.engines[e.light as usize] = e.path.clone();
-                self.lib.profiles[self.lib.selected].choose_engine(
-                    if e.light { EngineProfile::Light } else { EngineProfile::Nightly });
-                self.lib.runtimes.external = true;
-                self.save_and_invalidate_health(cx);
+                match self.lib.select_registered_engine(index) {
+                    Ok(()) => {
+                        self.message = "Selected registered engine".into();
+                        self.health.bump_revision();
+                        self.refresh_health(cx);
+                    }
+                    Err(e) => self.message = e.to_string(),
+                }
                 return;
             }
             RegisterEngine(manage) => {
@@ -917,7 +905,7 @@ impl Home {
                 s.confirm_remove_stale = false;
                 s.work(cx, move |lib| {
                     lib.register_assets(&chosen)?;
-                    Ok("Assets registered. Run Verify assets to check integrity.")
+                    Ok(crate::assets::import_summary(&lib.assets))
                 });
             });
         })
@@ -1200,6 +1188,7 @@ impl Home {
                                         let _ = window.update(cx, |_, window, _| window.remove_window());
                                     }
                                     s.native_warning = None;
+                                    s.engine_warning = None;
                                     s.elapsed = None;
                                     s.graphics_report = graphics_compat::last_session(&s.lib.dir().join("engine.log"));
                                     s.message = match message {
@@ -1225,6 +1214,10 @@ impl Home {
                                             "ReCaver session failed".into()
                                         }
                                     };
+                                }
+                                UiSessionEvent::Status(LaunchStatus::EngineWarning(warning)) => {
+                                    s.message = "Waiting for engine compatibility decision".into();
+                                    s.engine_warning = Some(warning);
                                 }
                                 UiSessionEvent::Status(LaunchStatus::NativeWarning(warning)) => {
                                     s.message = "Waiting for native compatibility decision".into();
@@ -1329,8 +1322,9 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .w(px(560.))
-                    .p_6()
+                    .id("native-warning-dialog")
+                    .w_full().max_w(px(560.)).max_h(relative(0.95)).overflow_y_scroll()
+                    .p_4()
                     .rounded(px(16.))
                     .border_1()
                     .border_color(rgb(0x7c6140))
@@ -1352,6 +1346,7 @@ impl Home {
                         div()
                             .flex()
                             .justify_end()
+                            .flex_wrap()
                             .gap_3()
                             .child(self.button("Exit", CommandUi::NativeDecision(false), false, cx))
                             .child(self.button(
@@ -1628,6 +1623,7 @@ fn section(title: &'static str, description: &'static str) -> Div {
 
 fn caption(s: impl Into<SharedString>) -> Div {
     div()
+        .min_w_0()
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(white(0.65))
@@ -2052,7 +2048,7 @@ impl Render for Home {
                     page = page.child(
                         row(
                             "External engines",
-                            "Registration runs the selected executable.",
+                            "Select an executable. Capability detection is advisory.",
                         )
                         .child(self.button(
                             "Register engine",
@@ -2072,6 +2068,9 @@ impl Render for Home {
                                     e.sha256.chars().take(12).collect::<String>()
                                 ),
                             )
+                            .when_some(e.detection_warning.as_ref(), |r, warning| {
+                                r.child(caption(recovery::readable_text(warning)).max_w(px(260.)))
+                            })
                             .child(self.button(
                                 "Use",
                                 SelectEngine(i),
@@ -2958,7 +2957,7 @@ impl Render for Home {
                     }
                     return;
                 }
-                if s.native_warning.is_some() {
+                if s.native_warning.is_some() || s.engine_warning.is_some() {
                     if e.keystroke.key == "escape" {
                         s.action(CommandUi::NativeDecision(false), cx);
                         cx.notify();
@@ -2987,7 +2986,7 @@ impl Render for Home {
             .child(self.scene.clone())
             .on_drop(
                 cx.listener(|s, paths: &ExternalPaths, _, cx| {
-                    if s.delete_profile.is_none() && !s.legacy_warning && s.native_warning.is_none() { s.import(paths.paths().to_vec(), false, cx); }
+                    if s.delete_profile.is_none() && !s.legacy_warning && s.native_warning.is_none() && s.engine_warning.is_none() { s.import(paths.paths().to_vec(), false, cx); }
                 }),
             )
             .child(
@@ -3040,21 +3039,21 @@ impl Render for Home {
             )
             .when_some(self.delete_profile, |root, index| {
                 root.child(div().absolute().inset_0().occlude().flex().items_center()
-                    .justify_center().bg(gpui::black().opacity(0.75))
-                    .child(div().flex().flex_col().gap_4().w(px(520.)).p_6()
+                    .justify_center().p_3().bg(gpui::black().opacity(0.75))
+                    .child(div().flex().flex_col().gap_4().w_full().max_w(px(520.)).max_h(relative(0.95)).overflow_hidden().p_6()
                         .rounded(px(16.)).border_1().border_color(rgb(0x7c6140))
                         .bg(rgb(0x181a2a)).shadow_lg()
                         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Delete {}?", self.lib.profiles[index].title)))
                         .child(caption("This removes the Waygate profile from your library and archives its saves, mods, and settings. Shared assets and engines are not changed."))
-                        .child(div().flex().justify_end().gap_3()
+                        .child(div().flex().justify_end().flex_wrap().gap_3()
                             .child(self.button("Cancel", DeleteProfileDecision(false), false, cx))
                             .child(self.button("Delete profile", DeleteProfileDecision(true), true, cx)))))
             })
             .when(self.legacy_warning, |root| {
                 root.child(div().absolute().inset_0().occlude().flex().items_center()
-                    .justify_center().bg(gpui::black().opacity(0.75))
-                    .child(div().flex().flex_col().gap_4().w(px(560.)).p_6()
+                    .justify_center().p_3().bg(gpui::black().opacity(0.75))
+                    .child(div().id("warning-dialog").flex().flex_col().gap_4().w_full().max_w(px(560.)).max_h(relative(0.95)).overflow_y_scroll().p_4()
                         .rounded(px(16.)).border_1().border_color(rgb(0x7c6140))
                         .bg(rgb(0x181a2a)).shadow_lg()
                         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Back up before launching Legacy"))
@@ -3062,10 +3061,23 @@ impl Render for Home {
                         .child(caption("Enabled Kiwi mods may run native Android code. Launch only mods you trust. Desktop-only mods must be disabled for Legacy."))
                         .when(self.busy, |d| d.child(caption("Creating backup…")))
                         .when(!self.busy && !self.message.is_empty(), |d| d.child(caption(self.message.clone())))
-                        .child(div().flex().justify_end().gap_3()
+                        .child(div().flex().justify_end().flex_wrap().gap_3()
                             .child(self.button("Cancel", CommandUi::LegacyDecision(false), false, cx))
                             .child(self.button("Back up saves", CommandUi::LegacyBackup, false, cx))
                             .child(self.button("Launch Legacy", CommandUi::LegacyDecision(true), true, cx)))))
+            })
+            .when_some(self.engine_warning.as_ref(), |root, warning| {
+                root.child(div().absolute().inset_0().occlude().flex().items_center()
+                    .justify_center().p_3().bg(gpui::black().opacity(0.75))
+                    .child(div().id("warning-dialog").flex().flex_col().gap_4().w_full().max_w(px(560.)).max_h(relative(0.95)).overflow_y_scroll().p_4()
+                        .rounded(px(16.)).border_1().border_color(rgb(0x7c6140))
+                        .bg(rgb(0x181a2a)).shadow_lg()
+                        .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Manual engine compatibility"))
+                        .child(caption(recovery::readable_text(warning)))
+                        .child(caption("Continue to probe and attempt this launch. The approval applies only to this copy and session."))
+                        .child(div().flex().justify_end().flex_wrap().gap_3()
+                            .child(self.button("Cancel", CommandUi::NativeDecision(false), false, cx))
+                            .child(self.button("Continue Anyway", CommandUi::NativeDecision(true), true, cx)))))
             })
             .when_some(self.native_warning.as_ref(), |root, warning| {
                 root.child(self.native_warning_overlay(warning, cx))
@@ -3117,14 +3129,14 @@ pub fn run(lib: Library) {
                         ..Default::default()
                     }),
                     window_decorations: Some(WindowDecorations::Client),
-                    is_resizable: false,
+                    is_resizable: true,
                     is_minimizable: true,
                     app_id: Some(desktop::ID.into()),
                     icon: image::load_from_memory(desktop::ICON)
                         .ok()
                         .map(|img| Arc::new(img.into_rgba8())),
                     app_owns_titlebar_drag: true,
-                    window_min_size: Some(bounds.size),
+                    window_min_size: Some(size(px(760.), px(500.)).min(&bounds.size)),
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -3164,6 +3176,7 @@ pub fn run(lib: Library) {
                             sender,
                             stop: None,
                             native_warning: None,
+                            engine_warning: None,
                             legacy_display_window: None,
                             delete_profile: None,
                             legacy_warning: false,

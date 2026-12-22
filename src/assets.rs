@@ -105,6 +105,15 @@ pub(crate) fn startup(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn import_summary(root: &Path) -> &'static str {
+    match (startup(root).is_err(), !root.join("gamedata.gdata").is_file()) {
+        (true, true) => "Partial assets selected. Missing menu.scene and gamedata.gdata.",
+        (true, false) => "Partial assets selected. Missing menu.scene.",
+        (false, true) => "Partial assets selected. Missing gamedata.gdata.",
+        (false, false) => "Existing resources registered.",
+    }
+}
+
 fn digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -336,20 +345,22 @@ impl<T: Read + io::Seek> SeekRead for T {}
 impl Library {
     pub fn verify_assets(&self) -> Result<String> {
         validate(&self.assets)?;
-        startup(&self.assets)?;
+        let missing = match (startup(&self.assets).is_err(), !self.assets.join("gamedata.gdata").is_file()) {
+            (true, true) => " · Missing menu.scene and gamedata.gdata",
+            (true, false) => " · Missing menu.scene",
+            (false, true) => " · Missing gamedata.gdata",
+            (false, false) => "",
+        };
         let parent = self.assets.parent().ok_or("Invalid asset root")?;
         let manifest = parent.join("waygate-integrity-v1.json");
         if !manifest.try_exists()? {
             if parent.join("waygate-archive-v1.json").try_exists()? {
                 return Err("Missing managed integrity manifest".into());
             }
-            return Ok("Startup scene readable. No integrity manifest available.".into());
+            return Ok(format!("Manual resources: no integrity manifest available{missing}"));
         }
         let hashes: std::collections::BTreeMap<String, String> =
             serde_json::from_reader(File::open(manifest)?.take(32 << 20))?;
-        if !hashes.contains_key("resources/menu.scene") {
-            return Err("Incomplete integrity manifest".into());
-        }
         let canonical = parent.canonicalize()?;
         for (name, expected) in &hashes {
             safe_path(name)?;
@@ -360,19 +371,15 @@ impl Library {
                 return Err(format!("Asset integrity check failed: {name}").into());
             }
         }
-        Ok(format!("Verified {} files", hashes.len()))
+        Ok(format!("Verified {} files{missing}", hashes.len()))
     }
     pub fn register_assets(&mut self, path: &Path) -> Result<()> {
-        for root in [
-            path.to_owned(),
-            path.join("resources"),
-            path.join("assets/resources"),
-        ] {
-            if startup(&root).is_ok() {
+        for root in [path.join("assets/resources"), path.join("resources"), path.to_owned()] {
+            if root.is_dir() {
                 return self.activate_assets(root.canonicalize()?);
             }
         }
-        Err("No readable, nonempty menu.scene in the selected folder".into())
+        Err("Select an existing resources directory".into())
     }
     pub fn remove_stale_assets(&mut self) -> Result<()> {
         if self.assets.as_os_str().is_empty() || self.assets.try_exists()? {
@@ -407,6 +414,10 @@ impl Library {
             .unwrap_or_default()
             .to_string_lossy()
             .to_ascii_lowercase();
+        if path.is_file() && (ext == "exe" || (!cfg!(windows) && ext != "so" && crate::engines::verify_executable_format(path).is_ok())) {
+            self.register(path)?;
+            return Ok("Engine registered. Detection details are in Engine settings.");
+        }
         if path.is_file() && ext == "so" {
             self.import_legacy_stock(path)?;
             return Ok("Legacy engine saved");
@@ -426,10 +437,10 @@ impl Library {
                     path.join("assets/resources"),
                 ]
                 .into_iter()
-                .find(|p| p.join("menu.scene").is_file())
+                .find(|p| p.is_dir() && (p != path || p.join("menu.scene").is_file() || p.join("gamedata.gdata").is_file()))
                 {
                     self.register_assets(&root)?;
-                    return Ok("Existing resources registered");
+                    return Ok(import_summary(&self.assets));
                 }
             }
             let previous = self.assets.clone();
@@ -444,7 +455,7 @@ impl Library {
                     "Assets imported. For Legacy, import the stock ARM64 libswordigo.so separately.",
                 );
             }
-            return Ok("Import complete");
+            return Ok(if self.assets != previous { import_summary(&self.assets) } else { "Import complete" });
         }
         self.extract_assets(path, progress, true)
     }
@@ -464,7 +475,7 @@ impl Library {
         &mut self,
         path: &Path,
         progress: &dyn Fn(usize, u64, &str, bool),
-        allow_partial: bool,
+        _allow_partial: bool,
     ) -> Result<&'static str> {
         let shared = self.root.join("assets");
         fs::create_dir_all(&shared)?;
@@ -516,23 +527,19 @@ impl Library {
         extraction.read(&mut File::open(path)?, 0, memory_budget(), None)?;
         progress(extraction.files.len(), extraction.output_bytes, "", true);
         let resources = pending.0.join("resources");
-        validate(&resources)?;
-        let partial = !resources.join("menu.scene").try_exists()?;
-        if partial {
-            if !allow_partial
-                || startup(&self.assets).is_ok()
-                || !extraction
-                    .hashes
-                    .keys()
-                    .any(|n| n.starts_with("resources/") && n.ends_with(".scl"))
-            {
-                return Err(
-                    "Incomplete package: missing startup scene. Existing assets unchanged.".into(),
-                );
+        if extraction.hashes.is_empty() {
+            // A valid split may contain nothing usable by ReCaver. Do not
+            // displace the current installation with an empty generation.
+            if extraction.stock && crate::swordfare::available() && self.legacy_engine().is_none()
+                && self.import_legacy_stock(&pending.0.join("stock.so")).is_ok() {
+                return Ok("Legacy engine imported. No resource or music entries found; existing assets retained.");
             }
-        } else {
-            startup(&resources)?;
+            return Ok("No recognized resource or music entries found; existing assets retained.");
         }
+        fs::create_dir_all(&resources)?;
+        validate(&resources)?;
+        let missing_menu = startup(&resources).is_err();
+        let missing_data = !resources.join("gamedata.gdata").is_file();
         let inventory = File::create_new(pending.0.join("waygate-archive-v1.json"))?;
         serde_json::to_writer(
             &inventory,
@@ -556,15 +563,21 @@ impl Library {
         pending.0 = installed;
         self.activate_assets(pending.0.join("resources"))?;
         pending.1 = true;
-        if partial {
-            return Ok("Partial mod resources imported. Default startup scene missing.");
-        }
         // A normal asset import also remembers the original ARM64 engine
         // when it matches the known stock build. Other APKs remain valid
         // asset sources for ReCaver without replacing an existing engine.
         let mut engine_available = self.legacy_engine().is_some();
         if crate::swordfare::available() && !engine_available {
             engine_available = stock.is_some_and(|file| self.import_legacy_stock(&file.0).is_ok());
+        }
+        if missing_menu && missing_data {
+            return Ok("Partial assets imported. Missing menu.scene and gamedata.gdata.");
+        }
+        if missing_menu {
+            return Ok("Partial assets imported. Missing menu.scene.");
+        }
+        if missing_data {
+            return Ok("Partial assets imported. Missing gamedata.gdata.");
         }
         if !crate::swordfare::available() {
             Ok("Assets imported")
@@ -642,6 +655,13 @@ mod tests {
         lib.import(&src)?;
         lib.verify_assets()?;
         let active = lib.assets.clone();
+        let partial = dir.0.join("partial.apk");
+        fs::write(&partial, archive("resources/partial.pvr", b"partial"))?;
+        assert!(lib.import_progress(&partial, &|_| {})?.contains("Missing menu.scene and gamedata.gdata"));
+        assert_eq!(fs::read(lib.assets.join("partial.pvr"))?, b"partial");
+        assert_eq!(fs::read(active.join("menu.scene"))?, b"menu");
+        assert!(lib.verify_assets()?.contains("Missing menu.scene and gamedata.gdata"));
+        lib.register_assets(&active)?;
         fs::write(active.join("menu.scene"), b"xxxx")?;
         assert!(lib.verify_assets().is_err());
         lib.import(&src)?;
@@ -650,7 +670,8 @@ mod tests {
         assert!(lib.remove_stale_assets().is_err());
         let manual = dir.0.join("é தமிழ்");
         fs::create_dir(&manual)?;
-        assert!(lib.register_assets(&manual).is_err());
+        lib.register_assets(&manual)?;
+        assert!(lib.verify_assets()?.contains("Missing menu.scene and gamedata.gdata"));
         fs::write(manual.join("menu.scene"), b"manual")?;
         lib.register_assets(&manual)?;
         fs::rename(&manual, dir.0.join("moved"))?;

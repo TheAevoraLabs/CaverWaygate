@@ -24,7 +24,7 @@ impl EngineHealth {
         match self {
             Self::Ready => "Installed",
             Self::Missing => "Not found",
-            Self::VerificationRequired => "Unverified",
+            Self::VerificationRequired => "Not checked",
             Self::Broken => "Needs repair",
         }
     }
@@ -112,19 +112,19 @@ pub fn inspect_engine_from_health(
                 "Executable not found or unreadable at the configured path.".into(),
             ),
             Some(HealthState::Changed) => (
-                EngineHealth::Broken,
-                "Executable or companion changed since registration. Re-register or repair.".into(),
+                if managed { EngineHealth::Broken } else { EngineHealth::VerificationRequired },
+                "Executable or companion changed since registration. Manual launch can be approved.".into(),
             ),
             Some(HealthState::Present) if verified => (
                 EngineHealth::Ready,
-                "Trusted identity & capabilities check passed for this executable.".into(),
+                "Capability detection and recorded identity match.".into(),
             ),
             Some(HealthState::Unverified) | Some(HealthState::Present) => (
                 EngineHealth::VerificationRequired,
                 if managed {
                     "Managed runtime present. Run Verify installation to confirm capabilities.".into()
                 } else {
-                    "External runtime present. Verify capabilities; Waygate does not repair external executables.".into()
+                    "Manual runtime selected. Detection is optional; Play remains available.".into()
                 },
             ),
             _ => (
