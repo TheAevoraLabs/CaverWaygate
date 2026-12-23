@@ -26,6 +26,7 @@ use std::{path::PathBuf, sync::Arc};
 enum CommandUi {
     Play,
     NativeDecision(bool),
+    RememberEngine,
     Glass,
     Motion,
     RegisterDesktop,
@@ -102,6 +103,7 @@ struct Home {
     stop: Option<Sender<SessionCommand>>,
     native_warning: Option<NativeModWarning>,
     engine_warning: Option<String>,
+    engine_trust_warning: bool,
     legacy_display_window: Option<AnyWindowHandle>,
     delete_profile: Option<usize>,
     legacy_warning: bool,
@@ -151,7 +153,17 @@ impl Home {
             }
             return;
         }
+        if matches!(action,CommandUi::RememberEngine) {
+            if self.engine_trust_warning && self.engine_warning.take().is_some()
+                && let Some(stop)=&self.stop {
+                self.engine_trust_warning=false;
+                let _=stop.send(SessionCommand::TrustEngineExact);
+                self.message="Trusting exact engine copy and continuing".into();
+            }
+            return;
+        }
         if let CommandUi::NativeDecision(allow) = action {
+            self.engine_trust_warning=false;
             if (self.native_warning.take().is_some() || self.engine_warning.take().is_some())
                 && let Some(stop) = &self.stop
             {
@@ -177,7 +189,7 @@ impl Home {
         }
         use CommandUi::*;
         match action {
-            NativeDecision(_) | LegacyDecision(_) | LegacyBackup | DeleteProfileDecision(_) => return,
+            NativeDecision(_) | RememberEngine | LegacyDecision(_) | LegacyBackup | DeleteProfileDecision(_) => return,
             DeleteProfile => {
                 if self.stop.is_none() && self.lib.profiles.len() > 1 {
                     self.delete_profile = Some(self.lib.selected);
@@ -252,7 +264,8 @@ impl Home {
                         .spawn(async move {
                             match lib.inspect_selected_engine(light) {
                                 Ok((probed_light, preflight, _structured, version, warning)) => {
-                                    Ok((path, probed_light, preflight, version, warning))
+                                    Ok((path, probed_light, preflight, version, warning,
+                                        lib.selected_engine_trust_label(light).unwrap_or("Trust changed during verification")))
                                 }
                                 Err(err) => {
                                     let exists = path.is_file();
@@ -269,13 +282,14 @@ impl Home {
                             return;
                         }
                         match result {
-                            Ok((verified_path, probed_light, preflight, version, warning)) => {
+                            Ok((verified_path, probed_light, preflight, version, warning, trust)) => {
                                 s.verified_engine = warning.is_none().then(|| verified_path.clone());
                                 s.engine_version = Some((verified_path, version));
                                 s.message = format!(
-                                    "Engine detected ({}, native preflight: {}){}",
+                                    "Engine detected ({}, native preflight: {}) · {}{}",
                                     if probed_light { "Light" } else { "Nightly" },
                                     if preflight { "yes" } else { "no" },
+                                    trust,
                                     warning.map(|w| format!(" · {w}")).unwrap_or_default()
                                 );
                             }
@@ -513,7 +527,7 @@ impl Home {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Run trusted engine to check capabilities".into()),
+                    prompt: Some("Select engine executable".into()),
                 });
                 cx.spawn(async move |this, cx| {
                     if let Ok(Ok(Some(paths))) = paths.await
@@ -1043,8 +1057,17 @@ impl Home {
                 .spawn(async move { lib.installation_health() })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let (_accepted, run_queued) =
+                let changed=s.health.current_for(s.lib.selected).is_some_and(|old|
+                    old.engine.path!=health.engine.path || old.engine.state!=health.engine.state ||
+                    old.engine.size!=health.engine.size || old.engine.modified_ns!=health.engine.modified_ns ||
+                    old.companion.state!=health.companion.state || old.companion.size!=health.companion.size ||
+                    old.companion.modified_ns!=health.companion.modified_ns);
+                let (accepted, run_queued) =
                     s.health.finish(selected, req_rev, s.lib.selected, health);
+                if accepted && changed {
+                    s.verified_engine=None;
+                    s.engine_version=None;
+                }
                 if run_queued && !s.busy && s.stop.is_none() {
                     s.refresh_health(cx);
                 }
@@ -1189,6 +1212,7 @@ impl Home {
                                     }
                                     s.native_warning = None;
                                     s.engine_warning = None;
+                                    s.engine_trust_warning=false;
                                     s.elapsed = None;
                                     s.graphics_report = graphics_compat::last_session(&s.lib.dir().join("engine.log"));
                                     s.message = match message {
@@ -1217,7 +1241,13 @@ impl Home {
                                 }
                                 UiSessionEvent::Status(LaunchStatus::EngineWarning(warning)) => {
                                     s.message = "Waiting for engine compatibility decision".into();
+                                    s.engine_trust_warning=false;
                                     s.engine_warning = Some(warning);
+                                }
+                                UiSessionEvent::Status(LaunchStatus::EngineTrustWarning(warning)) => {
+                                    s.message = "Waiting for engine trust decision".into();
+                                    s.engine_trust_warning=true;
+                                    s.engine_warning=Some(warning);
                                 }
                                 UiSessionEvent::Status(LaunchStatus::NativeWarning(warning)) => {
                                     s.message = "Waiting for native compatibility decision".into();
@@ -3074,9 +3104,12 @@ impl Render for Home {
                         .bg(rgb(0x181a2a)).shadow_lg()
                         .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Manual engine compatibility"))
                         .child(caption(recovery::readable_text(warning)))
-                        .child(caption("Continue to probe and attempt this launch. The approval applies only to this copy and session."))
+                        .child(caption(if self.engine_trust_warning {
+                            "Continue once, or remember only this exact executable and companion identity. Any byte change requires a new decision."
+                        } else { "Continue for this launch only." }))
                         .child(div().flex().justify_end().flex_wrap().gap_3()
                             .child(self.button("Cancel", CommandUi::NativeDecision(false), false, cx))
+                            .when(self.engine_trust_warning, |d| d.child(self.button("Trust exact copy", CommandUi::RememberEngine, false, cx)))
                             .child(self.button("Continue Anyway", CommandUi::NativeDecision(true), true, cx)))))
             })
             .when_some(self.native_warning.as_ref(), |root, warning| {
@@ -3177,6 +3210,7 @@ pub fn run(lib: Library) {
                             stop: None,
                             native_warning: None,
                             engine_warning: None,
+                            engine_trust_warning: false,
                             legacy_display_window: None,
                             delete_profile: None,
                             legacy_warning: false,

@@ -71,16 +71,25 @@ Validate both channel pins against the ReLaunch public PEMs when rotating keys.
 
 ## User-controlled compatibility
 
-Manual external engines are user-selected executables, not signed catalog
-entries. Unknown hashes, versions, and distribution sources alone are not
-incompatibility. A changed or unrecorded manual engine must receive an
-advisory Continue Anyway / Cancel before it is executed; approval is scoped
-to the captured identity and current session. Missing optional metadata
-does not authorize inventing capabilities. Report process, architecture,
-protocol, and dependency failures accurately. Managed signed downloads keep
-their integrity and recovery checks. Explicit consent to a one-time launch
-of changed installed bytes does not approve those bytes as a signed package. An external engine can be registered
-without a store or catalog. ReCaver must remain independently runnable.
+Official engine trust is cryptographic, not a filename, recorded checksum, or
+matching release version. Verify signed identity and relevant companions
+before executing any capability probe. Existing Aevora desktop stable/beta
+RSA public pins are trust roots; private signing keys stay in secure offline
+release infrastructure. Historical signed package proofs authenticate exact
+package members but do not authorize updates or alter rollback floors.
+See [Engine trust](docs/ENGINE_TRUST.md).
+
+Unknown, unsigned or changed manual engines remain launchable after explicit
+user consent; registration and background checks must not execute them.
+Continue Anyway approves one session; Trust exact copy records only the
+captured canonical path, selected edition, platform, executable SHA-256 and
+companion digests. It is never official trust. A changed identity requires
+another decision, and invalid signatures never grant official status.
+Compatibility is RCSP/capability-based; a newer compatible signed engine
+must not be blocked by an older registration hash. Missing optional metadata
+does not authorize inventing capabilities. Managed signed downloads retain
+integrity, rollback and recovery checks. ReCaver must remain independently
+runnable.
 
 Test the complete ordinary-user GUI installation path: begin with a fresh
 library, import real assets and an executable through the same general file

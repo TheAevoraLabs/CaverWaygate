@@ -117,7 +117,7 @@ pub fn inspect_engine_from_health(
             ),
             Some(HealthState::Present) if verified => (
                 EngineHealth::Ready,
-                "Capability detection and recorded identity match.".into(),
+                "Compatible and trusted to launch. Official signatures and manual approval are distinct.".into(),
             ),
             Some(HealthState::Unverified) | Some(HealthState::Present) => (
                 EngineHealth::VerificationRequired,

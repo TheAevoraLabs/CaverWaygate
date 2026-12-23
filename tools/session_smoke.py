@@ -58,7 +58,7 @@ print(root, flush=True)
 for edition in ("light", "nightly"):
     suffix = ".exe" if runner or os.name == "nt" else ""
     subprocess.run([*runner, launcher, "register-engine",
-                    native(args.engines / f"ReCaver-{edition}{suffix}")],
+                    native(args.engines / f"ReCaver-{edition}{suffix}"), "--trust-exact"],
                    env=env, timeout=20, check=True)
 result = subprocess.run([*runner, launcher, "smoke"], env=env, timeout=115,
                         stdout=subprocess.PIPE, text=True)

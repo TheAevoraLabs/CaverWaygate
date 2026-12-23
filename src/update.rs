@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::library::{Library, Result, stamp};
+#[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+use crate::engine_trust;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,15 +44,7 @@ fn verify(bytes: &[u8], key: &[u8], feed: &str, now: u64) -> Result<Catalog> {
     if bytes.len() > 8192 {
         return Err("Oversized desktop catalog".into());
     }
-    let mut lines = bytes.split(|b| *b == b'\n');
-    let payload = STANDARD.decode(lines.next().unwrap())?;
-    let signature = STANDARD.decode(lines.next().ok_or("Missing signature")?)?;
-    if lines.next() != Some(&[][..]) || lines.next().is_some() {
-        return Err("Malformed desktop catalog".into());
-    }
-    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key)
-        .verify(&payload, &signature)
-        .map_err(|_| "Invalid desktop signature")?;
+    let payload=engine_trust::verified_payload(bytes,key)?;
     let c: Catalog = serde_json::from_slice(&payload)?;
     if c.schema != "Waygate-Desktop/1"
         || format!("{}/{}/{}/{}", c.product, c.channel, c.platform, c.edition) != feed
@@ -170,6 +163,7 @@ fn extract(dir: &Path, c: &Catalog) -> Result<String> {
         if entry.is_symlink()
             || !(name == exe
                 || (cfg!(windows) && c.product == "recaver" && name == "SDL3.dll")
+                || (c.product=="recaver" && name==format!("{exe}{}",engine_trust::ID_SUFFIX))
                 || (name.starts_with("LICENSE") && name.ends_with(".txt") && !name.contains('/')))
         {
             return Err("Unexpected package member".into());
@@ -183,7 +177,6 @@ fn extract(dir: &Path, c: &Catalog) -> Result<String> {
         out.sync_all()?;
     }
     drop(zip);
-    fs::remove_file(package)?;
     let path = dir.join(&exe);
     #[cfg(unix)]
     {
@@ -194,9 +187,20 @@ fn extract(dir: &Path, c: &Catalog) -> Result<String> {
         if cfg!(windows) && !dir.join("SDL3.dll").is_file() {
             return Err("Missing SDL3.dll".into());
         }
-        if crate::engines::probe(&path)?.0 != (c.edition == "light") {
-            return Err("Incorrect engine edition".into());
+        // The package is authenticated before extraction/exec. For new signed
+        // identities verify both signed records and the exact installed bytes.
+        let identity=crate::engines::identity(&path)?;
+        let proof=engine_trust::official(&path,&identity)?;
+        let detected=crate::engines::capabilities(&path)?;
+        if detected.light!=(c.edition=="light") || detected.release_build!=Some(c.build)
+            || detected.build.is_none_or(|n|n<engine_trust::MIN_OFFICIAL_BUILD) {
+            return Err("Incorrect engine edition or absolute build".into());
         }
+        if let Some(proof)=proof {
+            if proof.channel!=c.channel {return Err("Update and engine identity channels differ".into());}
+            crate::engines::verify_detected(&detected,&proof)?;
+        }
+        if crate::engines::identity(&path)?!=identity {return Err("Engine changed during update probe".into());}
     } else {
         let output = crate::library::engine_command(&path).arg("--version-json").output()?;
         let v: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -243,7 +247,9 @@ impl Library {
     pub fn manage_local(&mut self, path: &Path) -> Result<&'static str> {
         let source = path.canonicalize()?;
         let expected = crate::engines::identity(&source)?;
-        let (light, _) = crate::engines::probe(&source)?;
+        let official=engine_trust::official(&source,&expected).ok().flatten();
+        let stem=source.file_stem().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let light=official.as_ref().map(|m|m.light).unwrap_or_else(||if stem.contains("light"){true}else if stem.contains("nightly"){false}else{self.profile().light});
         let dir = self.root.join("engines");
         fs::create_dir_all(&dir)?;
         let tmp = dir.join(format!("pending-{}", stamp()));
@@ -251,16 +257,19 @@ impl Library {
         let stage = Stage(tmp);
         let edition = if light { "light" } else { "nightly" };
         let name = format!("ReCaver-{edition}{}", env::consts::EXE_SUFFIX);
-        fs::copy(&source, stage.0.join(&name))?;
-        if cfg!(windows) {
-            fs::copy(
-                source.parent().unwrap().join("SDL3.dll"),
-                stage.0.join("SDL3.dll"),
-            )?;
+        let dest=stage.0.join(&name);
+        fs::copy(&source,&dest)?;
+        for companion in expected.companions.keys() {
+            fs::copy(source.parent().unwrap().join(companion),stage.0.join(companion))?;
         }
-        if crate::engines::identity(&stage.0.join(&name))? != expected
-            || crate::engines::probe(&stage.0.join(&name))?.0 != light {
-            return Err("Engine edition changed during installation".into());
+        if official.is_some() {
+            for suffix in [engine_trust::ID_SUFFIX,engine_trust::CATALOG_SUFFIX,engine_trust::PACKAGE_SUFFIX] {
+                let from=engine_trust::sidecar(&source,suffix);
+                if from.is_file(){fs::copy(from,engine_trust::sidecar(&dest,suffix))?;}
+            }
+        }
+        if crate::engines::identity(&dest)?!=expected || (official.is_some() && engine_trust::official(&dest,&expected)?.is_none()) {
+            return Err("Engine identity changed during installation".into());
         }
         let installed = dir.join(format!("{edition}-{}", stamp()));
         fs::rename(&stage.0, &installed)?;
@@ -338,7 +347,7 @@ impl Library {
         {
             return Ok("Engine is current");
         }
-        self.stage_package(&dir, &c, fetch(&c.url(), true)?.as_reader(), progress)
+        self.stage_package(&dir, &c, fetch(&c.url(), true)?.as_reader(), progress, Some(&bytes))
     }
     fn stage_package(
         &mut self,
@@ -346,7 +355,18 @@ impl Library {
         c: &Catalog,
         reader: impl Read,
         progress: &dyn Fn(u64, u64),
+        signed_catalog: Option<&[u8]>,
     ) -> Result<&'static str> {
+        // Authenticate the catalog at this boundary as well as at discovery,
+        // before any staged executable can be probed.
+        if let Some(envelope)=signed_catalog {
+            let feed=format!("{}/{}/{}/{}",c.product,c.channel,c.platform,c.edition);
+            let authenticated=verify(envelope,engine_trust::public_key(&c.channel)?,&feed,
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            if &authenticated!=c || c.withdrawn {return Err("Update catalog identity changed".into());}
+        } else if !cfg!(test) {
+            return Err("Missing authenticated update catalog".into());
+        }
         let launcher = c.product == "waygate";
         let i = (c.edition == "light") as usize;
         let tmp = dir.join(format!("pending-{}", stamp()));
@@ -354,6 +374,20 @@ impl Library {
         let stage = Stage(tmp);
         download(reader, c, &stage.0.join("package.zip"), progress)?;
         let name = extract(&stage.0, c)?;
+        let path=stage.0.join(&name);
+        let package=stage.0.join("package.zip");
+        if !launcher && !engine_trust::sidecar(&path,engine_trust::ID_SUFFIX).is_file() {
+            if let Some(envelope)=signed_catalog {
+                fs::write(engine_trust::sidecar(&path,engine_trust::CATALOG_SUFFIX),envelope)?;
+                fs::rename(&package,engine_trust::sidecar(&path,engine_trust::PACKAGE_SUFFIX))?;
+                let identity=crate::engines::identity(&path)?;
+                if engine_trust::official(&path,&identity)?.is_none() {
+                    return Err("Historical engine authentication proof missing".into());
+                }
+            } else {
+                fs::remove_file(package)?; // unsigned test fixture only; never grants official trust
+            }
+        } else {fs::remove_file(package)?;}
         let target = dir.join(format!("{}-{}", c.sha256, stamp()));
         fs::rename(&stage.0, &target)?;
         let exe = target.join(name);
@@ -467,7 +501,7 @@ mod tests {
             sequence: 2,
             expires: 200,
             artifact: 1,
-            build: 4,
+            build: 35,
             version: "test".into(),
             size: 3,
             sha256: format!("{:x}", Sha256::digest(b"abc")),
@@ -507,23 +541,55 @@ mod tests {
         zip.start_file("ReCaver-nightly", zip::write::SimpleFileOptions::default())?;
         zip.write_all(
             br#"#!/bin/sh
-echo '{"variant":"nightly","explicitMods":true,"rcsp":1}'
+echo '{"variant":"nightly","explicitMods":true,"rcsp":1,"absoluteBuild":4754,"build":"ReCaver 1.3 build35 (absolute 4754, fixture)"}'
 "#,
         )?;
         let data = zip.finish()?.into_inner();
         let mut c = fixture();
         c.size = data.len() as u64;
         c.sha256 = format!("{:x}", Sha256::digest(&data));
-        lib.stage_package(&dir.0, &c, &data[..], &|_, _| {})?;
+        lib.stage_package(&dir.0, &c, &data[..], &|_, _| {}, None)?;
         let active = lib.engine(false).to_owned();
         assert!(active.is_file());
         let saved = fs::read(dir.0.join("library.json"))?;
         assert!(
-            lib.stage_package(&dir.0, &c, &data[..42], &|_, _| {})
+            lib.stage_package(&dir.0, &c, &data[..42], &|_, _| {}, None)
                 .is_err()
         );
         assert_eq!(active, lib.engine(false));
         assert_eq!(fs::read(dir.0.join("library.json"))?, saved);
+        Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn signed_historical_install_retains_offline_proof_and_launches()->Result<()> {
+        let Some(fixture)=std::env::var_os("WAYGATE_HISTORICAL_FIXTURE") else{return Ok(());};
+        let fixture=PathBuf::from(fixture);
+        let dir=scratch()?;
+        let mut lib=Library{root:dir.0.clone(),profiles:vec![Default::default()],..Default::default()};
+        if let Some(assets)=std::env::var_os("WAYGATE_OFFICIAL_ASSETS"){lib.assets=PathBuf::from(assets);}
+        for edition in ["nightly","light"] {
+            let bytes=fs::read(fixture.join(format!("{edition}.catalog")))?;
+            let feed=format!("recaver/stable/linux-x86_64/{edition}");
+            let c=verify(&bytes,engine_trust::public_key("stable")?,&feed,SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+            lib.profiles[0].choose_engine(if edition=="light"{crate::library::EngineProfile::Light}else{crate::library::EngineProfile::Nightly});
+            lib.stage_package(&dir.0,&c,File::open(fixture.join(format!("{edition}.zip")))?,&|_,_|{},Some(&bytes))?;
+            let light=edition=="light";
+            let path=lib.engine(light);
+            assert!(engine_trust::sidecar(path,engine_trust::CATALOG_SUFFIX).is_file());
+            assert!(engine_trust::sidecar(path,engine_trust::PACKAGE_SUFFIX).is_file());
+            assert!(lib.verified_engine_capabilities(light).is_ok());
+            assert_eq!(lib.selected_engine_trust_label(light)?,"Official Aevora signature");
+            assert!(lib.launch_engine_identity(light)?.1.is_none());
+            if !lib.assets.as_os_str().is_empty(){
+                let (_tx,rx)=std::sync::mpsc::channel();
+                let outcome=lib.launch(true,|event|{
+                    assert!(!matches!(event,crate::library::LaunchStatus::EngineTrustWarning(_)));
+                    if let crate::library::LaunchStatus::Message(m)=event {println!("{edition}: {m}");}
+                },rx)?;
+                assert_eq!(outcome,crate::library::LaunchOutcome::Closed);
+            }
+        }
         Ok(())
     }
     #[cfg(unix)]

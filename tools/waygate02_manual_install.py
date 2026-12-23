@@ -107,7 +107,7 @@ def run(exe, work, strict):
         ': > "$DOT_FIXTURE_ENTERED"\nexit 42\n',
         encoding="utf-8")
     good.chmod(0o700)
-    call("register-engine", str(good), ok=True)
+    call("register-engine", str(good), "--trust-exact", ok=True)
     registered = state()
     entry = registered["runtimes"]["registered"][0]
     assert Path(entry["path"]) == good and entry["sha256"] == hashlib.sha256(good.read_bytes()).hexdigest()

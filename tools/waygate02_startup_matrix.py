@@ -70,7 +70,7 @@ def exercise(launcher, work, mode):
     env.update(HOME=str(root), XDG_DATA_HOME=str(root / "data"),
                XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
                XDG_STATE_HOME=str(root / "state"), TMPDIR=str(root), WG_FIX_MODE=mode)
-    subprocess.run([launcher, "register-engine", exe], env=env, cwd=root,
+    subprocess.run([launcher, "register-engine", exe, "--trust-exact"], env=env, cwd=root,
                    text=True, capture_output=True, timeout=12, check=True)
     started = time.monotonic()
     r = subprocess.run([launcher, "smoke"], env=env, cwd=root, text=True,

@@ -9,6 +9,8 @@ import unittest
 import zipfile
 from unittest.mock import patch
 import desktop_release as pub
+import engine_identity as identity
+import hashlib
 
 
 class Publisher(unittest.TestCase):
@@ -41,12 +43,17 @@ class Publisher(unittest.TestCase):
             with patch.object(pub,"public",return_value=public):
                 for product,edition in [("recaver","light"),("waygate","launcher")]:
                     options = ["reserve",product,"--platform","linux-x86_64","--edition",edition,
-                               "--version","0.1.0","--build",1]
+                               "--version","0.1.0","--build",35]
                     self.assertEqual(run(*options)["sequence"],1)
                     with self.assertRaises(ValueError):
                         run(*options)
                 args=["recaver","--sequence",1]
-                run("package",*args,"--files",binary)
+                sidecar=binary.with_name(binary.name+identity.SUFFIX)
+                caps=dict(build="ReCaver 1.3 build35 (absolute 4754, fixture)",absoluteBuild=4754,variant="light",rcsp=1,explicitMods=True)
+                manifest=identity.create_manifest(caps,hashlib.sha256(binary.read_bytes()).hexdigest(),{},
+                    channel="beta",platform="linux",architecture="x86_64",edition="light",build=4754)
+                sidecar.write_bytes(identity.seal(manifest,key,public))
+                run("package",*args,"--files",binary,sidecar)
                 run("inspect",*args)
                 run("seal",*args,"--key",key)
                 with self.assertRaises(ValueError):

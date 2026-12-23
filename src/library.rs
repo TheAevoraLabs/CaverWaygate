@@ -33,11 +33,13 @@ pub(crate) enum LaunchStatus {
     Message(String),
     NativeWarning(NativeModWarning),
     EngineWarning(String),
+    EngineTrustWarning(String),
     LegacyDisplay(crate::swordfare::DisplayRequest),
 }
 pub(crate) enum SessionCommand {
     Stop,
     Continue,
+    TrustEngineExact,
     LegacySaveRiskAccepted,
     LegacySmokeTrustInstalledMods,
     LegacyDisplay { fullscreen: bool, resolution: crate::swordfare::Resolution },
@@ -1108,22 +1110,28 @@ impl Library {
             );
         }
         let light = choice == EngineProfile::Light;
-        let exe = self.engine(light);
-        if !exe.is_file() {
+        let configured = self.engine(light);
+        if !configured.is_file() {
             return Err("Drop the selected runtime into Waygate first".into());
         }
+        // The path passed to the process must be the actual verified executable,
+        // even if an older library registration used a relative path or symlink.
+        let resolved=configured.canonicalize()?;
+        let exe=resolved.as_path();
         let assets = &self.assets;
         let (identity, warning) = self.launch_engine_identity(light)?;
+        let manual_allowed=warning.is_some();
         if let Some(warning) = warning {
             if smoke { return Err(format!("Manual engine confirmation required: {warning}").into()); }
-            status(LaunchStatus::EngineWarning(warning));
+            status(LaunchStatus::EngineTrustWarning(warning));
             match controls.recv() {
                 Ok(SessionCommand::Continue) => {},
+                Ok(SessionCommand::TrustEngineExact) => self.remember_selected_engine(light,&identity)?,
                 Ok(_) => return Ok(LaunchOutcome::Cancelled),
                 Err(_) => return Err("Manual engine changed or lacks a recorded identity; explicit confirmation required.".into()),
             }
         }
-        let detected = self.launch_engine_capabilities(light, &identity);
+        let detected = self.launch_engine_capabilities(light, &identity, manual_allowed);
         let standalone_reason = match &detected {
             Err(err) => Some(format!("Could not establish Waygate protocol compatibility: {err}.")),
             Ok(_) if crate::assets::validate(assets).is_err() => Some("No shared resource directory is available.".into()),
@@ -1139,6 +1147,7 @@ impl Library {
                 Err(_) => return Err("Standalone execution requires explicit confirmation.".into()),
             }
             self.recheck_launch_identity(light, &identity)?;
+            if configured.canonicalize()?!=resolved {return Err("Engine path changed during approval".into());}
             let mut child = Command::new(exe).current_dir(exe.parent().ok_or("Engine has no parent directory")?).spawn()?;
             status(LaunchStatus::Message("Standalone process running (launcher protocol unavailable). Close it normally.".into()));
             loop {
@@ -1223,6 +1232,8 @@ impl Library {
                  exe.display(), d.display(), renderer.token(), assets.display())?;
         let mut startup_log = log.try_clone()?;
         let mut startup = crate::startup::Startup::default();
+        self.recheck_launch_identity(light, &identity)?;
+        if configured.canonicalize()?!=resolved {return Err("Engine path changed during verification".into());}
         let mut game = cmd
             .stderr(Stdio::piped())
             .stdin(Stdio::piped())
@@ -1602,6 +1613,9 @@ if [ -f hang ]; then exec sleep 30; fi
         lib.import(&exe)?;
         assert_eq!(lib.runtimes.registered.len(), 1);
         assert_eq!(lib.engine(false), exe.canonicalize()?);
+        let (registered,warning)=lib.launch_engine_identity(false)?;
+        assert!(warning.is_some());
+        lib.remember_selected_engine(false,&registered)?;
         assert!(lib.verified_engine_capabilities(false).is_ok());
         let saved: Library = serde_json::from_slice(&fs::read(root.join("library.json"))?)?;
         assert_eq!(saved.runtimes.registered[0].sha256, lib.runtimes.registered[0].sha256);
@@ -1647,7 +1661,7 @@ if [ -f hang ]; then exec sleep 30; fi
             let (tx, rx) = channel();
             let mut warned = false;
             let result = lib.launch(false, |event| match event {
-                LaunchStatus::EngineWarning(_) => {
+                LaunchStatus::EngineTrustWarning(_) => {
                     assert!(!marker.exists());
                     warned = true;
                     tx.send(if approve { SessionCommand::Continue } else { SessionCommand::Stop }).unwrap();
@@ -1668,7 +1682,7 @@ if [ -f hang ]; then exec sleep 30; fi
         }
         let (tx, rx) = channel();
         let error = lib.launch(false, |event| {
-            if let LaunchStatus::EngineWarning(_) = event {
+            if let LaunchStatus::EngineTrustWarning(_) = event {
                 fs::write(&exe, b"#!/bin/sh\n# Changed during approval\nexit 1").unwrap();
                 tx.send(SessionCommand::Continue).unwrap();
             }
@@ -1724,7 +1738,7 @@ if [ -f hang ]; then exec sleep 30; fi
         for allow in [false, true] {
             let (tx, rx) = channel();
             let outcome = lib.launch(false, |event| {
-                if let LaunchStatus::EngineWarning(_) = event {
+                if matches!(event,LaunchStatus::EngineWarning(_) | LaunchStatus::EngineTrustWarning(_)) {
                     tx.send(if allow { SessionCommand::Continue } else { SessionCommand::Stop }).unwrap();
                 }
             }, rx)?;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::library::{Library, Result, engine_command};
+use crate::engine_trust::{self, Capabilities, Official};
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,10 +33,12 @@ pub struct Engine {
     pub companion_sha256: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EngineIdentity {
-    executable: String,
+    pub(crate) executable: String,
     companion: Option<String>,
+    #[serde(default)]
+    pub(crate) companions: BTreeMap<String,String>,
 }
 
 fn hash(path: &Path) -> Result<String> {
@@ -81,25 +85,50 @@ pub(crate) fn verify_executable_format(path: &Path) -> Result<()> {
 
 fn engine_identity(path: &Path, require_companion: bool) -> Result<EngineIdentity> {
     verify_executable_format(path)?;
-    let companion = if cfg!(windows) {
-        let dll = path.with_file_name("SDL3.dll");
-        if !require_companion && !dll.exists() { None } else {
-            Some(hash(&dll).map_err(|e| format!("Engine companion SDL3.dll is unreadable: {e}"))?)
+    let path=path.canonicalize()?;
+    let mut companions=BTreeMap::new();
+    // Sibling loadable libraries belong to the exact local identity, not just
+    // a filename. Extra libraries beside a signed engine invalidate official trust.
+    for entry in std::fs::read_dir(path.parent().ok_or("Engine has no parent")?)? {
+        let entry=entry?;
+        let name=entry.file_name();
+        let Some(name)=name.to_str() else { continue; };
+        let normalized=if cfg!(windows) {name.to_ascii_lowercase()} else {name.to_owned()};
+        let library=if cfg!(windows) {normalized.ends_with(".dll")}
+                    else {normalized.ends_with(".so") || normalized.contains(".so.")};
+        if library {
+            if companions.insert(normalized,hash(&entry.path())?).is_some() {
+                return Err("Duplicate engine companion identity".into());
+            }
         }
-    } else { None };
-    Ok(EngineIdentity { executable: hash(path)?, companion })
+    }
+    let companion=companions.get("sdl3.dll").cloned();
+    if cfg!(windows) && require_companion && companion.is_none() {
+        return Err("Missing SDL3.dll companion".into());
+    }
+    Ok(EngineIdentity { executable: hash(&path)?, companion, companions })
 }
 pub(crate) fn identity(path: &Path) -> Result<EngineIdentity> {
     engine_identity(path, true)
 }
-pub fn probe(path: &Path) -> Result<(bool, bool)> {
-    capabilities(path).map(|(light, preflight, _, _)| (light, preflight))
+#[derive(Debug)]
+pub(crate) struct Detected {
+    pub light: bool,
+    pub capabilities: Capabilities,
+    pub description: Option<String>,
+    pub build: Option<u64>,
+    pub release_build: Option<u64>,
 }
-pub fn version(path: &Path) -> Option<String> {
-    capabilities(path).ok()?.3
+impl Detected {
+    fn result(self)->(bool,bool,bool,Option<String>){
+        (self.light,self.capabilities.native_mod_preflight,self.capabilities.startup_v1,self.description)
+    }
 }
-pub(crate) fn capabilities(path: &Path) -> Result<(bool, bool, bool, Option<String>)> {
-    let mut child = engine_command(path)
+// Only called after signed package/identity validation or explicit manual consent.
+pub(crate) fn capabilities(path: &Path) -> Result<Detected> {
+    let path=path.canonicalize()?;
+    let mut child = engine_command(&path)
+        .current_dir(path.parent().ok_or("Engine has no parent")?)
         .arg("--capabilities-json")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -158,13 +187,31 @@ pub(crate) fn capabilities(path: &Path) -> Result<(bool, bool, bool, Option<Stri
         Some("nightly") => false,
         _ => return Err("Unsupported ReCaver edition".into()),
     };
-    Ok((
-        light,
-        info["nativeModPreflight"] == true,
-        info["startupV1"] == true,
-        info["build"].as_str().map(str::to_owned),
-    ))
+    if info["platform"].as_str().is_some_and(|v|v!=std::env::consts::OS)
+        || info["architecture"].as_str().is_some_and(|v|v!=std::env::consts::ARCH) {
+        return Err("Engine capability platform/architecture mismatch".into());
+    }
+    let description=info["build"].as_str().map(str::to_owned);
+    let from_description=description.as_deref().and_then(engine_trust::build_number);
+    let numeric=info["absoluteBuild"].as_u64();
+    if numeric.is_some() && from_description.is_some() && numeric!=from_description {
+        return Err("Engine reported conflicting absolute build IDs".into());
+    }
+    let release_build=description.as_deref().and_then(engine_trust::release_build);
+    Ok(Detected {light, capabilities:serde_json::from_value(info.clone())?,
+        description,build:numeric.or(from_description),release_build})
 }
+pub(crate) fn verify_detected(info: &Detected, official: &Official)->Result<()> {
+    if info.light!=official.light || info.build.is_none_or(|n|n<engine_trust::MIN_OFFICIAL_BUILD) ||
+        official.build.is_some_and(|n|info.build!=Some(n)) ||
+        info.release_build!=Some(official.release_build) ||
+        official.capabilities.as_ref().is_some_and(|caps|caps!=&info.capabilities) ||
+        official.description.as_ref().is_some_and(|desc|Some(desc)!=info.description.as_ref()) {
+        return Err("Engine probe contradicts authenticated identity or capability metadata".into());
+    }
+    Ok(())
+}
+
 impl Library {
     pub fn engine(&self, light: bool) -> &Path {
         let i = light as usize;
@@ -186,6 +233,7 @@ impl Library {
         }).map(|e| EngineIdentity {
             executable: e.sha256.clone(),
             companion: e.companion_sha256.clone(),
+            companions: BTreeMap::new(),
         })
     }
 
@@ -193,47 +241,72 @@ impl Library {
         self.expected_engine_identity(light).map(|i| i.executable)
     }
 
-    fn selected_engine_is_managed(&self, light: bool) -> bool {
-        !self.runtimes.external && !self.runtimes.managed[light as usize].as_os_str().is_empty()
-    }
-
     /// Capture exact bytes before asking for consent; consent is only for that snapshot.
     pub(crate) fn launch_engine_identity(&self, light: bool) -> Result<(EngineIdentity, Option<String>)> {
         if !self.registration_current()? {
             return Err("Library changed in another session. Refresh Waygate before verifying.".into());
         }
-        let managed = self.selected_engine_is_managed(light);
-        let found = engine_identity(self.engine(light), managed)?;
-        let expected = self.expected_engine_identity(light);
-        let warning = match expected {
-            Some(expected) if expected == found => None,
-            _ if managed => Some("This managed engine does not match its recorded installation identity. Repair is recommended; continuing runs the current copy for this session without approving it as a catalog download.".into()),
-            Some(_) => Some("The manually selected engine executable or companion has changed since registration. Run this copy only if you trust it.".into()),
-            None => Some("The manually selected engine has no recorded identity. Run this copy only if you trust it.".into()),
+        let selected=self.engine(light);
+        let found = engine_identity(selected, false)?;
+        let proof=engine_trust::official(selected,&found);
+        let warning=match proof {
+            Ok(Some(official)) if official.light==light => None,
+            proof => {
+                let reason=match proof {
+                    Ok(Some(_))=>"Signed engine edition differs from selected slot".to_owned(),
+                    Ok(None)=>"No authenticated Aevora engine identity was found".to_owned(),
+                    Err(e)=>format!("Official engine authenticity could not be verified: {e}"),
+                };
+                if engine_trust::manually_approved(&self.root,selected,light,&found).unwrap_or(false) {
+                    None
+                } else {
+                    let changed=self.expected_engine_identity(light).is_some_and(|old|
+                        old.executable!=found.executable || old.companion!=found.companion);
+                    let previous=if changed {"Previously registered files changed. "} else {""};
+                    Some(format!("{previous}{reason}. SHA-256 {}…; {} companion(s). This is a manual trust decision, not official verification. Continue only if you trust the exact current files.",
+                        &found.executable[..12],found.companions.len()))
+                }
+            }
         };
         Ok((found, warning))
     }
 
+    pub(crate) fn selected_engine_trust_label(&self,light:bool)->Result<&'static str>{
+        let path=self.engine(light);
+        let id=engine_identity(path,false)?;
+        if engine_trust::official(path,&id).ok().flatten().is_some_and(|m|m.light==light) {
+            Ok("Official Aevora signature")
+        }else if engine_trust::manually_approved(&self.root,path,light,&id)? {
+            Ok("Manually trusted exact copy")
+        }else {Ok("Unverified manual engine")}
+    }
+
+    pub(crate) fn remember_selected_engine(&self, light:bool, accepted:&EngineIdentity)->Result<()> {
+        self.recheck_launch_identity(light,accepted)?;
+        engine_trust::remember_manual(&self.root,self.engine(light),light,accepted)
+    }
+
     pub(crate) fn recheck_launch_identity(&self, light: bool, accepted: &EngineIdentity) -> Result<()> {
-        if engine_identity(self.engine(light), self.selected_engine_is_managed(light))? != *accepted
+        if engine_identity(self.engine(light), false)? != *accepted
             || !self.registration_current()? {
             return Err("Engine or registration changed during approval. Refresh and try again.".into());
         }
         Ok(())
     }
 
-    pub(crate) fn launch_engine_capabilities(&self, light: bool, accepted: &EngineIdentity) -> Result<(bool, bool, bool, Option<String>)> {
+    pub(crate) fn launch_engine_capabilities(&self, light: bool, accepted: &EngineIdentity, allow_manual: bool) -> Result<(bool, bool, bool, Option<String>)> {
         let selected = self.engine(light);
-        let managed = self.selected_engine_is_managed(light);
-        if engine_identity(selected, managed)? != *accepted || !self.registration_current()? {
-            return Err("Engine or registration changed during approval. Refresh and try again.".into());
+        self.recheck_launch_identity(light,accepted)?;
+        let official=engine_trust::official(selected,accepted).ok().flatten().filter(|m|m.light==light);
+        if official.is_none() && !allow_manual &&
+            !engine_trust::manually_approved(&self.root,selected,light,accepted).unwrap_or(false) {
+            return Err("Engine trust changed before capability verification; explicit manual approval required".into());
         }
-        let info = capabilities(selected)?;
-        if info.0 != light { return Err("Detected edition differs from selected engine slot".into()); }
-        if engine_identity(selected, managed)? != *accepted || !self.registration_current()? {
-            return Err("Engine or registration changed during verification. Refresh and try again.".into());
-        }
-        Ok(info)
+        let info=capabilities(selected)?;
+        if info.light!=light {return Err("Detected edition differs from selected engine slot".into());}
+        if let Some(proof)=official {verify_detected(&info,&proof)?;}
+        self.recheck_launch_identity(light,accepted)?;
+        Ok(info.result())
     }
 
     pub(crate) fn verified_engine_capabilities(
@@ -241,15 +314,14 @@ impl Library {
     ) -> Result<(bool, bool, bool, Option<String>)> {
         let (found, warning) = self.launch_engine_identity(light)?;
         if let Some(warning) = warning { return Err(warning.into()); }
-        self.launch_engine_capabilities(light, &found)
+        self.launch_engine_capabilities(light, &found, false)
     }
 
     pub(crate) fn inspect_selected_engine(&self, light: bool) -> Result<(bool, bool, bool, Option<String>, Option<String>)> {
         let (found, warning) = self.launch_engine_identity(light)?;
-        // User explicitly requested a diagnostic probe. Do not require an old
-        // checksum to match, and do not change registered identity.
-        let (edition, preflight, structured, version) = self.launch_engine_capabilities(light, &found)?;
-        Ok((edition, preflight, structured, version, warning))
+        if let Some(warning)=warning {return Err(format!("{warning} Use Play to approve this exact copy before probing.").into());}
+        let (edition, preflight, structured, version) = self.launch_engine_capabilities(light, &found, false)?;
+        Ok((edition, preflight, structured, version, None))
     }
 
     fn bind_external(&mut self, light: bool, path: PathBuf) {
@@ -274,14 +346,14 @@ impl Library {
     pub fn register(&mut self, path: &Path) -> Result<()> {
         let path = path.canonicalize()?;
         let expected = engine_identity(&path, false)?;
-        let (light, preflight, detection_warning) = match probe(&path) {
-            Ok((light, preflight)) => (light, preflight, None),
-            Err(e) => {
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                let light = if stem.contains("light") { true }
-                    else if stem.contains("nightly") { false }
-                    else { self.profile().light };
-                (light, false, Some(e.to_string()))
+        // Registration itself is read-only: a drop/import must not run unknown code.
+        let (light, preflight, detection_warning) = match engine_trust::official(&path,&expected) {
+            Ok(Some(official)) => (official.light,official.capabilities.as_ref().is_some_and(|c|c.native_mod_preflight),None),
+            proof => {
+                let stem=path.file_stem().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
+                let light=if stem.contains("light"){true}else if stem.contains("nightly"){false}else{self.profile().light};
+                let warning=match proof {Err(e)=>e.to_string(),_=>"Manual engine: capability detection deferred until explicit trust".into()};
+                (light,false,Some(warning))
             }
         };
         if engine_identity(&path, false)? != expected { return Err("Engine changed during registration".into()); }

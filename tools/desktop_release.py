@@ -19,6 +19,7 @@ sys.path.insert(0, str(ANDROID))
 from github_delivery import (API, PAGES, REPOSITORY, GitHubAssetRedirects, NoRedirects,
                              gh, github_release, verified_catalog, verify_apk_bytes)
 from release import signed_envelope
+from engine_identity import SUFFIX, verify_identity
 
 
 def require(ok, reason):
@@ -26,7 +27,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def inspect(path, spec):
+def inspect(path, spec, require_identity=False):
     require(0 < path.stat().st_size <= 384 << 20, "Invalid package size")
     name = "waygate" if spec["product"] == "waygate" else "ReCaver-" + spec["edition"]
     windows = spec["platform"] == "windows-x86_64"
@@ -39,7 +40,7 @@ def inspect(path, spec):
         require(len(names) == len(z.infolist()) <= 20 and required <= names, "Missing or duplicate files")
         require(sum(f.file_size for f in z.infolist()) <= 768 << 20, "Package too large")
         for f in z.infolist():
-            require(f.filename in required or re.fullmatch(r"LICENSE[\w.-]*\.txt", f.filename),
+            require(f.filename in required or (spec["product"]=="recaver" and f.filename==name+SUFFIX) or re.fullmatch(r"LICENSE[\w.-]*\.txt", f.filename),
                     "Unexpected file " + f.filename)
             require(f.file_size and (f.external_attr >> 16) & 0o170000 != 0o120000, "Empty file or link")
         with z.open(name) as f:
@@ -50,6 +51,17 @@ def inspect(path, spec):
             else:
                 require(head[:6] == b"\x7fELF\x02\x01" and head[18:20] == b">\0", "Expected x64 ELF")
         require(z.testzip() is None, "Bad ZIP CRC")
+        if spec["product"]=="recaver":
+            sidecar=name+SUFFIX
+            if sidecar in names:
+                companions={}
+                if windows:
+                    companions["sdl3.dll"]=hashlib.sha256(z.read("SDL3.dll")).hexdigest()
+                verify_identity(z.read(sidecar),public(spec["channel"]),channel=spec["channel"],
+                    platform="windows" if windows else "linux",architecture="x86_64",edition=spec["edition"],
+                    release_build=spec["build"],executable_sha=hashlib.sha256(z.read(name)).hexdigest(),companions=companions)
+            else:
+                require(not require_identity,"New ReCaver packages require a signed engine identity sidecar")
     with path.open("rb") as f:
         return dict(sha256=hashlib.file_digest(f, "sha256").hexdigest(), size=path.stat().st_size)
 
@@ -165,7 +177,7 @@ def main():
                 with zipfile.ZipFile(temp,"w",compression=zipfile.ZIP_DEFLATED) as z:
                     for p in a.files:
                         z.write(p,p.name)
-                c.update(inspect(temp,c))
+                c.update(inspect(temp,c,require_identity=True))
                 temp.replace(a.ledger.parent/(c["sha256"]+".zip"))
             elif a.action=="inspect":
                 require(inspect(a.ledger.parent/(c["sha256"]+".zip"),c)["sha256"]==c["sha256"],"Changed ZIP")

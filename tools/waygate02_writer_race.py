@@ -41,32 +41,39 @@ def run(exe, d, interruption=False, reverse=False):
             for _ in range(96):
                 out.write(block)
     if reverse:
-        entered, resume = d / "probe-entered", d / "resume-probe"
-        env.update(WG_FIX_ENTERED=str(entered), WG_FIX_RESUME=str(resume))
-        probe.write_text(
-            "#!/bin/sh\n"
-            ': > "$WG_FIX_ENTERED"\n'
-            'while [ ! -e "$WG_FIX_RESUME" ]; do sleep 0.01; done\n'
-            "printf '%s\\n' "
-            "'{\"rcsp\":1,\"explicitMods\":true,\"variant\":\"nightly\"}'\n",
-            encoding="utf-8",
-        )
+        entered = d / "probe-entered"
+        env["WG_FIX_ENTERED"] = str(entered)
+        probe.write_text('#!/bin/sh\n: > "$WG_FIX_ENTERED"\nexit 0\n', encoding="utf-8")
+        # A sparse, valid manual wrapper provides a deterministic hash window
+        # without running any unknown code or consuming disk space.
+        os.truncate(probe, 256 << 20)
         registrar = subprocess.Popen([exe, "register-engine", probe], cwd=d, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             deadline = time.monotonic() + 5
-            while not entered.is_file():
+            fd_dir = Path(f"/proc/{registrar.pid}/fd")
+            while True:
                 if registrar.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError("Could not observe engine capability probe")
-                time.sleep(.005)
+                    raise RuntimeError("Could not observe engine identity hashing")
+                try:
+                    hashing = any(f.resolve() == probe for f in fd_dir.iterdir())
+                except FileNotFoundError:
+                    hashing = False
+                if hashing:
+                    os.kill(registrar.pid, signal.SIGSTOP)
+                    pid, status = os.waitpid(registrar.pid, os.WUNTRACED)
+                    assert pid == registrar.pid and os.WIFSTOPPED(status)
+                    break
+                time.sleep(.001)
             assert json.loads(library.read_text()) == original
             imported = subprocess.run([exe, "import", package], cwd=d, env=env,
                                       capture_output=True, text=True, timeout=20)
             imported.check_returncode()
             selected = Path(json.loads(library.read_text())["assets"]).resolve()
             assert selected.is_relative_to(d) and (selected / "menu.scene").read_bytes() == b"new menu"
-            resume.touch()
+            os.kill(registrar.pid, signal.SIGCONT)
             out, err = registrar.communicate(timeout=8)
+            assert not entered.exists(), "registration executed an untrusted probe"
             conflicted = registrar.returncode != 0
             if conflicted:
                 assert "Library changed in another session" in err, (out, err)
@@ -88,7 +95,6 @@ def run(exe, d, interruption=False, reverse=False):
                 print("PASS: engine registration and intervening asset selection both persisted")
             return 0
         finally:
-            resume.touch(exist_ok=True)
             if registrar.poll() is None:
                 registrar.kill()
                 registrar.communicate(timeout=5)
@@ -155,7 +161,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("launcher", type=Path)
     order = p.add_mutually_exclusive_group()
-    order.add_argument("--reverse", action="store_true", help="Commit the asset selection while the engine probe is in flight")
+    order.add_argument("--reverse", action="store_true", help="Commit the asset selection while the engine identity hash is in flight")
     order.add_argument("--interrupt", action="store_true", help="Kill only the isolated importer before activation and retry")
     a = p.parse_args()
     if sys.platform != "linux":

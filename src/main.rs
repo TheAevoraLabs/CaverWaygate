@@ -12,6 +12,7 @@ mod assets;
 mod desktop;
 mod engine_settings;
 mod engines;
+mod engine_trust;
 mod horizon;
 mod library;
 mod legacy_display;
@@ -81,9 +82,29 @@ fn run() -> Result<()> {
                 args.next().ok_or("Expected trusted executable path")?
             ))?
         ),
-        Some("register-engine") => lib.register(&std::path::PathBuf::from(
-            args.next().ok_or("Expected trusted executable path")?,
-        ))?,
+        Some("register-engine") => {
+            let path=std::path::PathBuf::from(args.next().ok_or("Expected executable path")?);
+            let trust=match args.next().as_deref().and_then(|s|s.to_str()) {
+                None=>false,
+                Some("--trust-exact") if args.next().is_none()=>true,
+                _=>return Err("Expected: register-engine PATH [--trust-exact]".into())
+            };
+            lib.register(&path)?;
+            if trust {
+                let light=lib.profile().light;
+                let (identity,_)=lib.launch_engine_identity(light)?;
+                lib.remember_selected_engine(light,&identity)?;
+            }
+        },
+        Some("trust-engine") => {
+            if args.next().as_deref()!=Some(std::ffi::OsStr::new("--trust-exact")) || args.next().is_some() {
+                return Err("Expected: trust-engine --trust-exact (selected engine; explicitly approves current executable and companions)".into());
+            }
+            let light=lib.profile().light;
+            let (identity,_)=lib.launch_engine_identity(light)?;
+            lib.remember_selected_engine(light,&identity)?;
+            println!("Exact engine copy manually trusted; this is not an official signature.");
+        },
         Some("smoke-swordfare-profile") => {
             let trust = match args.next().as_deref().and_then(|s| s.to_str()) {
                 None => false,
@@ -121,7 +142,8 @@ fn run() -> Result<()> {
         Some("verify-engine") => {
             let (light, preflight, structured, version, integrity_warning) = lib.inspect_selected_engine(lib.profile().light)?;
             println!("{}", serde_json::json!({"light":light,"version":version,"nativePreflight":preflight,
-                "structuredStartup":structured,"integrityWarning":integrity_warning}));
+                "structuredStartup":structured,"integrityWarning":integrity_warning,
+                "trust":lib.selected_engine_trust_label(lib.profile().light)?}));
         }
         Some("verify-assets") => println!("{}", lib.verify_assets()?),
         Some("register-assets") => {
