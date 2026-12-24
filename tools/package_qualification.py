@@ -122,7 +122,7 @@ def archive(args):
                 with z.open(name) as f:
                     assert hashlib.file_digest(f,"sha256").hexdigest() == sha
         os.link(temp,final)  # no overwrite even if a concurrent operator creates it
-    print(json.dumps({"package":str(final),"size":final.stat().st_size,"sha256":digest(final),**source},indent=2))
+    print(json.dumps({"package":str(final),"size":final.stat().st_size,"package_sha256":digest(final),**source},indent=2))
 
 
 def main():
