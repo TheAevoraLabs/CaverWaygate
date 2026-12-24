@@ -42,8 +42,27 @@ fn main() {
         .parse::<u64>()
         .unwrap();
     println!("cargo:rerun-if-env-changed=WAYGATE_DISTRIBUTION");
+    println!("cargo:rerun-if-env-changed=WAYGATE_BUNDLED_SWORDF");
+    println!("cargo:rustc-check-cfg=cfg(waygate_bundled_swordfare)");
     let distribution = env::var("WAYGATE_DISTRIBUTION").unwrap_or_else(|_| "local".into());
     assert!(matches!(distribution.as_str(), "local" | "stable" | "beta"));
+    let linux_legacy = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var_os("CARGO_FEATURE_LEGACY_SWORDFARE").is_some();
+    if linux_legacy {
+        if let Some(path) = env::var_os("WAYGATE_BUNDLED_SWORDF") {
+            let path = fs::canonicalize(path).expect("qualified Swordfare runner");
+            let bytes = fs::read(&path).expect("read qualified Swordfare runner");
+            assert!(bytes.len() >= 64 && bytes.len() <= 32 * 1024 * 1024
+                && bytes[..6] == *b"\x7fELF\x02\x01" && bytes[18..20] == *b">\0",
+                "Swordfare runner must be a bounded x86_64 ELF");
+            println!("cargo:rerun-if-changed={}", path.display());
+            println!("cargo:rustc-env=WAYGATE_BUNDLED_SWORDF={}", path.display());
+            println!("cargo:rustc-cfg=waygate_bundled_swordfare");
+        } else {
+            assert_eq!(distribution, "local",
+                "Official Linux Legacy builds require the exact qualified WAYGATE_BUNDLED_SWORDF");
+        }
+    }
     println!("cargo:rustc-env=WAYGATE_BUILD={release}");
     println!("cargo:rustc-env=WAYGATE_ABSOLUTE={absolute}");
     println!("cargo:rustc-env=WAYGATE_DISTRIBUTION={distribution}");

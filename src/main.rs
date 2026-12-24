@@ -20,6 +20,7 @@ mod legacy_display;
 mod scenery;
 mod store;
 mod swordfare;
+mod swordfare_runner;
 mod ui;
 mod update;
 use library::*;
@@ -50,7 +51,8 @@ fn run() -> Result<()> {
                 "build":env!("WAYGATE_BUILD").parse::<u64>()?,
                 "absolute":env!("WAYGATE_ABSOLUTE").parse::<u64>()?,
                 "distribution":env!("WAYGATE_DISTRIBUTION"),"target":env!("WAYGATE_TARGET"),
-                "legacySwordfare":swordfare::available()
+                "legacySwordfare":swordfare::available(),
+                "swordfareRunnerSha256":swordfare_runner::bundled_digest()
             })
         );
         return Ok(());

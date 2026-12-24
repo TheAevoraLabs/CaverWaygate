@@ -366,7 +366,9 @@ fn launch_profile(
     if !menu.is_file() { return Err("Import the shared Swordigo game assets into Waygate first".into()); }
     let here = std::env::current_exe()?;
     let directory = here.parent().ok_or("No Waygate executable directory")?;
-    let runner = sidecar(directory, "swordfare-runner")?;
+    let runner = match crate::swordfare_runner::resolve(directory)? {
+        Some(verified) => verified, None => sidecar(directory, "swordfare-runner")?,
+    };
     let marker_name = if experimental { ".swordfare-experimental-v1" } else { ".swordfare-profile-v1" };
     if state.exists() {
         let marker = state.join(marker_name);

@@ -69,6 +69,8 @@ def archive(args):
         expected, release, target, not windows
     ) or meta.get("product") != "waygate" or not isinstance(meta.get("absolute"), int) or meta["absolute"] <= 0:
         raise ValueError("Incorrect candidate identity")
+    if not windows and release >= 7 and meta.get("swordfareRunnerSha256") != digest(args.runner):
+        raise ValueError("Manual ZIP runner differs from the release executable's embedded runner")
     # The pinned dependency graph is unchanged since 0.2.1. Preserve the
     # verified notice bundle from the earlier full qualification package.
     with zipfile.ZipFile(args.prior_notices) as prior:
@@ -90,7 +92,7 @@ def archive(args):
                              if windows else "Keep executable swordfare-runner beside waygate for Linux Legacy.\n"
                              "Legacy requires SDL3 3.2+, EGL/GLES1, OpenAL Soft, mpg123 and zlib.\n")
                           + qualification + "\n"
-                          "Not an automatic updater payload. ECHO guest plugin integration remains experimental.\n").encode()
+                          "Complete manual installation ZIP; automatic updates separately transport the embedded runner. ECHO guest plugin integration remains experimental.\n").encode()
     source = {"source_commit": version, "metadata": meta, "qualification": qualification,
               "sha256": {name: digest(path) for name,path in names.items()}}
     docs["SOURCE.txt"] = (json.dumps(source, indent=2, sort_keys=True)+"\n").encode()
