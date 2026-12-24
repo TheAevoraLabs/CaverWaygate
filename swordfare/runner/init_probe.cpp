@@ -65,6 +65,7 @@ constexpr Word jni_text_scratch = 0x29700000;
 constexpr Word jni_gates = GuestMachine::import_begin + 0x4000;
 constexpr Word vm_gates = GuestMachine::import_begin + 0x5000;
 constexpr Word sre_subscribe_gate = GuestMachine::import_begin + 0x6000;
+constexpr Word sre_telemetry_gate = GuestMachine::import_begin + 0x6008;
 constexpr Word io_base = 0x29001000;
 constexpr Word environment_base = 0x29002000;
 // Guest configuration only. These values never come from the launcher or
@@ -613,7 +614,8 @@ public:
                         if (row.get()!=' ' || !std::getline(row,step.text) ||
                             !swordfare::runner::TextEntry::valid(step.text)) return false;
                     } else if (step.op!="select-all" && step.op!="backspace" &&
-                               step.op!="enter" && step.op!="escape") return false;
+                               step.op!="enter" && step.op!="escape" &&
+                               step.op!="f3" && step.op!="shift-f3" && step.op!="ctrl-f3") return false;
                     keys_replay.push_back(std::move(step));
                 }
                 if (!in.eof() || keys_replay.empty()) return false;
@@ -643,10 +645,18 @@ public:
                 }
                 while (key_next<keys_replay.size() && keys_replay[key_next].frame==frame) {
                     const auto& key=keys_replay[key_next++];
+                    if (key.op=="f3" || key.op=="shift-f3" || key.op=="ctrl-f3") {
+                        const SDL_Keymod mod = key.op=="shift-f3" ? SDL_KMOD_SHIFT
+                                             : key.op=="ctrl-f3"  ? SDL_KMOD_CTRL : 0;
+                        handle_f3_key(SDLK_F3, true, mod);
+                        continue;
+                    }
                     if (key.op=="key-down" || key.op=="key-up") {
                         const auto code=SDL_GetKeyFromName(key.text.c_str());
-                        if (code==SDLK_UNKNOWN || !desktop_key(base,0,SDL_SCANCODE_UNKNOWN,code,
-                                                               key.op=="key-down",0)) return false;
+                        if (code==SDLK_UNKNOWN) return false;
+                        if (handle_f3_key(code, key.op=="key-down", 0)) continue;
+                        if (!desktop_key(base,0,SDL_SCANCODE_UNKNOWN,code,
+                                         key.op=="key-down",0)) return false;
                         continue;
                     }
                     if (!text_entry.active()) {
@@ -667,7 +677,7 @@ public:
                 }
                 const auto after_input=std::chrono::steady_clock::now();
                 times.input=elapsed_ms(start,after_input);
-                if (!can_draw_frame(base,1.0f/60.0f,profile?&times:nullptr,pc_profile?frame:SIZE_MAX)) return false;
+                if (!can_draw_frame(base,1.0f/60.0f,&times,pc_profile?frame:SIZE_MAX)) return false;
                 const auto before_swap=std::chrono::steady_clock::now();
                 if (frame + 1 < frames) {
                     std::string error;
@@ -677,6 +687,7 @@ public:
                 const auto end=std::chrono::steady_clock::now();
                 times.present=elapsed_ms(before_swap,end);
                 times.total=elapsed_ms(start,end);
+                record_frame_timing(times);
                 if(profile) samples.push_back(times);
             }
             if(profile && android) {
@@ -1891,6 +1902,7 @@ public:
                      <<" drawable="<<w<<'x'<<h<<" preset="<<display_resolution<<std::endl;
         };
         while (!quit) {
+            const auto frame_start=Clock::now();
             std::error_code stop_error;
             if (stop_file && std::filesystem::exists(stop_file,stop_error)) break;
             if (!minimized) apply_display_command();
@@ -1922,6 +1934,7 @@ public:
                 } else if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
                            event.key.windowID == window && !event.key.repeat && !minimized) {
                     const bool pressed=event.type==SDL_EVENT_KEY_DOWN;
+                    if (handle_f3_key(event.key.key, pressed, event.key.mod)) continue;
                     if (pressed && event.key.key==SDLK_F10) {
                         const std::array<unsigned,4> scales{100,85,70,55};
                         const auto next=[](const auto& options,unsigned current) {
@@ -2048,15 +2061,23 @@ public:
                 SDL_Delay(16);
                 continue;
             }
+            const auto after_input=Clock::now();
             if (pixel_w!=last_width || pixel_h!=last_height) {
                 if (!cancel_input() || !resize(base) || !context->RenderSize(last_render_w,last_render_h)) return false;
                 last_width=pixel_w; last_height=pixel_h;
             }
-            if (!can_draw_frame(base,elapsed)) return false;
+            FrameTimes times{};
+            times.input=elapsed_ms(frame_start,after_input);
+            if (!can_draw_frame(base,elapsed,&times)) return false;
+            const auto before_swap=Clock::now();
             if (!context->Swap(error)) {
                 if (!error.empty()) std::cerr << "display swap: " << error << '\n';
                 return false;
             }
+            const auto after_swap=Clock::now();
+            times.present=elapsed_ms(before_swap,after_swap);
+            times.total=elapsed_ms(frame_start,after_swap);
+            record_frame_timing(times);
             SDL_Delay(1);
         }
         return clear_desktop_inputs();
@@ -2151,6 +2172,123 @@ public:
     bool tablet_hud = true,experimental_guest=false,first_viewport=true;
     swordfare::runner::TextEntry text_entry;
     Word text_opened=0,text_changed=0,text_finished=0;
+
+    std::uint32_t f3_mode = SWORDF_F3_OFF_V1;
+    std::uint32_t orig_debug_toggle_seq = 0;
+    std::uint32_t enabled_mod_count = 0;
+    std::uint64_t guest_mapped_bytes = 0;
+    std::string stock_sha256_prefix, stock_build_id_prefix;
+    std::array<FrameTimes, SWORDF_TELEMETRY_MAX_SAMPLES_V1> telemetry_ring{};
+    std::size_t telemetry_ring_head = 0, telemetry_ring_count = 0;
+    float telemetry_smoothed_fps = 0.0f;
+
+    bool handle_f3_key(SDL_Keycode key, bool down, SDL_Keymod mod) {
+        if (key != SDLK_F3) return false;
+        if (!down) return true;
+        const bool shift = (mod & SDL_KMOD_SHIFT) != 0;
+        const bool ctrl = (mod & SDL_KMOD_CTRL) != 0;
+        const bool alt_gui = (mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
+        if (!alt_gui) {
+            if (ctrl && !shift) {
+                ++orig_debug_toggle_seq;
+            } else if (shift && !ctrl) {
+                f3_mode = (f3_mode == SWORDF_F3_EXPANDED_V1)
+                        ? SWORDF_F3_COMPACT_V1 : SWORDF_F3_EXPANDED_V1;
+            } else if (!ctrl && !shift) {
+                f3_mode = (f3_mode == SWORDF_F3_OFF_V1)
+                        ? SWORDF_F3_COMPACT_V1 : SWORDF_F3_OFF_V1;
+            }
+        }
+        return true;
+    }
+
+    void record_frame_timing(const FrameTimes& t) {
+        telemetry_ring[telemetry_ring_head] = t;
+        telemetry_ring_head = (telemetry_ring_head + 1) % telemetry_ring.size();
+        if (telemetry_ring_count < telemetry_ring.size()) ++telemetry_ring_count;
+        if (t.total > 0.05) {
+            const float inst = static_cast<float>(1000.0 / t.total);
+            telemetry_smoothed_fps = telemetry_smoothed_fps <= 0.0f
+                ? inst : (telemetry_smoothed_fps * 0.9f + inst * 0.1f);
+        }
+    }
+
+    SwordfareTelemetrySnapshotV1 build_telemetry_snapshot() const {
+        SwordfareTelemetrySnapshotV1 snap{};
+        snap.struct_size = sizeof(SwordfareTelemetrySnapshotV1);
+        snap.version = SWORDF_TELEMETRY_VERSION_V1;
+        snap.f3_mode = f3_mode;
+        snap.orig_debug_toggle_seq = orig_debug_toggle_seq;
+        if (context) {
+            if (context->IsFullscreen()) snap.flags |= SWORDF_TELEMETRY_FLAG_FULLSCREEN;
+            if (context->DesktopCompatibility()) snap.flags |= SWORDF_TELEMETRY_FLAG_DESKTOP_GL;
+            int rw = 0, rh = 0, dw = 0, dh = 0;
+            if (context->RenderSize(rw, rh)) {
+                snap.render_width = static_cast<std::uint32_t>(std::max(0, rw));
+                snap.render_height = static_cast<std::uint32_t>(std::max(0, rh));
+            }
+            if (context->DrawableSize(dw, dh)) {
+                snap.drawable_width = static_cast<std::uint32_t>(std::max(0, dw));
+                snap.drawable_height = static_cast<std::uint32_t>(std::max(0, dh));
+            }
+            snap.render_scale_pct = context->RenderScale();
+            snap.view_zoom = static_cast<float>(context->ViewZoom()) / 100.0f;
+            const std::string ren = context->DesktopCompatibility() ? "GLES1 (Desktop GL)" : "GLES1 (Mesa)";
+            std::snprintf(snap.renderer_name, sizeof(snap.renderer_name), "%s", ren.c_str());
+        }
+        if (telemetry_ring_count > 0) {
+            snap.flags |= SWORDF_TELEMETRY_FLAG_HAS_TIMINGS;
+            snap.host_fps = telemetry_smoothed_fps;
+            const std::size_t newest_idx = (telemetry_ring_head + telemetry_ring.size() - 1) % telemetry_ring.size();
+            const auto& newest = telemetry_ring[newest_idx];
+            snap.frame_time_ms = static_cast<float>(newest.total);
+            snap.input_ms = static_cast<float>(newest.input);
+            snap.update_ms = static_cast<float>(newest.update);
+            snap.draw_ms = static_cast<float>(newest.draw);
+            snap.present_ms = static_cast<float>(newest.present);
+            snap.total_ms = static_cast<float>(newest.total);
+
+            std::array<float, SWORDF_TELEMETRY_MAX_SAMPLES_V1> sorted{};
+            double sum = 0.0;
+            float worst = 0.0f;
+            std::size_t missed = 0;
+            const std::size_t oldest = (telemetry_ring_count == telemetry_ring.size())
+                ? telemetry_ring_head : 0;
+            for (std::size_t i = 0; i < telemetry_ring_count; ++i) {
+                const std::size_t idx = (oldest + i) % telemetry_ring.size();
+                const float ms = static_cast<float>(telemetry_ring[idx].total);
+                snap.frame_samples_ms[i] = ms;
+                sorted[i] = ms;
+                sum += ms;
+                if (ms > worst) worst = ms;
+                if (ms > 16.67f) ++missed;
+            }
+            std::sort(sorted.begin(), sorted.begin() + telemetry_ring_count);
+            snap.sample_count = static_cast<std::uint32_t>(telemetry_ring_count);
+            snap.mean_ms = static_cast<float>(sum / static_cast<double>(telemetry_ring_count));
+            snap.p95_ms = sorted[(telemetry_ring_count - 1) * 95 / 100];
+            snap.p99_ms = sorted[(telemetry_ring_count - 1) * 99 / 100];
+            snap.worst_ms = worst;
+            snap.missed_budget_pct = 100.0f * static_cast<float>(missed) / static_cast<float>(telemetry_ring_count);
+        }
+        snap.enabled_mod_count = enabled_mod_count;
+        snap.active_hook_count = static_cast<std::uint32_t>(gameplay_hooks.installed());
+        snap.sre_callback_count = static_cast<std::uint32_t>(sre_hooks.size());
+        snap.guest_anonymous_bytes = static_cast<std::uint64_t>(guest.anonymous_bytes());
+        snap.guest_mapped_bytes = guest_mapped_bytes;
+#if defined(__x86_64__)
+        std::snprintf(snap.host_arch, sizeof(snap.host_arch), "x86_64");
+#elif defined(__aarch64__)
+        std::snprintf(snap.host_arch, sizeof(snap.host_arch), "arm64");
+#else
+        std::snprintf(snap.host_arch, sizeof(snap.host_arch), "unknown");
+#endif
+        std::snprintf(snap.guest_arch, sizeof(snap.guest_arch), "arm64");
+        std::snprintf(snap.backend_name, sizeof(snap.backend_name), "Dynarmic JIT");
+        std::snprintf(snap.elf_sha256_prefix, sizeof(snap.elf_sha256_prefix), "%s", stock_sha256_prefix.c_str());
+        std::snprintf(snap.elf_build_id_prefix, sizeof(snap.elf_build_id_prefix), "%s", stock_build_id_prefix.c_str());
+        return snap;
+    }
 };
 
 using swordfare::loader::Plan;
@@ -2198,7 +2336,12 @@ bool prepare_and_initialize(Plan& image, Probe& runtime, bool with_jni,
                                       {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
                                       region.bytes.data(),region.bytes.size()))
             throw std::runtime_error("could not map prepared guest region");
+        runtime.guest_mapped_bytes += region.bytes.size();
     }
+    if (!image.stock_sha256.empty())
+        runtime.stock_sha256_prefix = image.stock_sha256.substr(0, 12);
+    if (!image.stock_build_id.empty())
+        runtime.stock_build_id_prefix = image.stock_build_id.substr(0, 12);
     if (!runtime.guest_dladdr.add_mapped_module(image, "libswordigo.so"))
         throw std::runtime_error("could not catalog loaded stock guest image");
     runtime.image_base=image.base;
@@ -2242,6 +2385,17 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
         return guest.write_register(0,runtime.sre_hooks.subscribe(
             static_cast<std::uint32_t>(guest.read_register(0)), guest.read_register(1)));
     })) return false;
+    if (!runtime.guest.bind_import(sre_telemetry_gate,[&runtime](GuestMachine& guest) {
+        const Word out_ptr = guest.read_register(0);
+        const std::uint32_t out_size = static_cast<std::uint32_t>(guest.read_register(1));
+        if (!out_ptr || (out_ptr % 4) != 0 || out_size < 8 ||
+            out_size > sizeof(SwordfareTelemetrySnapshotV1))
+            return guest.write_register(0, SWORDF_SRE_INVALID_V1);
+        const auto snap = runtime.build_telemetry_snapshot();
+        if (!guest.write(out_ptr, &snap, out_size))
+            return guest.write_register(0, SWORDF_SRE_INVALID_V1);
+        return guest.write_register(0, SWORDF_SRE_OK_V1);
+    })) return false;
     if (!runtime.gameplay_hooks.configure(stock,plans)) return false;
     const auto order=swordfare::loader::link_modules(modules,
         [](std::string_view name) {
@@ -2253,6 +2407,7 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
         [&](const Import& imp)->std::optional<Word> {
             if (imp.type==2) {
                 if (imp.name=="swordfare_sre_subscribe_v1") return sre_subscribe_gate;
+                if (imp.name=="swordfare_sre_get_telemetry_v1") return sre_telemetry_gate;
                 if (const auto hook=runtime.gameplay_hooks.resolve(imp.name)) return hook;
             }
             if (const auto stock_export=runtime.gameplay_hooks.stock_symbol(imp.name,imp.type)) return stock_export;
@@ -2270,11 +2425,13 @@ bool load_guest_plugins(const char* directory,const char* single,Probe& runtime,
                 runtime.pthreads.dispatch(imp.name).has_value();
             return allowed ? runtime.resolve(imp) : std::nullopt;
         },true);
+    runtime.enabled_mod_count = static_cast<std::uint32_t>(plans.size());
     for (const auto& plan:plans) {
         for (const auto& region : plan.regions) {
             if (!runtime.guest.map_region(region.address,region.bytes.size(),
                                           {bool(region.flags&4),bool(region.flags&2),bool(region.flags&1)},
                                           region.bytes.data(),region.bytes.size())) return false;
+            runtime.guest_mapped_bytes += region.bytes.size();
         }
         if (!runtime.guest_dladdr.add_mapped_module(plan))
             throw std::runtime_error("could not catalog loaded guest plugin");
