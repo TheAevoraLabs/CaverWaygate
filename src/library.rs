@@ -34,6 +34,7 @@ pub(crate) enum LaunchStatus {
     NativeWarning(NativeModWarning),
     EngineWarning(String),
     EngineTrustWarning(String),
+    SecurityPolicy(crate::security_policy::SessionPolicy),
     LegacyDisplay(crate::swordfare::DisplayRequest),
 }
 pub(crate) enum SessionCommand {
@@ -757,6 +758,39 @@ impl Library {
         }
         Ok(archive)
     }
+    fn lock_authorization_profile(&self) -> Result<fs::File> {
+        if !self.profile().engine_profile().uses_recaver_settings() {
+            return Err("Developer authorization does not apply to Legacy".into());
+        }
+        if !self.registration_current()? {
+            return Err("Library changed in another session. Reload Waygate before changing authorization".into());
+        }
+        let dir = self.dir();
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("Invalid profile authorization directory".into());
+        }
+        let lock_path = dir.join("running.lock");
+        if lock_path.is_symlink() { return Err("Invalid profile lock path".into()); }
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let guard = options.open(lock_path)?;
+        guard.try_lock().map_err(|_| "Stop the profile before changing developer authorization")?;
+        Ok(guard)
+    }
+    pub(crate) fn store_developer_credential(&self, text: &str) -> Result<()> {
+        let _guard = self.lock_authorization_profile()?;
+        crate::security_policy::store_credential(&self.dir(), text)
+    }
+    pub(crate) fn remove_developer_credential(&self) -> Result<()> {
+        let _guard = self.lock_authorization_profile()?;
+        crate::security_policy::remove_credential(&self.dir())
+    }
     pub fn engine_settings(&self) -> NativeSettings {
         NativeSettings::load(&self.dir().join("saves"))
     }
@@ -796,6 +830,8 @@ impl Library {
     // A restored copy never writes into a live profile or its mod inventory.
     pub fn fork(&mut self, backup: Option<&Path>, extra: Option<PathBuf>) -> Result<()> {
         let mut profile = self.profile().clone();
+        // Authorization is a deliberate per-instance request, never inherited.
+        profile.launch_options.security = Default::default();
         if let Some(m) = extra {
             if profile.mods.iter().any(|p| p.file_name() == m.file_name()) {
                 return Err("Mod already installed".into());
@@ -1168,7 +1204,14 @@ impl Library {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
-        let (_, native_preflight, structured, _) = detected?;
+        let detected = detected?;
+        let native_preflight = detected.capabilities.native_mod_preflight;
+        let structured = detected.capabilities.startup_v1;
+        let aegis_v1 = detected.capabilities.aegis_policy_v1;
+        use crate::security_policy::{RequestedProfile, SessionPolicy};
+        let requested = if smoke { RequestedProfile::Protected } else { profile.launch_options.security.profile };
+        let mut session_policy = if aegis_v1 { SessionPolicy::Awaiting } else { SessionPolicy::Unsupported };
+        status(LaunchStatus::SecurityPolicy(session_policy));
         let lacks_menu = crate::assets::startup(assets).is_err();
         let lacks_gamedata = !assets.join("gamedata.gdata").is_file();
         if lacks_menu || lacks_gamedata {
@@ -1209,7 +1252,7 @@ impl Library {
         // meant Auto, and true already matches the default when no native preference exists.
         let renderer = NativeSettings::load(&d.join("saves")).renderer(light);
         cmd.args(["--backend", renderer.token()]);
-        profile.launch_options.apply(&mut cmd, renderer, smoke);
+        profile.launch_options.apply(&mut cmd, renderer, smoke, aegis_v1);
         let mut ids = std::collections::HashSet::new();
         for (index, m) in profile.mods.iter().enumerate() {
             if profile.disabled.contains(&index) {
@@ -1230,6 +1273,7 @@ impl Library {
         let mut log = fs::File::create(log_path)?;
         writeln!(log, "Launch {launch_id} executable={} cwd={} renderer={} assets={}",
                  exe.display(), d.display(), renderer.token(), assets.display())?;
+        writeln!(log, "{}", session_policy.label())?;
         let mut startup_log = log.try_clone()?;
         let mut startup = crate::startup::Startup::default();
         self.recheck_launch_identity(light, &identity)?;
@@ -1296,6 +1340,18 @@ impl Library {
                     startup.record(raw, &launch_id, &mut startup_log);
                     continue;
                 }
+                if let Some(raw) = event.strip_prefix("aegis-policy-v1 ") {
+                    // Accept only a bounded, internally consistent report from
+                    // an engine that advertised this optional capability after
+                    // existing trust validation. Never echo raw payloads.
+                    if aegis_v1 {
+                        let next = SessionPolicy::parse(raw);
+                        session_policy = next.filter(|n| session_policy.accepts(*n, requested)).unwrap_or(SessionPolicy::Unconfirmed);
+                        writeln!(log, "{}", session_policy.label())?;
+                        status(LaunchStatus::SecurityPolicy(session_policy));
+                    }
+                    continue;
+                }
                 match event.as_str() {
                     "ready" => {
                         let _ = input.write_all(b"?");
@@ -1341,6 +1397,11 @@ impl Library {
             }
             if pong && confirmed && startup.ready(structured) && !connected && !awaiting_decision && !cancelled {
                 connected = true;
+                if session_policy == SessionPolicy::Awaiting {
+                    session_policy = SessionPolicy::Unconfirmed;
+                    writeln!(log, "{}", session_policy.label())?;
+                    status(LaunchStatus::SecurityPolicy(session_policy));
+                }
                 if smoke {
                     stopping = Some(std::time::Instant::now() + shutdown_timeout);
                     let _ = input.write_all(b"Q");
@@ -1745,6 +1806,101 @@ if [ -f hang ]; then exec sleep 30; fi
             assert_eq!(outcome, if allow { LaunchOutcome::Closed } else { LaunchOutcome::Cancelled });
             assert_eq!(root.join("launched-standalone").exists(), allow);
         }
+        Ok(())
+    }
+
+    // Exercises the genuine Waygate engine negotiation/launch path with a
+    // process fixture. The fixture is NOT a native policy implementation or
+    // proof that signed developer credentials are accepted by ReCaver.
+    #[cfg(unix)]
+    #[test]
+    fn aegis_negotiated_launch_policy_and_credential_isolation() -> Result<()> {
+        use crate::security_policy::{self,RequestedProfile,SessionPolicy};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc::channel;
+        let root=env::temp_dir().join(format!("waygate-aegis-launch-{}",stamp()));
+        let _stage=Stage(root.clone());
+        fs::create_dir_all(root.join("assets"))?;
+        fs::write(root.join("assets/menu.scene"),b"fixture")?;
+        fs::write(root.join("assets/gamedata.gdata"),b"")?;
+        let exe=root.join("ReCaver-nightly");
+        fs::write(&exe, r#"#!/bin/sh
+if [ "$1" = "--capabilities-json" ]; then
+    capability=false
+    [ -f "$(dirname "$0")/supports-aegis" ] && capability=true
+    printf '%s\n' '{"rcsp":1,"variant":"nightly","explicitMods":true,"aegisPolicyV1":'"$capability"'}'
+    exit 0
+fi
+printf '%s\n' "$@" > args
+if env | grep -Fq fake-opaque-token-for-transport-isolation; then touch env-leaked; fi
+printf '%s\n' 'RCSP/1 hello'
+if [ -f "$(dirname "$0")/supports-aegis" ]; then
+    printf '%s\n' 'RCSP/1 aegis-policy-v1 {"authorized":"protected","effective":"protected","capabilities":0}'
+else
+    # An unsupported engine cannot elevate the UI to AEGIS confirmed.
+    printf '%s\n' 'RCSP/1 aegis-policy-v1 {"authorized":"developer","effective":"developer","capabilities":262143}'
+fi
+printf '%s\n' '[Renderer] Active backend vulkan' >&2
+printf '%s\n' 'RCSP/1 ready'
+[ "$(head -c 1)" = '?' ] || exit 1
+printf '%s\n' 'RCSP/1 pong'
+[ "$(head -c 1)" = Q ] || exit 1
+"#)?;
+        fs::set_permissions(&exe,fs::Permissions::from_mode(0o700))?;
+        let mut lib=Library{root:root.clone(),assets:root.join("assets"),profiles:vec![Profile::default()],..Default::default()};
+        lib.initialize_installation_folders()?;
+        lib.register(&exe)?;
+        let (id,_)=lib.launch_engine_identity(false)?;
+        lib.remember_selected_engine(false,&id)?;
+        const CREDENTIAL:&str="fake-opaque-token-for-transport-isolation";
+        lib.store_developer_credential(CREDENTIAL)?;
+        lib.profiles[0].launch_options.security.select(RequestedProfile::Developer);
+        lib.profiles[0].launch_options.security.terminal_listen=true;
+        lib.save()?;
+        assert!(!fs::read_to_string(root.join("library.json"))?.contains(CREDENTIAL));
+        for supported in [false,true] {
+            if supported { fs::write(root.join("supports-aegis"),b"")?; }
+            let mut policy_events=Vec::new();
+            let (tx,rx)=channel();
+            assert_eq!(lib.launch(false,|e| match e {
+                LaunchStatus::SecurityPolicy(policy)=>policy_events.push(policy),
+                LaunchStatus::Message(text) if text=="pong"=>{tx.send(SessionCommand::Stop).unwrap();},
+                LaunchStatus::EngineTrustWarning(_) | LaunchStatus::EngineWarning(_) | LaunchStatus::NativeWarning(_) => {
+                    panic!("Unexpected launch warning in isolated AEGIS fixture")
+                }
+                _=>{}
+            },rx)?, LaunchOutcome::Closed);
+            let args=fs::read_to_string(lib.dir().join("args"))?;
+            let log=fs::read_to_string(lib.dir().join("engine.log"))?;
+            assert!(!lib.dir().join("env-leaked").exists());
+            for text in [&args,&log] { assert!(!text.contains(CREDENTIAL)); }
+            if supported {
+                assert!(args.contains("--aegis-policy\ndeveloper\n--aegis-diagnostics\n0\n--aegis-terminal-listen\n"));
+                assert!(!args.contains("--no-console"));
+                assert_eq!(policy_events, vec![SessionPolicy::Awaiting,SessionPolicy::Confirmed{
+                    authorized:RequestedProfile::Protected,effective:RequestedProfile::Protected,mask:0}]);
+            }else{
+                assert!(!args.contains("--aegis-"));
+                assert!(args.contains("--no-console"));
+                assert_eq!(policy_events,vec![SessionPolicy::Unsupported]);
+            }
+        }
+        let guard=fs::File::create(lib.dir().join("running.lock"))?;
+        guard.try_lock()?;
+        assert!(lib.remove_developer_credential().is_err());
+        drop(guard);
+        let original_profile=lib.dir();
+        lib.backup()?;
+        let backup=lib.backups()[0].clone();
+        assert!(!backup.join("data").join(security_policy::CREDENTIAL_NAME).exists());
+        lib.fork(Some(&backup),None)?;
+        assert_eq!(lib.profile().launch_options.security.profile,RequestedProfile::Protected);
+        assert!(!lib.dir().join("data").join(security_policy::CREDENTIAL_NAME).exists());
+        lib.selected=0;
+        lib.save()?;
+        assert_eq!(lib.dir(),original_profile);
+        lib.remove_developer_credential()?;
+        assert_eq!(security_policy::credential_state(&original_profile),security_policy::CredentialState::Missing);
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::library::{Result, stamp};
+use crate::security_policy::SecurityOptions;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path, process::Command};
 
@@ -79,7 +80,7 @@ fn default_budget() -> u16 {
 pub struct LaunchOptions {
     pub budget: u16,
     pub trace: bool,
-    pub debug_tools: bool,
+    pub(crate) security: SecurityOptions,
     pub window: WindowMode,
 }
 impl Default for LaunchOptions {
@@ -87,7 +88,7 @@ impl Default for LaunchOptions {
         Self {
             budget: default_budget(),
             trace: false,
-            debug_tools: false,
+            security: SecurityOptions::default(),
             window: WindowMode::Windowed,
         }
     }
@@ -101,7 +102,7 @@ impl LaunchOptions {
         }
     }
 
-    pub fn apply(self, cmd: &mut Command, renderer: Renderer, smoke: bool) {
+    pub fn apply(self, cmd: &mut Command, renderer: Renderer, smoke: bool, aegis_v1: bool) {
         // These are precisely the native Vulkan startup knobs used by Android.
         for key in [
             "CAVER_VULKAN_TARGET_FPS",
@@ -115,13 +116,11 @@ impl LaunchOptions {
         }
         if renderer == Renderer::Vulkan {
             cmd.env("CAVER_VULKAN_TARGET_FPS", self.target().to_string());
-            if self.trace {
+            if self.trace && !smoke && (!aegis_v1 || self.security.requests_render_stats()) {
                 cmd.env("CAVER_VULKAN_PERF_LOG", "1");
             }
         }
-        if !self.debug_tools {
-            cmd.arg("--no-console");
-        }
+        self.security.apply(cmd, aegis_v1, smoke);
         if !smoke {
             match self.window {
                 WindowMode::Windowed => {}
@@ -400,6 +399,44 @@ mod tests {
     }
 
     #[test]
+    fn legacy_debug_settings_and_invalid_profile_names_do_not_elevate() -> Result<()> {
+        use crate::security_policy::RequestedProfile;
+        let old: LaunchOptions=serde_json::from_str(r#"{"enable_cheats":true,"debug_tools":true,"trace":true,"budget":90}"#)?;
+        assert_eq!(old.security.profile,RequestedProfile::Protected);
+        assert_eq!(old.target(),90);
+        let saved=serde_json::to_string(&old)?;
+        assert!(!saved.contains("enable_cheats") && !saved.contains("debug_tools"));
+        let malformed: LaunchOptions=serde_json::from_str(r#"{"security":{"profile":"all_privileges","terminal_listen":true}}"#)?;
+        assert_eq!(malformed.security.profile,RequestedProfile::Protected);
+        let args=|options:LaunchOptions,capable:bool,smoke:bool| {
+            let mut cmd=Command::new("engine");
+            options.apply(&mut cmd,Renderer::Vulkan,smoke,capable);
+            cmd.get_args().map(|a|a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        for opts in [old, malformed] {
+            let flags=args(opts,true,false);
+            assert_eq!(flags,vec!["--aegis-policy","protected","--aegis-diagnostics","0","--no-console"]);
+            assert_eq!(args(opts,false,false),vec!["--no-console"]);
+        }
+        let mut dev=old;
+        dev.security.select(RequestedProfile::Developer);
+        dev.security.terminal_listen=true;
+        assert_eq!(args(dev,true,false),vec!["--aegis-policy","developer","--aegis-diagnostics","0","--aegis-terminal-listen"]);
+        assert_eq!(args(dev,false,false),vec!["--no-console"]);
+        assert_eq!(args(dev,true,true),vec!["--aegis-policy","protected","--aegis-diagnostics","0","--no-console"]);
+        dev.security.select(RequestedProfile::Explicit);
+        assert!(!dev.security.terminal_listen);
+        dev.security.collision=true;
+        assert_eq!(args(dev,true,false),vec!["--aegis-policy","explicit","--aegis-diagnostics","15","--no-console"]);
+        dev.security.world_only=true;
+        dev.security.hud=false;
+        assert_eq!(args(dev,true,false),vec!["--aegis-policy","explicit","--aegis-diagnostics","24","--no-console"]);
+        let mut cmd=Command::new("engine");
+        old.apply(&mut cmd,Renderer::Vulkan,false,true);
+        assert!(cmd.get_envs().any(|(k,v)|k=="CAVER_VULKAN_PERF_LOG"&&v.is_none()));
+        Ok(())
+    }
+    #[test]
     fn adaptation_is_not_the_renderer() {
         assert_eq!(Performance::parse("v1 2 1920 1080 0").unwrap().mode, 2);
         assert!(Performance::parse("v1 2 0 0 1").is_none());
@@ -407,10 +444,10 @@ mod tests {
         LaunchOptions {
             budget: 90,
             trace: true,
-            debug_tools: false,
+            security: SecurityOptions::default(),
             window: WindowMode::Fullscreen,
         }
-        .apply(&mut cmd, Renderer::Vulkan, false);
+        .apply(&mut cmd, Renderer::Vulkan, false, true);
         assert!(
             cmd.get_envs()
                 .any(|(k, v)| k == "CAVER_VULKAN_TARGET_FPS" && v.is_some_and(|x| x == "90"))

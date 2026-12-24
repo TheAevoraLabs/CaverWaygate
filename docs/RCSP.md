@@ -25,6 +25,17 @@ smoke tests exit rather than approving incompatible mods.
 Engines without this capability keep legacy RCSP v1 behavior. Game readiness
 still requires the active renderer and `pong`.
 
+## AEGIS security policy (optional V1)
+
+After the established executable trust and capability probe, engines reporting
+`"aegisPolicyV1": true` accept a per-session request through `--aegis-policy`
+and `--aegis-diagnostics`. A Developer listener request is separately optional.
+The signed developer credential lives only in restricted per-instance data.
+The native engine independently validates authorization and reports
+`RCSP/1 aegis-policy-v1 <json>`; the launcher never supplies authority.
+Older engines are still launchable, but do not claim AEGIS enforcement. See
+[AEGIS policy integration](AEGIS_SECURITY.md) for the complete extension contract.
+
 ## Portable mod ZIPs
 
 Use a root `properties.toml` with a `[mod]` ID for upstream Kiwi's importer,

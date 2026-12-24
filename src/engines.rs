@@ -294,7 +294,7 @@ impl Library {
         Ok(())
     }
 
-    pub(crate) fn launch_engine_capabilities(&self, light: bool, accepted: &EngineIdentity, allow_manual: bool) -> Result<(bool, bool, bool, Option<String>)> {
+    pub(crate) fn launch_engine_capabilities(&self, light: bool, accepted: &EngineIdentity, allow_manual: bool) -> Result<Detected> {
         let selected = self.engine(light);
         self.recheck_launch_identity(light,accepted)?;
         let official=engine_trust::official(selected,accepted).ok().flatten().filter(|m|m.light==light);
@@ -306,7 +306,7 @@ impl Library {
         if info.light!=light {return Err("Detected edition differs from selected engine slot".into());}
         if let Some(proof)=official {verify_detected(&info,&proof)?;}
         self.recheck_launch_identity(light,accepted)?;
-        Ok(info.result())
+        Ok(info)
     }
 
     pub(crate) fn verified_engine_capabilities(
@@ -314,13 +314,13 @@ impl Library {
     ) -> Result<(bool, bool, bool, Option<String>)> {
         let (found, warning) = self.launch_engine_identity(light)?;
         if let Some(warning) = warning { return Err(warning.into()); }
-        self.launch_engine_capabilities(light, &found, false)
+        self.launch_engine_capabilities(light, &found, false).map(Detected::result)
     }
 
     pub(crate) fn inspect_selected_engine(&self, light: bool) -> Result<(bool, bool, bool, Option<String>, Option<String>)> {
         let (found, warning) = self.launch_engine_identity(light)?;
         if let Some(warning)=warning {return Err(format!("{warning} Use Play to approve this exact copy before probing.").into());}
-        let (edition, preflight, structured, version) = self.launch_engine_capabilities(light, &found, false)?;
+        let (edition, preflight, structured, version) = self.launch_engine_capabilities(light, &found, false)?.result();
         Ok((edition, preflight, structured, version, None))
     }
 

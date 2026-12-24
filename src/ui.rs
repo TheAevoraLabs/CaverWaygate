@@ -17,6 +17,7 @@ use crate::library::{
     EngineProfile, ForeignModAction, LaunchOutcome, LaunchStatus, Library, NativeModWarning, SessionCommand,
 };
 use crate::scenery::Dusk;
+use crate::security_policy::{self, CredentialState, RequestedProfile, SessionPolicy};
 use crate::swordfare::{Presentation, Resolution};
 use gpui::{prelude::*, *};
 use horizon_launcher_scenery::glass;
@@ -50,7 +51,13 @@ enum CommandUi {
     LegacyEdgeSmoothing(bool),
     Budget(u16),
     GpuTrace(bool),
-    DebugTools(bool),
+    SecurityProfile(RequestedProfile),
+    DiagnosticsHud(bool),
+    DiagnosticsCollision(bool),
+    DiagnosticsWorldOnly(bool),
+    DeveloperTerminal(bool),
+    PasteDeveloperCredential,
+    RemoveDeveloperCredential,
     WindowMode(WindowMode),
     SettingsTab(bool),
     Profile(usize),
@@ -104,6 +111,8 @@ struct Home {
     native_warning: Option<NativeModWarning>,
     engine_warning: Option<String>,
     engine_trust_warning: bool,
+    session_policy: Option<SessionPolicy>,
+    credential_status: Option<(PathBuf, CredentialState)>,
     legacy_display_window: Option<AnyWindowHandle>,
     delete_profile: Option<usize>,
     legacy_warning: bool,
@@ -445,6 +454,7 @@ impl Home {
                 }
                 self.stop = Some(tx);
                 self.elapsed = Some(std::time::Instant::now());
+                self.session_policy = None;
                 self.message = "Starting engine".into();
                 std::thread::spawn(move || {
                     let result = lib.launch(
@@ -634,10 +644,50 @@ impl Home {
                 return;
             }
             Budget(fps) => self.lib.profiles[self.lib.selected].launch_options.budget = fps,
-            DebugTools(enabled) => {
-                self.lib.profiles[self.lib.selected]
-                    .launch_options
-                    .debug_tools = enabled;
+            SecurityProfile(mode) => {
+                if !self.lib.profile().engine_profile().uses_recaver_settings() {
+                    self.message = "AEGIS does not apply to Legacy".into();
+                    return;
+                }
+                if mode == RequestedProfile::Developer
+                    && security_policy::credential_state(&self.lib.dir()) != CredentialState::Present {
+                    self.message = "Paste a signed developer credential before requesting Developer Mode".into();
+                    return;
+                }
+                self.lib.profiles[self.lib.selected].launch_options.security.select(mode);
+                self.message = "AEGIS request saved; the native engine decides at next launch".into();
+            }
+            DiagnosticsHud(on) => self.lib.profiles[self.lib.selected].launch_options.security.hud = on,
+            DiagnosticsCollision(on) => self.lib.profiles[self.lib.selected].launch_options.security.collision = on,
+            DiagnosticsWorldOnly(on) => self.lib.profiles[self.lib.selected].launch_options.security.world_only = on,
+            DeveloperTerminal(on) => self.lib.profiles[self.lib.selected].launch_options.security.terminal_listen = on,
+            PasteDeveloperCredential => {
+                // Read only on an explicit user click. Never display, log,
+                // serialize in library.json, or pass clipboard text to a child.
+                let item = cx.read_from_clipboard();
+                let result = item.as_ref().and_then(|item| {
+                    if let [ClipboardEntry::String(_)] = item.entries() { item.text() } else { None }
+                });
+                if let Some(text) = result {
+                    self.credential_status = None;
+                    self.work(cx, move |lib| {
+                        lib.store_developer_credential(&text)?;
+                        Ok("Credential saved privately. Request Developer Mode separately; native validation occurs on launch.")
+                    });
+                } else {
+                    self.message = "Copy one signed developer credential as text, then use Paste".into();
+                }
+                return;
+            }
+            RemoveDeveloperCredential => {
+                self.credential_status = None;
+                self.work(cx, |lib| {
+                    lib.remove_developer_credential()?;
+                    lib.profiles[lib.selected].launch_options.security.select(RequestedProfile::Protected);
+                    lib.save()?;
+                    Ok("Credential removed. Protected profile requested for next launch")
+                });
+                return;
             }
             GpuTrace(enabled) => {
                 self.lib.profiles[self.lib.selected].launch_options.trace = enabled
@@ -1052,9 +1102,13 @@ impl Home {
         let selected = self.lib.selected;
         let lib = self.lib.clone();
         cx.spawn(async move |this, cx| {
-            let health = cx
+            let (health, credential_status) = cx
                 .background_executor()
-                .spawn(async move { lib.installation_health() })
+                .spawn(async move {
+                    let dir=lib.dir();
+                    let credential_status=security_policy::credential_state(&dir);
+                    (lib.installation_health(),(dir,credential_status))
+                })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 let changed=s.health.current_for(s.lib.selected).is_some_and(|old|
@@ -1064,6 +1118,9 @@ impl Home {
                     old.companion.modified_ns!=health.companion.modified_ns);
                 let (accepted, run_queued) =
                     s.health.finish(selected, req_rev, s.lib.selected, health);
+                if accepted {
+                    s.credential_status = Some(credential_status);
+                }
                 if accepted && changed {
                     s.verified_engine=None;
                     s.engine_version=None;
@@ -1214,6 +1271,7 @@ impl Home {
                                     s.engine_warning = None;
                                     s.engine_trust_warning=false;
                                     s.elapsed = None;
+                                    s.session_policy = None;
                                     s.graphics_report = graphics_compat::last_session(&s.lib.dir().join("engine.log"));
                                     s.message = match message {
                                         Ok(status) => status,
@@ -1268,6 +1326,9 @@ impl Home {
                                             }
                                         }
                                     }
+                                }
+                                UiSessionEvent::Status(LaunchStatus::SecurityPolicy(policy)) => {
+                                    s.session_policy = Some(policy);
                                 }
                                 UiSessionEvent::Status(LaunchStatus::Message(message)) => {
                                     s.message = if message == "pong" {
@@ -1528,7 +1589,7 @@ impl Home {
         let disabled = self.stop.is_some()
             && matches!(
                 op,
-                Native(_) | SwordfareResolution(_) | LegacyPresentation(_) | LegacyEdgeSmoothing(_) | Budget(_) | GpuTrace(_) | DebugTools(_) | WindowMode(_) | Engine(_) | RegisterLegacy | DeleteProfile
+                Native(_) | SwordfareResolution(_) | LegacyPresentation(_) | LegacyEdgeSmoothing(_) | Budget(_) | GpuTrace(_) | SecurityProfile(_) | DiagnosticsHud(_) | DiagnosticsCollision(_) | DiagnosticsWorldOnly(_) | DeveloperTerminal(_) | PasteDeveloperCredential | RemoveDeveloperCredential | WindowMode(_) | Engine(_) | RegisterLegacy | DeleteProfile
             );
         let base = div()
             .id(id)
@@ -2299,25 +2360,38 @@ impl Render for Home {
                         )),
                     )
                     .child(section(
-                        "Diagnostics",
-                        "Optional developer tools for this profile.",
+                        "AEGIS security policy",
+                        "These are requests, not authority. ReCaver independently authenticates Developer Mode.",
                     ))
                     .child(
-                        row(
-                            "Console & F3 overlay",
-                            "Opt in to ReCaver’s console, F3 and Shift+F3 shortcuts.",
-                        )
-                        .child(self.button(
-                            if p.launch_options.debug_tools {
-                                "On"
-                            } else {
-                                "Off"
-                            },
-                            DebugTools(!p.launch_options.debug_tools),
-                            p.launch_options.debug_tools,
-                            cx,
-                        )),
-                    );
+                        div().flex().flex_wrap().gap_2()
+                            .children([RequestedProfile::Protected, RequestedProfile::Explicit, RequestedProfile::Developer].map(|mode| {
+                                self.button(mode.label(), SecurityProfile(mode), p.launch_options.security.profile == mode, cx)
+                            })),
+                    )
+                    .child(caption("Protected is the default. Diagnostics permits selected read-only views; Developer needs a signed credential. Older engines may lack AEGIS and cannot be represented as protected."))
+                    .when(p.launch_options.security.profile == RequestedProfile::Explicit, |d| {
+                        let security = p.launch_options.security;
+                        d.child(row("FPS, HUD & rendering statistics", "Allow both original and modern read-only diagnostic overlays.")
+                            .child(self.button(if security.hud { "On" } else { "Off" }, DiagnosticsHud(!security.hud), security.hud, cx)))
+                        .child(row("Collision visualization", "May reveal otherwise hidden gameplay information.")
+                            .child(self.button(if security.collision { "On" } else { "Off" }, DiagnosticsCollision(!security.collision), security.collision, cx)))
+                        .child(row("World-only visualization", "May reveal information hidden by ordinary overlays.")
+                            .child(self.button(if security.world_only { "On" } else { "Off" }, DiagnosticsWorldOnly(!security.world_only), security.world_only, cx)))
+                    })
+                    .child(caption(self.credential_status.as_ref().filter(|(dir,_)|dir == &l.dir())
+                        .map(|(_,status)|status.label()).unwrap_or("Checking credential status…")))
+                    .child(div().flex().flex_wrap().gap_2()
+                        .child(self.button("Paste signed credential", PasteDeveloperCredential, false, cx))
+                        .child(self.button("Remove credential", RemoveDeveloperCredential, false, cx)))
+                    .child(caption("Paste uses the clipboard without displaying the credential. Clear clipboard history if necessary. Changes take effect only on restart."))
+                    .when(p.launch_options.security.profile == RequestedProfile::Developer, |d| {
+                        let on = p.launch_options.security.terminal_listen;
+                        d.child(row("Developer terminal listener", "Separate loopback listener request; authentication and restrictions remain native.")
+                            .child(self.button(if on { "On" } else { "Off" }, DeveloperTerminal(!on), on, cx)))
+                    })
+                    .when_some(self.session_policy, |d, policy| d.child(caption(policy.label())));
+
             }
             6 => {
                 page = page
@@ -2902,6 +2976,9 @@ impl Render for Home {
                 secs % 60
             )))
         }
+        if let Some(policy) = self.session_policy {
+            hero = hero.child(caption(policy.label()));
+        }
         let panel = glass::plate(14.)
             .when(self.page == 0 && !compact, |d| d.max_w(px(560.)))
             .flex_1()
@@ -3211,6 +3288,8 @@ pub fn run(lib: Library) {
                             native_warning: None,
                             engine_warning: None,
                             engine_trust_warning: false,
+                            session_policy: None,
+                            credential_status: None,
                             legacy_display_window: None,
                             delete_profile: None,
                             legacy_warning: false,

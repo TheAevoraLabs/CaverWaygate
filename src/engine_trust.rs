@@ -54,6 +54,8 @@ pub(crate) struct Capabilities {
     pub native_mod_preflight: bool,
     #[serde(default)]
     pub startup_v1: bool,
+    #[serde(default)]
+    pub aegis_policy_v1: bool,
 }
 impl Capabilities {
     pub(crate) fn compatible(&self) -> bool { self.rcsp == 1 && self.explicit_mods }
@@ -299,7 +301,7 @@ mod tests {
             edition:"nightly".into(),platform:platform.into(),architecture:"x86_64".into(),
             absolute_build:build,release_build:if build>4754{36}else{35},
             build_description:format!("ReCaver {} build{} (absolute {build}, fixture)",if build>4754{"1.4"}else{"1.3"},if build>4754{36}else{35}),
-            capabilities:Capabilities{rcsp:1,explicit_mods:true,native_mod_preflight:false,startup_v1:false},
+            capabilities:Capabilities{rcsp:1,explicit_mods:true,native_mod_preflight:false,startup_v1:false,aegis_policy_v1:false},
             executable_sha256:identity.executable.clone(),companions:identity.companions.clone()}
     }
     fn binary(root:&Path,build:u64)->Result<PathBuf>{

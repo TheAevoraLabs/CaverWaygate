@@ -27,7 +27,9 @@ Only existing public channel verification keys are built into Waygate.
 No private key, signing endpoint or dynamic trust-root download is used.
 Both signature and file hashes must match before executing the probe.
 The probe must agree with authenticated builds, edition and known
-capability fields. Automatic trust starts at the qualified 1.1 absolute
+capability fields, including the optional `aegisPolicyV1` (absent defaults false).
+An engine signature authenticates the binary; it grants no developer privilege.
+See [AEGIS policy integration](AEGIS_SECURITY.md). Automatic trust starts at the qualified 1.1 absolute
 build 4670, not an exact release version. RCSP/1 and explicit mods are
 required for integration; optional capabilities can degrade. An unrecognized
 protocol/edition remains eligible for an explicitly chosen standalone launch.

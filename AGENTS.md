@@ -109,6 +109,18 @@ installation generations. Missing resource completeness is not an archive
 safety failure. Keep archive traversal/link protections, extraction budgets,
 atomic activation and verified signed catalog download integrity intact.
 
+## AEGIS security compatibility
+
+The launcher requests, but never grants, a native engine security profile.
+Protected is the default. Preserve optional capability negotiation and user
+engine trust decisions; absence of AEGIS does not make older or standalone
+engines unlaunchable, but must not be represented as protected. Never migrate
+legacy cheat/debug booleans into Developer privilege. Credential text stays
+in restricted per-instance data, never command arguments, environment variables,
+profile JSON, backup exports, logs, source or distribution artifacts. Keep
+launcher authorization, signed executable trust, native mod compatibility,
+and server authority distinct. See [AEGIS integration](docs/AEGIS_SECURITY.md).
+
 ## Stable launcher and independent release lifecycles
 
 Waygate 0.2.1 becomes the long-lived stable desktop launcher baseline only

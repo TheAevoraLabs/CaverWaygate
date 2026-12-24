@@ -11,6 +11,7 @@ mod installation_health;
 mod assets;
 mod desktop;
 mod engine_settings;
+mod security_policy;
 mod engines;
 mod engine_trust;
 mod horizon;
